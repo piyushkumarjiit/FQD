@@ -66,6 +66,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const APP_SECRET = process.env.APP_SECRET || '';
 const API_TOKEN = process.env.API_TOKEN || '';
 const METRICS_TOKEN = process.env.METRICS_TOKEN || '';
+const LOCAL_INGEST_TOKEN = process.env.FQD_LOCAL_INGEST_TOKEN || process.env.LOCAL_INGEST_TOKEN || '';
 const SESSION_DAYS = resolveSessionDays(process.env, DEFAULT_SESSION_DAYS);
 const DATA_DIR = resolve(process.env.DATA_DIR || 'data');
 const WEB_DIR = resolve(process.env.WEB_DIR || 'web/dist');
@@ -96,6 +97,10 @@ const cpaPolicyLoader = new CpaPolicyLoader({
   onError: (err) => console.warn(`[policy] ${err.message}; using the safe shadow defaults`),
 });
 cpaPolicyLoader.loadPolicy();
+const savedModeOverride = store.getRoutingModeOverride();
+if (savedModeOverride) {
+  cpaPolicyLoader.setModeOverride(savedModeOverride);
+}
 cpaPolicyLoader.startWatcher();
 console.log(
   `[policy] ${cpaPolicyLoader.getResolvedPath() ?? 'no policy file found, using built-in defaults'} (mode ${cpaPolicyLoader.getPolicy().mode})`
@@ -208,6 +213,7 @@ const server = createApp(
     appSecret: APP_SECRET,
     apiToken: API_TOKEN,
     metricsToken: METRICS_TOKEN,
+    localIngestToken: LOCAL_INGEST_TOKEN,
     secureCookies: true,
     trustProxy: process.env.TRUST_PROXY === '1',
     webDir: WEB_DIR,

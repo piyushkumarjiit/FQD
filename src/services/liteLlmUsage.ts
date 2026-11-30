@@ -50,6 +50,20 @@ export interface FamilyUsage extends UsageMetrics {
   aliases: string[];
 }
 
+export interface LocalUsageSummaryRow {
+  accountId: string;
+  linuxUser: string;
+  linuxHost: string;
+  provider: string;
+  model: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
 export interface UsageReport {
   connected: boolean;
   days: number;
@@ -58,6 +72,7 @@ export interface UsageReport {
   totals: UsageMetrics & { successful: number; cacheReadTokens: number };
   aliases: AliasUsage[];
   families: FamilyUsage[];
+  localUsage?: LocalUsageSummaryRow[];
   notes: string[];
   fetchedAt: string;
 }

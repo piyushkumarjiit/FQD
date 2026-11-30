@@ -61,7 +61,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const status = (a: Account) => statusOf(data, a);
-  const live = accounts.filter((a) => status(a) !== 'cooldown' && status(a) !== 'tos');
+  const live = accounts.filter((a) => !a.readOnly && status(a) !== 'cooldown' && status(a) !== 'tos');
   const win = (a: Account) => quotaWindows(a);
   const withFive = live.filter((a) => win(a).fiveHour);
   const withWeek = live.filter((a) => win(a).weekly);
@@ -70,8 +70,8 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const low5 = [...withFive].sort((a, b) => win(a).fiveHour!.remaining - win(b).fiveHour!.remaining)[0];
   const lowW = [...withWeek].sort((a, b) => win(a).weekly!.remaining - win(b).weekly!.remaining)[0];
 
-  // Banner: exhausted accounts only, dismissible until the set of exhausted accounts changes.
-  const exhausted = accounts.filter((a) => status(a) === 'exhausted');
+  // Banner: exhausted pooled accounts only, dismissible until the set of exhausted accounts changes.
+  const exhausted = accounts.filter((a) => !a.readOnly && status(a) === 'exhausted');
   const exhKey = exhausted.map((a) => a.id).sort().join(',');
   const nextBack = [...exhausted]
     .filter((a) => bindingOf(a)?.resetsAt)

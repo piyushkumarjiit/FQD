@@ -226,8 +226,10 @@ export class Tracker {
   private async doSyncAll(): Promise<void> {
     const accounts = this.store.listAccounts().filter((a) => a.isActive);
     const eligibleAccounts = accounts.filter((a) => {
+      if (a.readOnly) return false;
       if (a.lastStatus === 'quarantined') return false;
       const creds = this.store.getCredentials(a.id);
+      if (creds?.authType === 'local_linux') return false;
       if (creds?.quarantined || creds?.cpaRisk === 'suspended') return false;
 
       // Never poll accounts with active manual holds (airgap or quarantine)
@@ -286,8 +288,9 @@ export class Tracker {
 
   private async doSync(accountId: string): Promise<void> {
     const account = this.store.getAccount(accountId);
-    if (!account) return;
+    if (!account || account.readOnly) return;
     const creds = this.store.getCredentials(accountId) || {};
+    if (creds.authType === 'local_linux') return;
 
     // Never poll accounts with active manual holds (airgap or quarantine)
     const manualHold = this.store.getManualHold(accountId);
@@ -385,6 +388,89 @@ export class Tracker {
         console.error('[tracker] onSynced callback failed:', err);
       }
     }
+  }
+
+  /**
+   * Idempotently ingests an active-use quota snapshot pushed by a local/remote Linux CLI hook.
+   * Marks the account readOnly so FQD never polls, reconnects, or throttles it.
+   */
+  async ingestLocalSnapshot(input: {
+    linuxUser: string;
+    linuxHost: string;
+    providerType: ProviderType;
+    email?: string;
+    plan?: string;
+    name?: string;
+    snapshot: UsageSnapshot;
+    activeAt?: string;
+  }): Promise<ServerAccount> {
+    const accountId = `local:${input.linuxHost}:${input.linuxUser}:${input.providerType}`;
+    const existing = this.store.getAccount(accountId);
+    const nowIso = input.activeAt || new Date().toISOString();
+    const emailChanged = Boolean(
+      existing?.email && input.email && existing.email.toLowerCase() !== input.email.toLowerCase()
+    );
+    const snapshot: UsageSnapshot = {
+      ...input.snapshot,
+      accountId,
+      providerType: input.providerType,
+      fetchedAt: input.snapshot.fetchedAt || nowIso,
+    };
+    const mergedSnapshot = emailChanged
+      ? snapshot
+      : mergeWithPrevious(snapshot, existing?.latestSnapshot);
+    const previousStatus = emailChanged ? 'idle' : (existing?.lastStatus ?? 'idle');
+    if (emailChanged) {
+      this.store.setAlertState(accountId, { armed20: true, armed10: true, armed0: true });
+    }
+
+    const existingCreds = this.store.getCredentials(accountId) || {};
+    this.store.setCredentials(accountId, {
+      ...existingCreds,
+      authType: 'local_linux',
+      linuxUser: input.linuxUser,
+      linuxHost: input.linuxHost,
+      lastActiveAt: nowIso,
+      email: input.email || existing?.email,
+      plan: input.plan || existing?.plan,
+    });
+
+    const defaultName = `${input.linuxUser}@${input.linuxHost}`;
+    const account: ServerAccount = {
+      id: accountId,
+      name: existing?.name || input.name || defaultName,
+      providerType: input.providerType,
+      plan: (mergedSnapshot.status === 'ok' && mergedSnapshot.planName) || input.plan || existing?.plan || '',
+      email: input.email || mergedSnapshot.email || existing?.email,
+      orderIndex: existing?.orderIndex ?? this.store.listAccounts().length,
+      isActive: existing?.isActive ?? true,
+      readOnly: true,
+      linuxUser: input.linuxUser,
+      linuxHost: input.linuxHost,
+      lastActiveAt: nowIso,
+      lastSyncAt: nowIso,
+      lastStatus: mergedSnapshot.status,
+      lastError: mergedSnapshot.errorMessage,
+      createdAt: existing?.createdAt ?? nowIso,
+      latestSnapshot: mergedSnapshot,
+    };
+
+    this.store.upsertAccount(account);
+    if (mergedSnapshot.status === 'ok' && !mergedSnapshot.isStale) {
+      this.recordHistory(accountId, mergedSnapshot);
+    }
+    if (account.isActive) {
+      await this.checkAlerts(account, mergedSnapshot, previousStatus);
+    }
+
+    for (const cb of this.onSyncedCallbacks) {
+      try {
+        await cb(accountId);
+      } catch (err) {
+        console.error('[tracker] onSynced callback failed:', err);
+      }
+    }
+    return account;
   }
 
   private recordHistory(accountId: string, s: UsageSnapshot): void {
@@ -509,7 +595,9 @@ export class Tracker {
     }
     const email = (snapshot.email || creds.email || '').trim().toLowerCase() || undefined;
     if (email) {
-      const dup = accounts.find((a) => a.providerType === provider && a.id !== existingId && a.email?.toLowerCase() === email);
+      const dup = accounts.find(
+        (a) => !a.readOnly && a.providerType === provider && a.id !== existingId && a.email?.toLowerCase() === email
+      );
       if (dup) return { ok: false, error: `Account ${email} is already connected as "${dup.name}".` };
     }
 

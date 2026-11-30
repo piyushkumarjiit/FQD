@@ -1,5 +1,6 @@
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
-import { NATIVE_PROVIDERS, type ProviderType, RECIPE_PROVIDERS } from '../../src/models/types';
+import { NATIVE_PROVIDERS, type ProviderType, type QuotaBucket, type QuotaWindowType, RECIPE_PROVIDERS } from '../../src/models/types';
+import { makeBucket } from '../../src/services/providers/common';
 import { computeStats, forecastWindow } from '../../src/services/stats';
 import {
   AuthConfig,
@@ -51,6 +52,7 @@ export interface AppConfig {
   appSecret: string;
   apiToken: string;
   metricsToken?: string;
+  localIngestToken?: string;
   secureCookies: boolean;
   trustProxy: boolean;
   webDir: string;
@@ -301,6 +303,182 @@ async function handleApi(
     return send(res, 200, { ok: true }, { 'Set-Cookie': cookie });
   }
 
+  if ((path === '/api/local/quota' || path === '/api/local/usage') && method === 'POST') {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    let authorized = false;
+    if (bearerMatch) {
+      const ip = clientIp(req, config.trustProxy);
+      if (bearerLimiter.tooManyAttempts(ip) || bearerLimiter.globalExceeded()) {
+        return send(res, 429, { error: 'Too many attempts, please wait 15 minutes' });
+      }
+      const token = bearerMatch[1];
+      if (config.localIngestToken && safeEqual(token, config.localIngestToken)) {
+        authorized = true;
+      } else if (isAuthed(req, auth)) {
+        authorized = true;
+      } else {
+        const failures = bearerLimiter.recordFailure(ip);
+        await sleep(bearerLimiter.delayMs(failures));
+        return send(res, 401, { error: 'unauthorized' });
+      }
+    } else if (isAuthed(req, auth)) {
+      authorized = true;
+    }
+    if (!authorized) {
+      return send(res, 401, { error: 'unauthorized' });
+    }
+
+    const body = await readBody(req);
+    const linuxUser = typeof body.linuxUser === 'string' ? body.linuxUser.trim() : '';
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(linuxUser)) {
+      return send(res, 400, { error: 'Invalid linuxUser' });
+    }
+    const linuxHost = typeof body.linuxHost === 'string' ? body.linuxHost.trim() : '';
+    if (!/^[a-zA-Z0-9._-]{1,128}$/.test(linuxHost)) {
+      return send(res, 400, { error: 'Invalid linuxHost' });
+    }
+    const rawProvider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+    const providerType: ProviderType | null =
+      rawProvider === 'claude'
+        ? 'claude'
+        : rawProvider === 'gemini'
+          ? 'gemini'
+          : rawProvider === 'chatgpt' || rawProvider === 'codex'
+            ? 'chatgpt'
+            : null;
+    if (!providerType) {
+      return send(res, 400, { error: 'Invalid provider; must be claude, gemini, or codex/chatgpt' });
+    }
+
+    const accountId = `local:${linuxHost}:${linuxUser}:${providerType}`;
+    const ingestUsageEvents = (rawEvents: unknown): number => {
+      if (!Array.isArray(rawEvents) || rawEvents.length === 0) return 0;
+      const rows = [];
+      for (const ev of rawEvents.slice(0, 100)) {
+        if (!ev || typeof ev !== 'object') continue;
+        const reqId = typeof (ev as any).requestId === 'string' ? (ev as any).requestId.trim().slice(0, 160) : '';
+        const model = typeof (ev as any).model === 'string' ? (ev as any).model.trim().slice(0, 120) : '';
+        if (!reqId || !model) continue;
+        const tsRaw = Number((ev as any).ts);
+        const ts = Number.isFinite(tsRaw) && tsRaw > 0 && tsRaw <= Date.now() + 300_000 ? Math.floor(tsRaw) : Date.now();
+        const inputTokens = Math.max(0, Math.floor(Number((ev as any).inputTokens) || 0));
+        const outputTokens = Math.max(0, Math.floor(Number((ev as any).outputTokens) || 0));
+        const cacheReadTokens = Math.max(0, Math.floor(Number((ev as any).cacheReadTokens) || 0));
+        const totalTokens = Math.max(
+          inputTokens + outputTokens,
+          Math.floor(Number((ev as any).totalTokens) || inputTokens + outputTokens + cacheReadTokens)
+        );
+        const estimatedCostUsd = Math.max(0, Number((ev as any).estimatedCostUsd) || 0);
+        rows.push({
+          requestId: `${accountId}:${reqId}`,
+          ts,
+          accountId,
+          linuxUser,
+          linuxHost,
+          provider: providerType,
+          model,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          totalTokens,
+          estimatedCostUsd,
+        });
+      }
+      return store.recordLocalUsage(rows);
+    };
+
+    if (path === '/api/local/usage') {
+      const inserted = ingestUsageEvents(body.events ?? body.usageEvents);
+      return send(res, 200, { ok: true, accountId, inserted });
+    }
+
+    const allowedWindowTypes = new Set<QuotaWindowType>([
+      'session_5h',
+      'weekly_7d',
+      'monthly_30d',
+      'sliding_window',
+      'balance',
+    ]);
+    const rawBuckets = Array.isArray(body.buckets) ? body.buckets : [];
+    const buckets: QuotaBucket[] = [];
+    for (const item of rawBuckets.slice(0, 20)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : '';
+      if (!id) continue;
+      const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim().slice(0, 80) : id;
+      const windowType: QuotaWindowType = allowedWindowTypes.has(item.windowType)
+        ? item.windowType
+        : 'session_5h';
+      let usedPct: number | null = null;
+      if (typeof item.usedPct === 'number' && Number.isFinite(item.usedPct)) {
+        usedPct = Math.max(0, Math.min(100, item.usedPct));
+      } else if (typeof item.remainingPct === 'number' && Number.isFinite(item.remainingPct)) {
+        usedPct = Math.max(0, Math.min(100, 100 - item.remainingPct));
+      }
+      let resetsAt: string | null = null;
+      if (typeof item.resetsAt === 'string' && item.resetsAt.trim()) {
+        const d = new Date(item.resetsAt);
+        if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
+      }
+      buckets.push(makeBucket(id, label, windowType, usedPct, resetsAt));
+    }
+
+    const rawStatus = typeof body.status === 'string' ? body.status : 'ok';
+    const allowedStatuses = new Set(['ok', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out']);
+    const mappedStatus =
+      rawStatus === 'logged_out'
+        ? 'not_configured'
+        : allowedStatuses.has(rawStatus)
+          ? rawStatus
+          : 'ok';
+    const email = typeof body.email === 'string' ? body.email.trim().slice(0, 160) : undefined;
+    const plan = typeof body.plan === 'string' ? body.plan.trim().slice(0, 80) : '';
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : undefined;
+    const errorMessage =
+      rawStatus === 'logged_out'
+        ? 'Logged out'
+        : typeof body.errorMessage === 'string'
+          ? body.errorMessage.trim().slice(0, 300)
+          : undefined;
+    const nowMs = Date.now();
+    const parsedActiveMs = typeof body.activeAt === 'string' ? new Date(body.activeAt).getTime() : NaN;
+    const activeAt =
+      !Number.isNaN(parsedActiveMs) && parsedActiveMs <= nowMs + 5 * 60 * 1000
+        ? new Date(parsedActiveMs).toISOString()
+        : new Date(nowMs).toISOString();
+
+    const account = await tracker.ingestLocalSnapshot({
+      linuxUser,
+      linuxHost,
+      providerType,
+      email,
+      plan,
+      name,
+      activeAt,
+      snapshot: {
+        accountId,
+        providerType,
+        planName: plan,
+        status: mappedStatus as any,
+        errorMessage,
+        fetchedAt: activeAt,
+        buckets,
+        email,
+      },
+    });
+    const insertedUsage = ingestUsageEvents(body.usageEvents);
+    quotaCache?.invalidateImmediate();
+    return send(res, 200, {
+      ok: true,
+      accountId: account.id,
+      readOnly: true,
+      paused: !account.isActive,
+      insertedUsage,
+      updatedAt: activeAt,
+    });
+  }
+
   if (/^Bearer\s+/i.test(req.headers.authorization || '')) {
     // Bearer attempts are throttled per address and by the global ceiling, both
     // checked before the token is compared so a tripped limiter never verifies a guess.
@@ -349,18 +527,18 @@ async function handleApi(
     const q: QuotaQuery = {};
     const provs = url.searchParams.getAll('provider');
     if (provs.length > 0) {
-      const allowed = new Set(['claude', 'chatgpt', 'antigravity']);
+      const allowed = new Set(['claude', 'chatgpt', 'gemini', 'antigravity']);
       for (const p of provs) {
         if (!allowed.has(p.toLowerCase())) {
-          return send(res, 400, { error: `Invalid provider: ${p}. Must be claude, chatgpt, or antigravity.` });
+          return send(res, 400, { error: `Invalid provider: ${p}. Must be claude, chatgpt, gemini, or antigravity.` });
         }
       }
       q.provider = provs;
     }
     const src = url.searchParams.get('source');
     if (src) {
-      if (src !== 'cpa' && src !== 'native' && src !== 'all') {
-        return send(res, 400, { error: `Invalid source: ${src}. Must be cpa, native, or all.` });
+      if (src !== 'cpa' && src !== 'native' && src !== 'local_linux' && src !== 'all') {
+        return send(res, 400, { error: `Invalid source: ${src}. Must be cpa, native, local_linux, or all.` });
       }
       q.source = src;
     }
@@ -430,6 +608,9 @@ async function handleApi(
     const account = store.getAccount(accountId);
     if (!account) {
       return send(res, 404, { error: 'Account not found' });
+    }
+    if (account.readOnly) {
+      return send(res, 400, { error: 'Read-only local account cannot be placed on hold or throttled' });
     }
 
     const hold = body.hold as ManualHoldType;
@@ -557,6 +738,7 @@ async function handleApi(
     let quarantinedCount = 0;
 
     for (const acc of rawAccounts) {
+      if (acc.readOnly) continue;
       const link = store.getCpaLink(acc.id);
       let routingState: any = null;
       if (link?.routingJson) {
@@ -691,7 +873,9 @@ async function handleApi(
     const idByEmail = new Map<string, string>();
     for (const a of store.listAccounts()) if (a.email) idByEmail.set(a.email.toLowerCase(), a.id);
     const days = Number(url.searchParams.get('days')) || 1;
-    return send(res, 200, await service.usage(days, idByEmail));
+    const sinceMs = Date.now() - Math.max(1, days) * 86400 * 1000;
+    const baseUsage = await service.usage(days, idByEmail);
+    return send(res, 200, { ...baseUsage, localUsage: store.localUsageSummary(sinceMs) });
   }
 
   if (path === '/api/telemetry' && method === 'GET') {
@@ -714,20 +898,51 @@ async function handleApi(
       try {
         routingConfig = validateRoutingConfig(body.cpaRouting);
         store.setCpaRoutingConfig(routingConfig);
+        store.setRoutingModeOverride(routingConfig.mode);
+        deps.policyLoader?.setModeOverride(routingConfig.mode);
+        cpaWatermarkService?.getPolicyLoader().setModeOverride(routingConfig.mode);
+        quotaCache?.invalidateImmediate();
+        if (cpaWatermarkService) {
+          await cpaWatermarkService.run().catch((err) => {
+            console.error('[settings] cpaWatermarkService.run after cpaRouting update failed:', err);
+          });
+        }
       } catch (err) {
         return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (typeof body.routingMode === 'string') {
+      const m = body.routingMode.trim();
+      if (m !== 'off' && m !== 'shadow' && m !== 'enforce') {
+        return send(res, 400, { error: "routingMode must be 'off', 'shadow', or 'enforce'" });
+      }
+      store.setRoutingModeOverride(m);
+      deps.policyLoader?.setModeOverride(m);
+      cpaWatermarkService?.getPolicyLoader().setModeOverride(m);
+      const nextCfg = { ...store.getCpaRoutingConfig(), mode: m };
+      store.setCpaRoutingConfig(nextCfg);
+      routingConfig = nextCfg;
+      quotaCache?.invalidateImmediate();
+      if (cpaWatermarkService) {
+        await cpaWatermarkService.run().catch((err) => {
+          console.error('[settings] cpaWatermarkService.run after mode change failed:', err);
+        });
       }
     }
     return send(res, 200, {
       ok: true,
       intervalMin: tracker.intervalMin(),
       pollingMode: tracker.isPollingPaused?.() ? 'manual' : 'auto',
+      routingMode: activePolicy().mode,
       ...(routingConfig ? { cpaRouting: routingConfig } : {}),
     });
   }
 
   if (path === '/api/oauth/start' && method === 'POST') {
     const { provider, accountId } = await readBody(req);
+    if (accountId && store.getAccount(String(accountId))?.readOnly) {
+      return send(res, 400, { error: 'Read-only local account cannot be reconnected' });
+    }
     try {
       return send(res, 200, tracker.startOAuth(provider, accountId));
     } catch (e) {
@@ -745,6 +960,9 @@ async function handleApi(
 
   if (path === '/api/accounts/manual' && method === 'POST') {
     const { provider, input, accountId } = await readBody(req);
+    if (accountId && store.getAccount(String(accountId))?.readOnly) {
+      return send(res, 400, { error: 'Read-only local account cannot be overwritten' });
+    }
     if (!ALL_PROVIDERS.includes(provider)) return send(res, 400, { error: 'Unknown provider' });
     const result = await tracker.connectManual(provider, String(input || ''), accountId);
     return send(res, result.ok ? 200 : 400, result);
@@ -756,12 +974,20 @@ async function handleApi(
     return send(res, 200, { ok: true });
   }
 
-  const m = /^\/api\/accounts\/([\w-]+)(\/refresh)?$/.exec(path);
+  const m = /^\/api\/accounts\/([^/]+?)(\/refresh)?$/.exec(path);
   if (m) {
-    const id = m[1];
+    let id = m[1];
+    try {
+      id = decodeURIComponent(id);
+    } catch {
+      return send(res, 400, { error: 'bad account id' });
+    }
     const account = store.getAccount(id);
     if (!account) return send(res, 404, { error: 'not found' });
     if (m[2] && method === 'POST') {
+      if (account.readOnly) {
+        return send(res, 400, { error: 'Read-only local account cannot be polled' });
+      }
       await tracker.sync(id);
       return send(res, 200, { account: store.getAccount(id) });
     }
@@ -924,6 +1150,7 @@ export function createApp(config: AppConfig, deps: AppDeps) {
       }
 
         const cache = deps.quotaCache ?? new QuotaCache(() => deps.store.listAccounts(), undefined, renderMetrics);
+        const metricsText = cache.metricsText();
         const etag = cache.getETag();
         const clientETag = req.headers['if-none-match'];
         if (clientETag && clientETag === etag) {
@@ -931,8 +1158,6 @@ export function createApp(config: AppConfig, deps: AppDeps) {
           res.end();
           return;
         }
-
-        const metricsText = cache.metricsText();
         res.writeHead(200, {
           'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
           'Cache-Control': 'private, max-age=15',

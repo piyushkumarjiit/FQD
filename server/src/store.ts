@@ -181,12 +181,37 @@ export class Store {
         created_at INTEGER NOT NULL,
         expires_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS local_usage (
+        request_id TEXT PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        account_id TEXT NOT NULL,
+        linux_user TEXT NOT NULL,
+        linux_host TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS local_usage_ts ON local_usage (ts);
+      CREATE INDEX IF NOT EXISTS local_usage_acc ON local_usage (account_id, ts);
     `);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
     for (const file of [path, `${path}-wal`, `${path}-shm`]) {
       if (existsSync(file)) restrict(file, 0o600);
     }
+
+    // Idempotent schema migrations for local_linux / readOnly metadata
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    if (!cols.has('read_only')) this.db.exec('ALTER TABLE accounts ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0');
+    if (!cols.has('linux_user')) this.db.exec('ALTER TABLE accounts ADD COLUMN linux_user TEXT');
+    if (!cols.has('linux_host')) this.db.exec('ALTER TABLE accounts ADD COLUMN linux_host TEXT');
+    if (!cols.has('last_active_at')) this.db.exec('ALTER TABLE accounts ADD COLUMN last_active_at TEXT');
   }
 
   private rowToAccount(r: any): ServerAccount {
@@ -198,6 +223,10 @@ export class Store {
       email: r.email || undefined,
       orderIndex: r.order_index,
       isActive: Boolean(r.is_active),
+      readOnly: Boolean(r.read_only) || undefined,
+      linuxUser: r.linux_user || undefined,
+      linuxHost: r.linux_host || undefined,
+      lastActiveAt: r.last_active_at || undefined,
       lastSyncAt: r.last_sync_at || undefined,
       lastStatus: r.last_status,
       lastError: r.last_error || undefined,
@@ -221,11 +250,13 @@ export class Store {
   upsertAccount(a: ServerAccount): void {
     this.db
       .prepare(
-        `INSERT INTO accounts (id, name, provider_type, plan, email, order_index, is_active, last_sync_at, last_status, last_error, created_at, latest_snapshot)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO accounts (id, name, provider_type, plan, email, order_index, is_active, read_only, linux_user, linux_host, last_active_at, last_sync_at, last_status, last_error, created_at, latest_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name, provider_type=excluded.provider_type, plan=excluded.plan,
            email=excluded.email, order_index=excluded.order_index, is_active=excluded.is_active,
-           last_sync_at=excluded.last_sync_at, last_status=excluded.last_status, last_error=excluded.last_error,
+           read_only=excluded.read_only, linux_user=excluded.linux_user, linux_host=excluded.linux_host,
+           last_active_at=excluded.last_active_at, last_sync_at=excluded.last_sync_at,
+           last_status=excluded.last_status, last_error=excluded.last_error,
            latest_snapshot=excluded.latest_snapshot`
       )
       .run(
@@ -236,6 +267,10 @@ export class Store {
         a.email ?? null,
         a.orderIndex,
         a.isActive ? 1 : 0,
+        a.readOnly ? 1 : 0,
+        a.linuxUser ?? null,
+        a.linuxHost ?? null,
+        a.lastActiveAt ?? null,
         a.lastSyncAt ?? null,
         a.lastStatus ?? 'idle',
         a.lastError ?? null,
@@ -251,6 +286,7 @@ export class Store {
     this.db.prepare('DELETE FROM alert_state WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM cpa_links WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM cpa_manual_holds WHERE account_id = ?').run(id);
+    this.db.prepare('DELETE FROM local_usage WHERE account_id = ?').run(id);
   }
 
   private rowToCpaLink(r: any): CpaLink {
@@ -421,14 +457,33 @@ export class Store {
       .run(key, value);
   }
 
+  getRoutingModeOverride(): 'off' | 'shadow' | 'enforce' | null {
+    const raw = this.getSetting('cpa_routing_mode_override');
+    if (raw === 'off' || raw === 'shadow' || raw === 'enforce') return raw;
+    return null;
+  }
+
+  setRoutingModeOverride(mode: 'off' | 'shadow' | 'enforce' | null): void {
+    if (mode === null) {
+      this.db.prepare('DELETE FROM settings WHERE key = ?').run('cpa_routing_mode_override');
+    } else {
+      this.setSetting('cpa_routing_mode_override', mode);
+    }
+  }
+
   getCpaRoutingConfig(): RoutingConfig {
+    const override = this.getRoutingModeOverride();
     const raw = this.getSetting('cpa_routing');
     if (raw) {
       try {
-        return validateRoutingConfig(JSON.parse(raw));
+        const parsed = validateRoutingConfig(JSON.parse(raw));
+        return override ? { ...parsed, mode: override } : parsed;
       } catch {
         // Fall back to default
       }
+    }
+    if (override) {
+      return { ...DEFAULT_ROUTING, mode: override };
     }
     const envMode = process.env.CPA_ROUTING_MODE?.trim();
     if (envMode === 'off' || envMode === 'shadow' || envMode === 'enforce') {
@@ -552,6 +607,95 @@ export class Store {
   /** Flushes the write-ahead log into the database file (used on shutdown). */
   checkpoint(): void {
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  }
+
+  recordLocalUsage(
+    rows: Array<{
+      requestId: string;
+      ts: number;
+      accountId: string;
+      linuxUser: string;
+      linuxHost: string;
+      provider: string;
+      model: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens?: number;
+      totalTokens: number;
+      estimatedCostUsd?: number;
+    }>
+  ): number {
+    if (!rows.length) return 0;
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO local_usage
+       (request_id, ts, account_id, linux_user, linux_host, provider, model, input_tokens, output_tokens, cache_read_tokens, total_tokens, estimated_cost_usd)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    let inserted = 0;
+    this.transaction(() => {
+      for (const r of rows) {
+        const res = stmt.run(
+          r.requestId,
+          r.ts,
+          r.accountId,
+          r.linuxUser,
+          r.linuxHost,
+          r.provider,
+          r.model,
+          r.inputTokens,
+          r.outputTokens,
+          r.cacheReadTokens ?? 0,
+          r.totalTokens,
+          r.estimatedCostUsd ?? 0
+        );
+        if (res.changes > 0) inserted++;
+      }
+    });
+    return inserted;
+  }
+
+  localUsageSummary(sinceMs: number): Array<{
+    accountId: string;
+    linuxUser: string;
+    linuxHost: string;
+    provider: string;
+    model: string;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT account_id, linux_user, linux_host, provider, model,
+                  COUNT(*) AS requests,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+           FROM local_usage
+           WHERE ts >= ?
+           GROUP BY account_id, model
+           ORDER BY total_tokens DESC`
+        )
+        .all(sinceMs) as Array<any>
+    ).map((r) => ({
+      accountId: String(r.account_id),
+      linuxUser: String(r.linux_user),
+      linuxHost: String(r.linux_host),
+      provider: String(r.provider),
+      model: String(r.model),
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
+      totalTokens: Number(r.total_tokens) || 0,
+      estimatedCostUsd: Number(r.estimated_cost_usd) || 0,
+    }));
   }
 
   close(): void {

@@ -1,13 +1,14 @@
 import React from 'react';
 import type { Account } from '../../api';
 import { go, setParams, type Route } from '../../route';
-import { quotaWindows, ACCOUNT_STATUS_LABEL, type AccountStatus } from '../common/cpaUiUtils';
+import { quotaWindows, effectiveSnapshot, ACCOUNT_STATUS_LABEL, type AccountStatus } from '../common/cpaUiUtils';
 import {
   Badge,
   BucketBar,
   ContextBar,
   Dot,
   Meter,
+  agoText,
   bindingOf,
   familyOf,
   levelsOf,
@@ -134,13 +135,16 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
               <button key={a.id} className="card acard drill" onClick={() => openAccount(a.id)}>
                 <div className="acard-head" style={{ width: '100%' }}>
                   <div>
-                    <strong>{a.name}</strong>
-                    <div className="muted small"><Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)}</div>
+                    <strong>{a.name}</strong> {a.readOnly && <span className="badge b-cooldown" title="Event-driven local/remote CLI push (read-only)">Read-Only</span>}
+                    <div className="muted small">
+                      <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)}
+                      {a.readOnly && (a.lastActiveAt || a.lastSyncAt) ? ` · active ${agoText(a.lastActiveAt || a.lastSyncAt)}` : ''}
+                    </div>
                   </div>
                   <Badge status={status(a)} />
                 </div>
                 <div style={{ width: '100%' }}>
-                  {(a.latestSnapshot?.buckets ?? []).map((b) => <BucketBar key={b.id} bucket={b} levels={levelsOf(data, a)} />)}
+                  {(effectiveSnapshot(a)?.buckets ?? []).map((b) => <BucketBar key={b.id} bucket={b} levels={levelsOf(data, a)} />)}
                   {!(a.latestSnapshot?.buckets ?? []).length && <span className="muted small">No quota reported yet.</span>}
                 </div>
                 <div className="muted small">{reasonOf(data, a)}</div>
@@ -173,8 +177,18 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                     <td className="muted small">#{slotOf(data, a)}</td>
                     <td>
                       <div className="acct-cell">
-                        <strong>{a.name}</strong>
+                        <strong>
+                          {a.name}{' '}
+                          {a.readOnly && (
+                            <span className="badge b-cooldown" style={{ marginLeft: 4 }} title="Event-driven local/remote CLI push (read-only)">
+                              Read-Only
+                            </span>
+                          )}
+                        </strong>
                         {a.email && a.email !== a.name && <small>{a.email}</small>}
+                        {a.readOnly && (a.lastActiveAt || a.lastSyncAt) && (
+                          <small className="muted">Last active {agoText(a.lastActiveAt || a.lastSyncAt)}</small>
+                        )}
                       </div>
                     </td>
                     <td><Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)}</td>

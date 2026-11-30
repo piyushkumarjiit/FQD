@@ -349,6 +349,10 @@ export function validateConfig(env: Env): string[] {
   if (metricsToken && metricsToken.length < MIN_METRICS_TOKEN_LENGTH) {
     errors.push(`METRICS_TOKEN must be at least ${MIN_METRICS_TOKEN_LENGTH} characters. ${HINT}`);
   }
+  const localIngestToken = env.LOCAL_INGEST_TOKEN ?? '';
+  if (localIngestToken && localIngestToken.length < MIN_API_TOKEN_LENGTH) {
+    errors.push(`LOCAL_INGEST_TOKEN must be at least ${MIN_API_TOKEN_LENGTH} characters. ${HINT}`);
+  }
 
   const sessionDays = sessionDaysProblem(env);
   if (sessionDays) errors.push(sessionDays);
@@ -387,6 +391,10 @@ export function validateConfigWarnings(env: Env): string[] {
   if (metricsToken && metricsToken.length >= MIN_METRICS_TOKEN_LENGTH && metricsToken.length < RECOMMENDED_SECRET_LENGTH) {
     warnings.push(`METRICS_TOKEN is shorter than ${RECOMMENDED_SECRET_LENGTH} characters; ${HINT}`);
   }
+  const localIngestToken = env.LOCAL_INGEST_TOKEN ?? '';
+  if (localIngestToken && localIngestToken.length >= MIN_API_TOKEN_LENGTH && localIngestToken.length < RECOMMENDED_SECRET_LENGTH) {
+    warnings.push(`LOCAL_INGEST_TOKEN is shorter than ${RECOMMENDED_SECRET_LENGTH} characters; ${HINT}`);
+  }
 
   return warnings;
 }
@@ -409,5 +417,6 @@ export function normalizeEnv(raw: Env): Env {
   env.CPA_MANAGEMENT_KEY = raw.FQD_CPA_MANAGEMENT_KEY ?? raw.CPA_MANAGEMENT_KEY;
   env.LITELLM_URL = raw.FQD_LITELLM_URL ?? raw.LITELLM_URL ?? raw.LITELLM_BASE_URL;
   env.LITELLM_KEY = raw.FQD_LITELLM_KEY ?? raw.LITELLM_KEY ?? raw.LITELLM_MASTER_KEY;
+  env.LOCAL_INGEST_TOKEN = raw.FQD_LOCAL_INGEST_TOKEN ?? raw.LOCAL_INGEST_TOKEN;
   return env;
 }

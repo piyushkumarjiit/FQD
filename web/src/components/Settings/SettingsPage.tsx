@@ -6,7 +6,7 @@ import { Badge, type PanelData } from '../common/bits';
 type CpaStatus = Awaited<ReturnType<typeof api.cpaStatus>>;
 
 const ROUTING_MODE_TIP =
-  'Set with CPA_ROUTING_MODE. Use enforce if you want FQD to cool down (drain and disable) accounts automatically. shadow (the default) only logs what FQD would change; off leaves routing alone.';
+  'Defaults to CPA_ROUTING_MODE (or policy.yaml). Toggling here overrides it at runtime and persists in SQLite. Use enforce for automatic cooldown/drain; observe (shadow) logs decisions only; off disables routing.';
 
 /** Integrations and preferences. Connections are configured through server environment variables. */
 export const SettingsPage: React.FC<{
@@ -35,6 +35,27 @@ export const SettingsPage: React.FC<{
     try {
       await api.setInterval(min);
       await reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const changeRoutingMode = async (mode: 'off' | 'shadow' | 'enforce') => {
+    setBusy(true);
+    try {
+      const res = await api.setRoutingMode(mode);
+      const nextCpa = await api.cpaStatus().catch(() => null);
+      if (nextCpa) setCpa(nextCpa);
+      await reload();
+      const effective = res.routingMode || mode;
+      notify(
+        effective === 'enforce'
+          ? 'Routing mode switched to Enforce'
+          : effective === 'off'
+            ? 'Routing mode switched to Off'
+            : 'Routing mode switched to Observe (shadow)'
+      );
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not change routing mode.');
     } finally {
       setBusy(false);
     }
@@ -68,7 +89,38 @@ export const SettingsPage: React.FC<{
           {cpa?.enabled ? (
             <>
               <div className="kv"><span className="muted">URL</span><span>{data.gateways.cliproxyUrl ?? '-'}</span></div>
-              <div className="kv"><span className="muted has-tip" title={ROUTING_MODE_TIP}>FQD routing mode</span><span>{cpa.routingMode ?? '-'}{enforcePaused ? ' (paused)' : ''}</span></div>
+              <div className="kv">
+                <span className="muted has-tip" title={ROUTING_MODE_TIP}>FQD routing mode</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <div className="seg-group" role="group" aria-label="FQD routing mode">
+                    <button
+                      type="button"
+                      className={cpa.routingMode === 'off' ? 'on' : ''}
+                      disabled={busy}
+                      onClick={() => changeRoutingMode('off')}
+                    >
+                      Off
+                    </button>
+                    <button
+                      type="button"
+                      className={cpa.routingMode === 'shadow' ? 'on' : ''}
+                      disabled={busy}
+                      onClick={() => changeRoutingMode('shadow')}
+                    >
+                      Observe
+                    </button>
+                    <button
+                      type="button"
+                      className={cpa.routingMode === 'enforce' ? 'on' : ''}
+                      disabled={busy}
+                      onClick={() => changeRoutingMode('enforce')}
+                    >
+                      Enforce
+                    </button>
+                  </div>
+                  {enforcePaused ? ' (paused)' : ''}
+                </span>
+              </div>
               <div className="kv"><span className="muted has-tip" title="The routing strategy configured in CLIProxy, read from its management API.">CLIProxy strategy</span><span>{data.overview?.routingStrategy ?? '-'}</span></div>
               {enforcePaused && (
                 <div className="banner warn" style={{ margin: '8px 0', display: 'block' }}>

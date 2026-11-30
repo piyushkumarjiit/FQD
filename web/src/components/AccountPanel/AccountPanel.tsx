@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, type Account } from '../../api';
 import { go, href } from '../../route';
+import { effectiveSnapshot } from '../common/cpaUiUtils';
 import {
   Badge,
   BucketBar,
   Dot,
   PencilIcon,
   STATUS_COLOR,
+  agoText,
   familyOf,
   fmtCompact,
   fmtNum,
@@ -85,7 +87,7 @@ export const AccountPanel: React.FC<{
     onClose();
   };
 
-  const buckets = a.latestSnapshot?.buckets ?? [];
+  const buckets = effectiveSnapshot(a)?.buckets ?? [];
   const family = familyOf(a);
 
   return (
@@ -128,10 +130,21 @@ export const AccountPanel: React.FC<{
               </div>
             )}
             <div className="muted small">
-              <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)} · {fromCliproxy ? 'from CLIProxy' : 'added directly'}
+              <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)} ·{' '}
+              {a.readOnly
+                ? `read-only local push (${a.linuxUser || '?'}@${a.linuxHost || '?'})`
+                : fromCliproxy
+                  ? 'from CLIProxy'
+                  : 'added directly'}
             </div>
+            {a.readOnly && (a.lastActiveAt || a.lastSyncAt) && (
+              <div className="muted small" style={{ marginTop: 2 }}>
+                Last active {agoText(a.lastActiveAt || a.lastSyncAt)}
+              </div>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {!editing && a.readOnly && <span className="badge b-cooldown">Read-Only</span>}
             {!editing && <Badge status={st} />}
             <button className="btn" aria-label="Close panel" onClick={onClose}>
               Close
@@ -193,9 +206,11 @@ export const AccountPanel: React.FC<{
             </div>
           ) : (
             <p className="muted small" style={{ margin: 0 }}>
-              {fromCliproxy
-                ? data.telemetry?.global.notes?.[0] ?? 'No proxy telemetry for this account yet.'
-                : 'No proxy telemetry for this account. It was added directly in FQD and is not routed through CLIProxy.'}
+              {a.readOnly
+                ? 'No proxy telemetry for this account. It is a read-only local CLI push and is not routed through CLIProxy.'
+                : fromCliproxy
+                  ? data.telemetry?.global.notes?.[0] ?? 'No proxy telemetry for this account yet.'
+                  : 'No proxy telemetry for this account. It was added directly in FQD and is not routed through CLIProxy.'}
             </p>
           )}
           <div style={{ marginTop: 10, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
@@ -206,7 +221,26 @@ export const AccountPanel: React.FC<{
 
         <div className="d-sec">
           <div className="d-actions">
-            {fromCliproxy ? (
+            {a.readOnly ? (
+              <>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  title={a.isActive ? 'Pause alerts and mark this account held (e.g. after 429 or TOS notice).' : 'Resume active monitoring and alerts for this local account.'}
+                  onClick={() => run(() => api.setActive(a.id, !a.isActive), a.isActive ? 'Account paused' : 'Account resumed')}
+                >
+                  {a.isActive ? 'Pause' : 'Resume'}
+                </button>
+                <button
+                  className="btn danger"
+                  disabled={busy}
+                  title="Remove this read-only local record from FQD's display. It will reappear if the user's CLI hook pushes again."
+                  onClick={remove}
+                >
+                  Delete
+                </button>
+              </>
+            ) : fromCliproxy ? (
               onHold ? (
                 <button
                   className="btn"

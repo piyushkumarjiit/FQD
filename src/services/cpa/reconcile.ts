@@ -282,6 +282,9 @@ export function reconcile(
       const entryEmailLower = entry.email.toLowerCase().trim();
       adoptedAccount = currentAccounts.find((a) => {
         if (seen.has(a.id)) return false;
+        if (a.readOnly || a.id.startsWith('local:') || existingCreds?.get(a.id)?.authType === 'local_linux') {
+          return false;
+        }
         if (currentLinks.some((l) => l.accountId === a.id)) return false;
         if (a.providerType !== trackerProvider) return false;
         if (!a.email) return false;

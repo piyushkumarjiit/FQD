@@ -72,6 +72,7 @@ export function detectInvariantViolations(
     }
   } else if (fallbackAccounts.length > 0) {
     for (const a of fallbackAccounts) {
+      if (a.readOnly) continue;
       const buckets = a.latestSnapshot?.buckets || [];
       const lowest = buckets.length > 0
         ? Math.min(...buckets.map((b) => b.remainingPercent ?? 100))
@@ -207,9 +208,35 @@ export function isTosAccount(account: Account, accountView?: WatermarkAccountVie
   return false;
 }
 
+/**
+ * Projects reset-elapsed buckets for read-only (event-driven) accounts without polling.
+ */
+export function effectiveSnapshot(account: Account, nowMs: number = Date.now()) {
+  const snap = account.latestSnapshot;
+  if (!snap || !account.readOnly) return snap;
+  return {
+    ...snap,
+    buckets: snap.buckets.map((b) => {
+      const resetMs = b.resetsAt ? new Date(b.resetsAt).getTime() : NaN;
+      if (!Number.isNaN(resetMs) && resetMs <= nowMs) {
+        return {
+          ...b,
+          utilizationPercent: 0,
+          remainingPercent: 100,
+          resetsAt: null,
+          resetSecondsRemaining: 0,
+          isExhausted: false,
+          severity: 'normal' as const,
+        };
+      }
+      return b;
+    }),
+  };
+}
+
 /** The 5-hour and weekly windows of an account, each null when the provider does not report it. */
 export function quotaWindows(account: Account): { fiveHour: RingWindow | null; weekly: RingWindow | null; binding: RingWindow | null } {
-  const ring = dualRingData(account.latestSnapshot);
+  const ring = dualRingData(effectiveSnapshot(account));
   const all = [ring.outer, ring.inner].filter((w): w is RingWindow => Boolean(w));
   return {
     fiveHour: all.find((w) => w.short === '5h') ?? null,
@@ -235,6 +262,7 @@ export function accountStatus(
     return 'tos';
   }
   if (
+    !account.readOnly &&
     accountView &&
     (accountView.manualHold !== 'none' ||
       accountView.isDisabled ||
@@ -243,13 +271,22 @@ export function accountStatus(
   ) {
     return 'cooldown';
   }
-  if (account.latestSnapshot?.status === 'rate_limited') return 'exhausted';
-  if (accountView) {
+  if (account.readOnly && !account.isActive) {
+    return 'cooldown';
+  }
+  const snap = effectiveSnapshot(account);
+  if (snap?.status === 'rate_limited') {
+    const hasActiveBucket = snap.buckets.some((b) => b.resetsAt !== null);
+    if (!account.readOnly || snap.buckets.length === 0 || hasActiveBucket) {
+      return 'exhausted';
+    }
+  }
+  if (!account.readOnly && accountView) {
     if (accountView.state === 'exhausted') return 'exhausted';
     return 'healthy';
   }
   const lv = levelsForTier(levels, null);
-  const binding = dualRingData(account.latestSnapshot).binding;
+  const binding = dualRingData(snap).binding;
   if (binding && binding.remaining <= lv.exhaustedPct) return 'exhausted';
   return 'healthy';
 }

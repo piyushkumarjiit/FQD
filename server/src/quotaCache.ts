@@ -23,8 +23,8 @@ export interface QuotaContext {
 }
 
 export interface QuotaQuery {
-  provider?: string[]; // repeatable: claude, chatgpt, antigravity
-  source?: 'cpa' | 'native' | 'all';
+  provider?: string[]; // repeatable: claude, chatgpt, gemini, antigravity
+  source?: 'cpa' | 'native' | 'local_linux' | 'all';
 }
 
 export interface QuotaWindowItem {
@@ -58,7 +58,11 @@ export interface QuotaAccountItem {
   id: string;
   name: string;
   provider: string;
-  source: 'cpa' | 'native';
+  source: 'cpa' | 'native' | 'local_linux';
+  readOnly?: boolean;
+  linuxUser?: string | null;
+  linuxHost?: string | null;
+  lastActiveAt?: string | null;
   cpa: QuotaCpaAccountInfo | null;
   email: string | null;
   plan: string;
@@ -136,7 +140,8 @@ export function buildQuotaView(
     const provider = acc.providerType;
     const link = ctx?.cpaLinks?.find((l) => l.accountId === acc.id);
     const isCpa = Boolean(link);
-    const source: 'cpa' | 'native' = isCpa ? 'cpa' : 'native';
+    const isLocalLinux = Boolean(acc.readOnly || acc.id.startsWith('local:'));
+    const source: 'cpa' | 'native' | 'local_linux' = isLocalLinux ? 'local_linux' : isCpa ? 'cpa' : 'native';
 
     let cpaInfo: QuotaCpaAccountInfo | null = null;
     if (link) {
@@ -155,25 +160,48 @@ export function buildQuotaView(
       : 0;
 
     const isStale = Boolean(snapshot?.isStale);
-    const stale = isStale || ageSeconds > 3 * intervalSec;
+    // local_linux accounts are event-driven (idle when not used), not stale after 3*intervalSec
+    const stale = isLocalLinux ? isStale : isStale || ageSeconds > 3 * intervalSec;
 
     const status = snapshot?.status || acc.lastStatus || 'not_configured';
     const error = snapshot?.errorMessage || acc.lastError || null;
 
+    // Project reset-elapsed buckets for local_linux accounts without polling
+    const projectedSnapshot =
+      isLocalLinux && snapshot
+        ? {
+            ...snapshot,
+            buckets: snapshot.buckets.map((b) => {
+              const resetMs = b.resetsAt ? new Date(b.resetsAt).getTime() : NaN;
+              if (!Number.isNaN(resetMs) && resetMs <= t) {
+                return {
+                  ...b,
+                  utilizationPercent: 0,
+                  remainingPercent: 100,
+                  resetSecondsRemaining: 0,
+                  isExhausted: false,
+                  severity: 'normal' as const,
+                };
+              }
+              return b;
+            }),
+          }
+        : snapshot;
+
     // Headroom calculation using §4.2 headroom function
     const history = ctx?.getHistory ? ctx.getHistory(acc.id) : [];
     let headroomScore: number | null = null;
-    if (snapshot && snapshot.status === 'ok' && !stale) {
-      headroomScore = headroom(snapshot, history, t);
+    if (projectedSnapshot && projectedSnapshot.status === 'ok' && !stale) {
+      headroomScore = headroom(projectedSnapshot, history, t);
     }
 
     // Effective remaining from dualRingData
-    const dualRing = dualRingData(snapshot);
+    const dualRing = dualRingData(projectedSnapshot);
     const effectiveRemainingPct = dualRing.effectiveRemaining;
 
     // Windows
     const seenWindowIds = new Set<string>();
-    const windows: QuotaWindowItem[] = (snapshot?.buckets || []).map((b) => {
+    const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b) => {
       const remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
       const usedPct =
         b.utilizationPercent !== undefined && b.utilizationPercent !== null
@@ -264,6 +292,14 @@ export function buildQuotaView(
       name: acc.name,
       provider,
       source,
+      ...(isLocalLinux
+        ? {
+            readOnly: true,
+            linuxUser: acc.linuxUser ?? null,
+            linuxHost: acc.linuxHost ?? null,
+            lastActiveAt: acc.lastActiveAt ?? fetchedAt,
+          }
+        : {}),
       cpa: cpaInfo,
       email: acc.email || null,
       plan: acc.plan || snapshot?.planName || '',
@@ -305,7 +341,7 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     const ageSeconds = !Number.isNaN(fetchedAtMs)
       ? Math.max(0, Math.round((t - fetchedAtMs) / 1000))
       : a.ageSeconds;
-    const stale = a.stale || ageSeconds > 3 * view.intervalSec;
+    const stale = a.source === 'local_linux' ? a.stale : a.stale || ageSeconds > 3 * view.intervalSec;
     return { ...a, ageSeconds, stale };
   });
 
@@ -386,8 +422,27 @@ export class QuotaCache {
     return `W/"${this.version}"`;
   }
 
+  private checkResetProjection(t: number): void {
+    if (!this.cachedView) return;
+    const needsResetProjection = this.cachedView.accounts.some(
+      (a) =>
+        a.source === 'local_linux' &&
+        a.windows.some(
+          (w) =>
+            w.resetsAt &&
+            new Date(w.resetsAt).getTime() <= t &&
+            w.usedPct !== null &&
+            w.usedPct !== 0
+        )
+    );
+    if (needsResetProjection) {
+      this.doInvalidate();
+    }
+  }
+
   getView(now?: number): { view: QuotaView; version: number; etag: string } {
     const t = now ?? Date.now();
+    this.checkResetProjection(t);
     if (!this.cachedView) {
       const accounts = this.getAccounts();
       const ctx = this.getContext();
@@ -412,6 +467,7 @@ export class QuotaCache {
 
   metricsText(now?: number): string {
     const t = now ?? Date.now();
+    this.checkResetProjection(t);
     if (this.cachedMetricsText && this.cachedMetricsVersion === this.version) {
       return this.cachedMetricsText;
     }

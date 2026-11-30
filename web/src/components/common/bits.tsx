@@ -7,7 +7,7 @@ import { LAB_BRAND_PALETTES, PROVIDER_NAMES } from '../../../../src/constants/th
 import { accountFamily } from '../../../../src/services/liteLlmUsage';
 import { href, setParams } from '../../route';
 import type { Account } from '../../api';
-import { accountStatus, quotaWindows, ACCOUNT_STATUS_LABEL, type AccountStatus } from './cpaUiUtils';
+import { accountStatus, effectiveSnapshot, quotaWindows, ACCOUNT_STATUS_LABEL, type AccountStatus } from './cpaUiUtils';
 
 /* ---------------- data shared by every page ---------------- */
 
@@ -65,6 +65,9 @@ export function reasonOf(data: PanelData, a: Account): string {
     return 'Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.';
   }
   if (st === 'cooldown') {
+    if (a.readOnly) {
+      return 'Paused by operator (429 / TOS protection). Alerts muted.';
+    }
     const hold = viewOf(data, a.id)?.manualHold;
     return hold && hold !== 'none'
       ? 'Taken out of rotation by an admin. Not receiving traffic.'
@@ -89,10 +92,34 @@ export function reasonOf(data: PanelData, a: Account): string {
     }
     return `Stopped by routing policy to protect quota (${b.label} at ${b.remaining}%). Callers routed here may get 429 errors.${back}`;
   }
+  const activeSuffix = a.readOnly && (a.lastActiveAt || a.lastSyncAt)
+    ? ` Last active ${agoText(a.lastActiveAt || a.lastSyncAt)}.`
+    : '';
+  const hasElapsedReset = Boolean(
+    a.readOnly &&
+    a.latestSnapshot?.buckets.some((bk) => bk.resetsAt && new Date(bk.resetsAt).getTime() <= Date.now())
+  );
+  if (hasElapsedReset) {
+    return `Idle · quota reset passed (${b.label} projected at 100%).${activeSuffix}`;
+  }
+  if (a.readOnly && b) {
+    return `Read-only local push (${b.label} at ${b.remaining}%).${back}${activeSuffix}`;
+  }
   return `Lowest quota: ${b.label} at ${b.remaining}%.`;
 }
 
 /* ---------------- formatting ---------------- */
+
+export function agoText(iso: string | null | undefined): string {
+  if (!iso) return 'unknown';
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (isNaN(sec)) return 'unknown';
+  if (sec < 60) return 'just now';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return d > 0 ? `${d}d ${h}h ago` : h > 0 ? `${h}h ${m}m ago` : `${m}m ago`;
+}
 
 export function untilText(iso: string | null | undefined): string {
   if (!iso) return 'unknown';

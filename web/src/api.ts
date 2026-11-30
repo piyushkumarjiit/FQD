@@ -49,10 +49,10 @@ export const api = {
       gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
     }>('/api/state'),
   refreshAll: () => call('/api/refresh', { method: 'POST' }),
-  refresh: (id: string) => call<{ account: Account }>(`/api/accounts/${id}/refresh`, { method: 'POST' }),
-  rename: (id: string, name: string) => call(`/api/accounts/${id}`, { method: 'PATCH', body: json({ name }) }),
-  setActive: (id: string, isActive: boolean) => call(`/api/accounts/${id}`, { method: 'PATCH', body: json({ isActive }) }),
-  remove: (id: string) => call(`/api/accounts/${id}`, { method: 'DELETE' }),
+  refresh: (id: string) => call<{ account: Account }>(`/api/accounts/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
+  rename: (id: string, name: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ name }) }),
+  setActive: (id: string, isActive: boolean) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ isActive }) }),
+  remove: (id: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   reorder: (ids: string[]) => call('/api/accounts/reorder', { method: 'POST', body: json({ ids }) }),
   oauthStart: (provider: ProviderType, accountId?: string) =>
     call<{ authorizeUrl: string; state: string }>('/api/oauth/start', { method: 'POST', body: json({ provider, accountId }) }),
@@ -69,6 +69,8 @@ export const api = {
   alerts: () => call<{ alerts: AlertLogEntry[] }>('/api/alerts'),
   clearAlerts: () => call('/api/alerts', { method: 'DELETE' }),
   setInterval: (intervalMin: number) => call('/api/settings', { method: 'PUT', body: json({ intervalMin }) }),
+  setRoutingMode: (routingMode: 'shadow' | 'enforce' | 'off') =>
+    call<{ ok: true; routingMode: string }>('/api/settings', { method: 'PUT', body: json({ routingMode }) }),
   telemetry: () => call<TelemetryResponse>('/api/telemetry'),
   usage: (days: number) => call<UsageReport>(`/api/usage?days=${days}`),
   cpaStatus: () => call<{ enabled: boolean; lastDiscoveryAt: number | string | null; lastDiscoveryOk: boolean; routingMode?: string }>('/api/cpa/status'),

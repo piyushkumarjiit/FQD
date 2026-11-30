@@ -111,13 +111,17 @@ export function statusLevelsOf(policy: FullWatermarkPolicy): TieredStatusLevels 
 }
 
 /**
- * Routing mode in effect: CPA_ROUTING_MODE from the environment wins when set to a
- * valid value, otherwise the policy file's mode.
+ * Routing mode in effect: a persisted runtime override wins when set,
+ * otherwise CPA_ROUTING_MODE from the environment, otherwise the policy file's mode.
  */
 export function effectiveRoutingMode(
   policyMode: 'off' | 'shadow' | 'enforce',
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  overrideMode?: 'off' | 'shadow' | 'enforce' | null
 ): 'off' | 'shadow' | 'enforce' {
+  if (overrideMode === 'off' || overrideMode === 'shadow' || overrideMode === 'enforce') {
+    return overrideMode;
+  }
   const raw = env.CPA_ROUTING_MODE?.trim();
   return raw === 'off' || raw === 'shadow' || raw === 'enforce' ? raw : policyMode;
 }
@@ -854,14 +858,26 @@ export class CpaPolicyLoader {
     return `err:${err?.code || err?.message || String(err)}`;
   }
 
+  private modeOverride: 'off' | 'shadow' | 'enforce' | null = null;
+
+  public setModeOverride(mode: 'off' | 'shadow' | 'enforce' | null): void {
+    this.modeOverride = mode;
+  }
+
+  public getModeOverride(): 'off' | 'shadow' | 'enforce' | null {
+    return this.modeOverride;
+  }
+
   /**
    * Current active policy (deep clone to prevent mutation of internal state).
    */
   public getPolicy(): FullWatermarkPolicy {
     const policy = structuredClone(this.currentPolicy);
-    // CPA_ROUTING_MODE overrides the file's mode, except while a broken policy file
+    // Runtime override / CPA_ROUTING_MODE overrides the file's mode, except while a broken policy file
     // has forced the safe shadow fallback.
-    if (this.lastErrorSignature === null) policy.mode = effectiveRoutingMode(policy.mode);
+    if (this.lastErrorSignature === null) {
+      policy.mode = effectiveRoutingMode(policy.mode, process.env, this.modeOverride);
+    }
     return policy;
   }
 

@@ -87,6 +87,14 @@ export interface AccountEntity {
   email?: string;
   orderIndex: number;
   isActive: boolean;
+  /** True for external push-only accounts (e.g., local_linux) that FQD cannot throttle or reconnect. */
+  readOnly?: boolean;
+  /** Linux username for local_linux push accounts. */
+  linuxUser?: string;
+  /** Hostname or FQD_HOST_LABEL for local_linux push accounts. */
+  linuxHost?: string;
+  /** ISO 8601 timestamp of last active CLI usage report. */
+  lastActiveAt?: string;
   lastSyncAt?: string;
   lastStatus: SyncStatus | 'idle';
   lastError?: string;
@@ -94,16 +102,23 @@ export interface AccountEntity {
   createdAt: string;
 }
 
-export type AuthType = 'oauth' | 'cookie' | 'token' | 'cpa';
+export type AuthType = 'oauth' | 'cookie' | 'token' | 'cpa' | 'local_linux';
 
 export interface AccountCredentials {
   /**
-   * oauth  – per-account OAuth tokens (Claude Code / Codex login), fully isolated, auto-refreshed.
-   * cookie – raw browser cookies imported via cURL / sessionKey.
-   * token  – bare bearer access token (ChatGPT), no refresh.
-   * cpa    – CLIProxyAPI-held credentials, token never stored or refreshed by tracker.
+   * oauth       – per-account OAuth tokens (Claude Code / Codex login), fully isolated, auto-refreshed.
+   * cookie      – raw browser cookies imported via cURL / sessionKey.
+   * token       – bare bearer access token (ChatGPT), no refresh.
+   * cpa         – CLIProxyAPI-held credentials, token never stored or refreshed by tracker.
+   * local_linux – event-driven push from local/remote Linux CLI hooks; never polled by FQD.
    */
   authType?: AuthType;
+  /** Linux username for local_linux accounts. */
+  linuxUser?: string;
+  /** Hostname or label for local_linux accounts. */
+  linuxHost?: string;
+  /** ISO 8601 timestamp of last active CLI usage report. */
+  lastActiveAt?: string;
   accessToken?: string;
   refreshToken?: string;
   idToken?: string;

@@ -56,7 +56,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
       </div>
 
       {!report && <div className="card muted small">Loading usage…</div>}
-      {report && !report.connected && (
+      {report && !report.connected && !(report.localUsage && report.localUsage.length > 0) && (
         <div className="card empty">
           <p style={{ margin: '0 0 10px' }}>LiteLLM is not connected, so there is no usage by alias.</p>
           <a className="btn" href={href('settings', { focus: 'litellm' })}>See LiteLLM settings</a>
@@ -196,6 +196,49 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           )}
         </div>
       </section>
+
+      {report?.localUsage && report.localUsage.length > 0 && (
+        <section className="section">
+          <div className="section-head">
+            <h2>Local CLI &amp; AGY usage</h2>
+            <span className="muted small">Native OAuth sessions ingested locally (tokens &amp; API-equivalent value)</span>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User / Host</th>
+                  <th>Provider</th>
+                  <th>Model</th>
+                  <th className="num">Turns</th>
+                  <th className="num">Tokens</th>
+                  <th className="num">Est. value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.localUsage
+                  .filter((r) => !fam || r.provider === fam || (fam === 'codex' && r.provider === 'chatgpt'))
+                  .map((r) => (
+                    <tr
+                      key={`${r.accountId}:${r.model}`}
+                      className="clickable"
+                      tabIndex={0}
+                      onClick={() => openAccount(r.accountId)}
+                      onKeyDown={(e) => (e.key === 'Enter' ? openAccount(r.accountId) : undefined)}
+                    >
+                      <td>{r.linuxUser}@{r.linuxHost}</td>
+                      <td><Dot color={providerColor(r.provider)} /> {providerName(r.provider)}</td>
+                      <td><code>{r.model}</code></td>
+                      <td className="num">{fmtNum(r.requests)}</td>
+                      <td className="num">{fmtCompact(r.totalTokens)}</td>
+                      <td className="num">{fmtSpend(r.estimatedCostUsd)}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </>
   );
 };
