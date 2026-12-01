@@ -323,7 +323,7 @@ async function runAllTests() {
     }
 
     // Case 6: Quota 403 with body "…has been disabled in this account for violation of Terms of Service…"
-    // -> reauth_required, message mentions disabled.
+    // -> quarantined, updatedCredentials.quarantined === true, message mentions disabled.
     {
       mockFetch((url) => {
         if (url.includes('retrieveUserQuotaSummary')) {
@@ -348,9 +348,10 @@ async function runAllTests() {
       recordError(result.snapshot.errorMessage);
 
       assert(
-        result.snapshot.status === 'reauth_required' &&
+        result.snapshot.status === 'quarantined' &&
+          result.updatedCredentials?.quarantined === true &&
           /disabled/i.test(result.snapshot.errorMessage || ''),
-        'Case 6: Quota 403 Terms of Service violation -> reauth_required, message mentions disabled'
+        'Case 6: Quota 403 Terms of Service violation -> quarantined, message mentions disabled'
       );
     }
 
