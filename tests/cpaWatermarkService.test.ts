@@ -886,6 +886,95 @@ async function runTests() {
     fail('Manual polling mode prevents staleness demotion / disabling', err);
   }
 
+  // Test 13: Per-provider enforce/shadow + Codex chatgpt pool mapping + handleReactive429 provider ceiling
+  console.log('\n[Test 13] Per-provider mode isolation & Codex chatgpt pool mapping');
+  try {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'fqd-wm-perprov-'));
+    const store = new Store(tmpDir, 'test.db', APP_SECRET);
+    const patchCalls: Array<{ name: string; disabled: boolean; weight: number }> = [];
+    const mockTransport = {
+      async listCredentials(): Promise<CpaCredential[]> {
+        return [
+          { name: 'claude-pp-1.json', auth_index: 'idx-pp1', provider: 'claude', weight: 1, disabled: false },
+          { name: 'codex-pp-1.json', auth_index: 'idx-pp2', provider: 'codex', weight: 1, disabled: false },
+        ];
+      },
+      async getRoutingStrategy() {
+        return 'weighted-round-robin';
+      },
+      async patchCredentialDualBarrier(name: string, disabled: boolean, weight: number) {
+        patchCalls.push({ name, disabled, weight });
+      },
+      async patchFields() {
+        return { ok: true };
+      },
+    } as unknown as CpaTransport;
+
+    const rawPolicy: FullWatermarkPolicy = {
+      ...DEFAULT_WATERMARK_POLICY,
+      mode: 'shadow',
+      providers: {
+        claude: { mode: 'enforce' },
+        codex: { mode: 'shadow' },
+      },
+    };
+    let globalOv: 'off' | 'shadow' | 'enforce' | null = null;
+    const perProvLoader = {
+      getPolicy: () => ({ ...rawPolicy, mode: globalOv ?? rawPolicy.mode }),
+      getRawPolicy: () => rawPolicy,
+      getGlobalModeOverride: () => globalOv,
+      isFallbackShadow: () => false,
+    } as unknown as CpaPolicyLoader;
+
+    const freshSnap = (id: string, p: 'claude' | 'chatgpt') => ({
+      accountId: id,
+      providerType: p,
+      planName: 'Pro',
+      status: 'ok' as const,
+      fetchedAt: new Date().toISOString(),
+      buckets: [
+        {
+          id: 'five_hour',
+          label: '5h',
+          windowType: 'session_5h' as const,
+          remainingPercent: 90,
+          utilizationPercent: 10,
+          resetsAt: new Date(Date.now() + 3600000).toISOString(),
+          isExhausted: false,
+          severity: 'normal' as const,
+        },
+      ],
+    });
+
+    store.upsertAccount({ id: 'acc-pp1', name: 'Claude PP', providerType: 'claude', orderIndex: 0, isActive: true, createdAt: Date.now(), latestSnapshot: freshSnap('acc-pp1', 'claude') });
+    store.upsertCpaLink({ accountId: 'acc-pp1', cpaName: 'claude-pp-1.json', authIndex: 'idx-pp1', identityKey: 'claude:idx-pp1', state: 'linked', lastSeenAt: Date.now(), unlinkedAt: null, routingJson: JSON.stringify({ applied: 1, managed: true }) });
+
+    store.upsertAccount({ id: 'acc-pp2', name: 'Codex PP', providerType: 'chatgpt', orderIndex: 1, isActive: true, createdAt: Date.now(), latestSnapshot: freshSnap('acc-pp2', 'chatgpt') });
+    store.upsertCpaLink({ accountId: 'acc-pp2', cpaName: 'codex-pp-1.json', authIndex: 'idx-pp2', identityKey: 'codex:idx-pp2', state: 'linked', lastSeenAt: Date.now(), unlinkedAt: null, routingJson: JSON.stringify({ applied: 1, managed: true }) });
+
+    const service = new CpaWatermarkService({ store, transport: mockTransport, policyLoader: perProvLoader });
+    await service.run();
+    assert(
+      patchCalls.length === 1 && patchCalls[0].name === 'claude-pp-1.json' && patchCalls[0].weight === 100,
+      `Expected only claude-pp-1.json patched (codex stays shadow), got ${JSON.stringify(patchCalls)}`
+    );
+
+    // Global shadow override blocks claude writes
+    patchCalls.length = 0;
+    globalOv = 'shadow';
+    await service.run();
+    assert(patchCalls.length === 0, 'Global shadow override blocks providers.claude.mode=enforce');
+
+    // Global enforce + providers.codex.mode=shadow: handleReactive429 on codex must NOT write to CLIProxy
+    globalOv = 'enforce';
+    await service.handleReactive429('acc-pp2', 429, 'rate limit');
+    assert(patchCalls.length === 0, 'handleReactive429 respects providers.codex.mode=shadow under global enforce');
+
+    pass('Per-provider mode isolation & Codex chatgpt pool mapping');
+  } catch (err) {
+    fail('Per-provider mode isolation & Codex chatgpt pool mapping', err);
+  }
+
   console.log('\n========================================================');
   console.log(`SUMMARY: Total: ${totalTests} | Passed: ${passedTests} | Failed: ${failedTests}`);
   console.log('========================================================\n');

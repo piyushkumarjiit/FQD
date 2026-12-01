@@ -10,6 +10,7 @@ import {
   matchGlob,
   MAX_GLOB_STRING_LENGTH,
   validateWatermarkPolicy,
+  resolveProviderMode,
   type ClassificationRule,
   type FullWatermarkPolicy,
 } from '../server/src/cpaWatermarkPolicy';
@@ -1072,6 +1073,59 @@ async function run() {
     pass('Burn-urgency policy fields parse, default, and validate strictly');
   } catch (err) {
     fail('Burn-urgency policy fields parse, default, and validate strictly', err);
+  }
+
+  // Test 14: Per-provider overrides & advisory validation + resolveProviderMode ceiling
+  console.log('\n[Test 14] Per-provider overrides, advisory validation, and mode precedence');
+  try {
+    const validProv = validateWatermarkPolicy({
+      mode: 'shadow',
+      advisory: { enabled: true, maximize_min_remaining_pct: 65, conserve_max_remaining_pct: 20, extraction_window_hours: 24, short_window_extraction_hours: 2 },
+      providers: {
+        claude: { mode: 'enforce', pro: { drainPct: 15, drainRecoveryPct: 20, rotation_strategy: 'burn_urgency' } },
+        agy: { mode: 'off', advisory: { maximizeMinRemainingPct: 70, shortWindowExtractionHours: 1.5 } },
+        codex: { non_pro: { drainPct: 35, drainRecoveryPct: 40, hardStopPct: 4, hardStopRecoveryPct: 7 } },
+      },
+    });
+    assert(validProv.ok, 'Valid per-provider overrides and snake_case advisory parse cleanly');
+    if (validProv.ok) {
+      assertEquals(validProv.policy.providers?.claude?.mode, 'enforce', 'claude mode is enforce');
+      assertEquals(validProv.policy.providers?.antigravity?.mode, 'off', 'agy normalized to antigravity');
+      assertEquals(validProv.policy.providers?.claude?.pro?.rotationStrategy, 'burn_urgency', 'claude rotationStrategy merged');
+      assertEquals(validProv.policy.providers?.codex?.nonPro?.drainPct, 35, 'codex non_pro merged');
+
+      // Round-trip via JSON.parse(JSON.stringify(...))
+      const roundTrip = validateWatermarkPolicy(JSON.parse(JSON.stringify(validProv.policy)));
+      assert(roundTrip.ok, 'Per-provider policy round-trips cleanly through JSON serialization');
+
+      // resolveProviderMode ceiling rules
+      assertEquals(resolveProviderMode(validProv.policy, 'claude', null, false), 'enforce', 'No override -> YAML provider mode enforce');
+      assertEquals(resolveProviderMode(validProv.policy, 'claude', 'shadow', false), 'shadow', 'Global shadow override blocks provider enforce');
+      assertEquals(resolveProviderMode(validProv.policy, 'antigravity', 'shadow', false), 'off', 'Global shadow does not promote provider off');
+      assertEquals(resolveProviderMode(validProv.policy, 'claude', 'off', false), 'off', 'Global off kills all providers');
+      assertEquals(resolveProviderMode(validProv.policy, 'claude', 'enforce', true), 'shadow', 'Fallback shadow overrides everything');
+      assertEquals(resolveProviderMode(validProv.policy, 'codex', 'enforce', false), 'enforce', 'Global enforce applies when provider has no mode');
+    }
+
+    // Reject duplicate canonical keys, unknown providers, prototype pollution, bad cross-field merge
+    const dupAlias = validateWatermarkPolicy({ providers: { chatgpt: { mode: 'shadow' }, codex: { mode: 'enforce' } } });
+    assert(!dupAlias.ok, 'Duplicate canonical alias chatgpt + codex rejected');
+
+    const unknownProv = validateWatermarkPolicy({ providers: { bogus: { mode: 'shadow' } } });
+    assert(!unknownProv.ok, 'Unknown provider key rejected');
+
+    const protoKey = validateWatermarkPolicy(JSON.parse('{"providers":{"__proto__":{"mode":"enforce"}}}'));
+    assert(!protoKey.ok, 'Prototype pollution key __proto__ rejected');
+
+    const badPartialPro = validateWatermarkPolicy({ providers: { claude: { pro: { drainPct: 30 } } } });
+    assert(!badPartialPro.ok, 'Partial provider pro.drainPct=30 failing global drainRecoveryPct=24 rejected');
+
+    const badAdvisory = validateWatermarkPolicy({ advisory: { conserveMaxRemainingPct: 70, maximizeMinRemainingPct: 60 } });
+    assert(!badAdvisory.ok, 'Advisory conserve >= maximize rejected');
+
+    pass('Per-provider overrides, advisory validation, and mode precedence');
+  } catch (err) {
+    fail('Per-provider overrides, advisory validation, and mode precedence', err);
   }
 
   // --------------------------------------------------------------------------

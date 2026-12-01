@@ -299,7 +299,10 @@ export function reconcile(
           ) {
             acc.lastStatus = 'idle';
             acc.lastError = undefined;
-            if (acc.latestSnapshot?.status === 'reauth_required') {
+            if (
+              acc.latestSnapshot?.status === 'reauth_required' ||
+              acc.latestSnapshot?.status === 'rate_limited'
+            ) {
               acc.latestSnapshot = undefined;
             }
             accountUpserts.push({ ...acc });

@@ -1,6 +1,8 @@
-import { DEFAULT_WATERMARK_POLICY } from './cpaWatermarkPolicy';
+import { DEFAULT_WATERMARK_POLICY, canonicalProvider, resolveProviderMode } from './cpaWatermarkPolicy';
 export interface WatermarkPolicyConfig {
   mode?: 'off' | 'shadow' | 'enforce';
+  globalModeOverride?: 'off' | 'shadow' | 'enforce' | null;
+  isFallbackShadow?: boolean;
   intervalSec?: number;
   applyLatencySec?: number;
   burnRateMax?: number; // default 15
@@ -25,12 +27,20 @@ export interface WatermarkPolicyConfig {
     hardStopPct?: number;
     hardStopRecoveryPct?: number;
   };
+  providers?: Record<
+    string,
+    {
+      mode?: 'off' | 'shadow' | 'enforce';
+      pro?: WatermarkPolicyConfig['pro'];
+      nonPro?: WatermarkPolicyConfig['nonPro'];
+    }
+  >;
 }
 
 export interface WatermarkSnapshot {
   cpaName: string;
   accountId: string;
-  provider: 'antigravity' | 'claude' | 'codex' | 'deepseek';
+  provider: 'antigravity' | 'claude' | 'codex' | 'deepseek' | 'gemini';
   tier: 'pro' | 'non_pro';
   modality: 'subscription_pool' | 'budgeted_allowance' | 'direct_api';
   quotaEffectivePct: number;
@@ -357,7 +367,47 @@ export function computeWatermarkTargets(
 ): WatermarkComputationResult {
   const mode = policy.mode ?? prevState?.mode ?? 'shadow';
 
-  if (mode === 'off') {
+  // Group snapshots by provider pool
+  const providerPools = new Map<string, WatermarkSnapshot[]>();
+  for (const snap of snapshots) {
+    const list = providerPools.get(snap.provider) ?? [];
+    list.push(snap);
+    providerPools.set(snap.provider, list);
+  }
+
+  const baseProCfg = { ...PRO_DEFAULTS, ...(policy.pro ?? {}) };
+  if (policy.pro?.terminalFloorPct === undefined && policy.pro?.hardStopPct !== undefined) {
+    baseProCfg.terminalFloorPct = Math.max(baseProCfg.terminalFloorPct, baseProCfg.hardStopPct + 1);
+  }
+  const baseNonProCfg = { ...NON_PRO_DEFAULTS, ...(policy.nonPro ?? {}) };
+
+  const poolPolicies = new Map<
+    string,
+    { mode: 'off' | 'shadow' | 'enforce'; proCfg: typeof PRO_DEFAULTS; nonProCfg: typeof NON_PRO_DEFAULTS }
+  >();
+  for (const provider of providerPools.keys()) {
+    const canon = canonicalProvider(provider) ?? provider;
+    const ov = policy.providers?.[canon] ?? policy.providers?.[provider];
+    const poolMode = resolveProviderMode(
+      { mode, providers: policy.providers as any },
+      provider,
+      policy.globalModeOverride,
+      Boolean(policy.isFallbackShadow)
+    );
+    const poolProCfg = ov?.pro ? { ...baseProCfg, ...ov.pro } : baseProCfg;
+    if (ov?.pro?.terminalFloorPct === undefined && ov?.pro?.hardStopPct !== undefined) {
+      poolProCfg.terminalFloorPct = Math.max(poolProCfg.terminalFloorPct, poolProCfg.hardStopPct + 1);
+    }
+    const poolNonProCfg = ov?.nonPro ? { ...baseNonProCfg, ...ov.nonPro } : baseNonProCfg;
+    poolPolicies.set(provider, { mode: poolMode, proCfg: poolProCfg, nonProCfg: poolNonProCfg });
+  }
+
+  const allPoolsOff =
+    providerPools.size === 0
+      ? resolveProviderMode({ mode, providers: policy.providers as any }, null, policy.globalModeOverride, Boolean(policy.isFallbackShadow)) === 'off'
+      : Array.from(poolPolicies.values()).every((p) => p.mode === 'off');
+
+  if (allPoolsOff) {
     const emptyTargets = new Map<string, WatermarkDecision>();
     for (const snap of snapshots) {
       emptyTargets.set(snap.cpaName, { targetWeight: snap.currentWeight ?? 0, reason: 'mode_off' });
@@ -384,20 +434,6 @@ export function computeWatermarkTargets(
   const horizonSec = intervalSec + applyLatencySec;
   const burnRateMax = policy.burnRateMax ?? DEFAULT_BURN_RATE_MAX;
 
-  const proCfg = { ...PRO_DEFAULTS, ...(policy.pro ?? {}) };
-  if (policy.pro?.terminalFloorPct === undefined && policy.pro?.hardStopPct !== undefined) {
-    proCfg.terminalFloorPct = Math.max(proCfg.terminalFloorPct, proCfg.hardStopPct + 1);
-  }
-  const nonProCfg = { ...NON_PRO_DEFAULTS, ...(policy.nonPro ?? {}) };
-
-  // Group snapshots by provider pool
-  const providerPools = new Map<string, WatermarkSnapshot[]>();
-  for (const snap of snapshots) {
-    const list = providerPools.get(snap.provider) ?? [];
-    list.push(snap);
-    providerPools.set(snap.provider, list);
-  }
-
   const targets = new Map<string, WatermarkDecision>();
   const nextAccountStates: Record<string, AccountEngineState> = {};
   const nextTierStates: Record<string, 'normal' | 'collective_fallback' | 'fail_static'> = {
@@ -408,6 +444,18 @@ export function computeWatermarkTargets(
   };
 
   for (const [provider, pool] of providerPools.entries()) {
+    const poolPolicy = poolPolicies.get(provider)!;
+    if (poolPolicy.mode === 'off') {
+      for (const snap of pool) {
+        targets.set(snap.cpaName, { targetWeight: snap.currentWeight ?? 0, reason: 'mode_off' });
+        if (prevState?.accountStates?.[snap.cpaName]) {
+          nextAccountStates[snap.cpaName] = { ...prevState.accountStates[snap.cpaName] };
+        }
+      }
+      continue;
+    }
+    const proCfg = poolPolicy.proCfg;
+    const nonProCfg = poolPolicy.nonProCfg;
     // 1. Direct API and budgeted allowance modality accounts are completely bypassed from watermark eviction
     const bypassedSnaps = pool.filter((s) => s.modality === 'direct_api' || s.modality === 'budgeted_allowance');
     for (const snap of bypassedSnaps) {
@@ -983,6 +1031,10 @@ export function computeWatermarkTargets(
   // ----------------------------------------------------
   // Invariants evaluated strictly across managed accounts per provider pool
   for (const [provider, pool] of providerPools.entries()) {
+    const poolPolicy = poolPolicies.get(provider)!;
+    if (poolPolicy.mode === 'off') continue;
+    const proCfg = poolPolicy.proCfg;
+    const nonProCfg = poolPolicy.nonProCfg;
     const managedPool = pool.filter((s) => isWatermarkManaged(s));
     if (managedPool.length === 0) continue;
 
@@ -1094,53 +1146,52 @@ export function computeWatermarkTargets(
   // If policy.mode === 'shadow', return writeBatch: [] (decisions and state still calculated for observability).
   const writeBatch: Array<{ name: string; weight: number; isEmergency: boolean }> = [];
 
-  if (mode !== 'shadow') {
-    // Write batch ordering must be evaluated PER PROVIDER POOL, not globally.
-    // A promotion in 'claude' must never delay an emergency demotion in 'antigravity'.
-    for (const [, pool] of providerPools.entries()) {
-      interface WriteOp {
-        name: string;
-        weight: number;
-        currentWeight: number;
-        isEmergency: boolean;
-      }
-      const poolUpdates: WriteOp[] = [];
+  // Write batch ordering must be evaluated PER PROVIDER POOL, not globally.
+  // A promotion in 'claude' must never delay an emergency demotion in 'antigravity'.
+  for (const [provider, pool] of providerPools.entries()) {
+    if (poolPolicies.get(provider)?.mode !== 'enforce') continue;
+    interface WriteOp {
+      name: string;
+      weight: number;
+      currentWeight: number;
+      isEmergency: boolean;
+    }
+    const poolUpdates: WriteOp[] = [];
 
-      for (const snap of pool) {
-        if (!isWatermarkManaged(snap)) continue;
+    for (const snap of pool) {
+      if (!isWatermarkManaged(snap)) continue;
 
-        const decision = targets.get(snap.cpaName);
-        if (!decision) continue;
+      const decision = targets.get(snap.cpaName);
+      if (!decision) continue;
 
-        const currentW = snap.currentWeight ?? 0;
-        const targetW = decision.targetWeight;
+      const currentW = snap.currentWeight ?? 0;
+      const targetW = decision.targetWeight;
 
-        if (currentW !== targetW) {
-          poolUpdates.push({
-            name: snap.cpaName,
-            weight: targetW,
-            currentWeight: currentW,
-            isEmergency: Boolean(decision.isEmergency),
-          });
-        }
-      }
-
-      const poolIncreases = poolUpdates.filter((u) => u.weight > u.currentWeight);
-      const poolEmergency = poolUpdates.filter((u) => u.weight < u.currentWeight && u.isEmergency);
-      const poolDecreases = poolUpdates.filter((u) => u.weight < u.currentWeight && !u.isEmergency);
-
-      const poolBatch =
-        poolIncreases.length > 0
-          ? [...poolIncreases, ...poolEmergency, ...poolDecreases]
-          : [...poolEmergency, ...poolDecreases];
-
-      for (const op of poolBatch) {
-        writeBatch.push({
-          name: op.name,
-          weight: op.weight,
-          isEmergency: op.isEmergency,
+      if (currentW !== targetW) {
+        poolUpdates.push({
+          name: snap.cpaName,
+          weight: targetW,
+          currentWeight: currentW,
+          isEmergency: Boolean(decision.isEmergency),
         });
       }
+    }
+
+    const poolIncreases = poolUpdates.filter((u) => u.weight > u.currentWeight);
+    const poolEmergency = poolUpdates.filter((u) => u.weight < u.currentWeight && u.isEmergency);
+    const poolDecreases = poolUpdates.filter((u) => u.weight < u.currentWeight && !u.isEmergency);
+
+    const poolBatch =
+      poolIncreases.length > 0
+        ? [...poolIncreases, ...poolEmergency, ...poolDecreases]
+        : [...poolEmergency, ...poolDecreases];
+
+    for (const op of poolBatch) {
+      writeBatch.push({
+        name: op.name,
+        weight: op.weight,
+        isEmergency: op.isEmergency,
+      });
     }
   }
 

@@ -19,7 +19,7 @@ import { CpaUsageCollector } from './cpaUsageCollector';
 import { TelemetryService } from './telemetry';
 import { CpaWatermarkService } from './cpaWatermarkService';
 import { ResetRecoveryWatcher, type ResetRecoveryConfig } from './resetRecoveryWatcher';
-import { CpaPolicyLoader, classifyAccount, statusLevelsOf } from './cpaWatermarkPolicy';
+import { CpaPolicyLoader, classifyAccount, canonicalProvider, resolveProviderTierConfig } from './cpaWatermarkPolicy';
 import { resolveCpaConfig } from './config';
 import { QuotaCache } from './quotaCache';
 import { renderMetrics } from './metrics';
@@ -100,6 +100,7 @@ let resetRecoveryWatcher: ResetRecoveryWatcher | undefined;
 // The watermark policy drives routing, account status, bar colours and alerts, with or
 // without CLIProxy. Load it once at startup and hot-reload it when the file changes.
 const cpaPolicyLoader = new CpaPolicyLoader({
+  onPolicyChange: () => quotaCache?.invalidateImmediate(),
   onError: (err) => console.warn(`[policy] ${err.message}; using the safe shadow defaults`),
 });
 cpaPolicyLoader.loadPolicy();
@@ -115,8 +116,15 @@ tracker.setStatusLevels((accountId) => {
   const policy = cpaPolicyLoader.getPolicy();
   const account = store.getAccount(accountId);
   const cls = classifyAccount(store.getCpaLink(accountId)?.cpaName ?? account?.name ?? '', policy.classificationRules);
-  const levels = statusLevelsOf(policy);
-  return cls.tier === 'non_pro' ? levels.nonPro : levels.pro;
+  const provKey =
+    canonicalProvider(cls.provider !== 'auto' ? cls.provider : null) ??
+    canonicalProvider(account?.providerType);
+  if (cls.tier === 'non_pro') {
+    const np = resolveProviderTierConfig(policy, provKey, 'non_pro');
+    return { tightPct: np.drainPct, exhaustedPct: np.hardStopPct };
+  }
+  const p = resolveProviderTierConfig(policy, provKey, 'pro');
+  return { tightPct: p.drainPct, exhaustedPct: p.hardStopPct };
 });
 
 if (cpaConfig) {
@@ -185,6 +193,7 @@ const quotaCache = new QuotaCache(
   () => store.listAccounts(),
   () => ({
     intervalSec: tracker.isPollingPaused() ? 0 : tracker.intervalMin() * 60,
+    policy: cpaPolicyLoader.getPolicy(),
     cpaStatus: cpaSync ? cpaSync.status() : null,
     cpaLinks: store.listCpaLinks(),
     cpaRouting: cpaWatermarkService

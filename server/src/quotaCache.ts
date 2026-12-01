@@ -7,9 +7,17 @@ import { dualRingData } from '../../src/services/capacity';
 import { forecastWindow, type StatPoint } from '../../src/services/stats';
 import type { CpaLink } from '../../src/services/cpa/reconcile';
 import type { CpaSyncStatus } from './cpaSync';
+import {
+  canonicalProvider,
+  resolveAdvisoryConfig,
+  type FullWatermarkPolicy,
+} from './cpaWatermarkPolicy';
+
+export type LocalGuidance = 'maximize' | 'normal' | 'conserve' | 'cooldown';
 
 export interface QuotaContext {
   intervalSec?: number;
+  policy?: FullWatermarkPolicy | null;
   cpaStatus?: CpaSyncStatus | null;
   cpaLinks?: CpaLink[];
   cpaRouting?: {
@@ -73,8 +81,127 @@ export interface QuotaAccountItem {
   stale: boolean;
   headroom: number | null;
   effectiveRemainingPct: number | null;
+  guidance?: LocalGuidance;
+  guidanceReason?: string | null;
   windows: QuotaWindowItem[];
   routing: QuotaRoutingAccountInfo;
+}
+
+/** Projects elapsed reset timestamps for a local_linux account without polling. */
+export function projectLocalAccount(
+  acc: ServerAccount,
+  t: number = Date.now()
+): { status: string; error: string | null; snapshot: ServerAccount['latestSnapshot'] } {
+  const snapshot = acc.latestSnapshot;
+  let status = snapshot?.status || acc.lastStatus || 'not_configured';
+  let error = snapshot?.errorMessage || acc.lastError || null;
+
+  const hadResetTimestamp = Boolean(snapshot?.buckets?.some((b) => Boolean(b.resetsAt)));
+  const projectedSnapshot = snapshot
+    ? {
+        ...snapshot,
+        buckets: snapshot.buckets.map((b) => {
+          const resetMs = b.resetsAt ? new Date(b.resetsAt).getTime() : NaN;
+          if (!Number.isNaN(resetMs) && resetMs <= t) {
+            return {
+              ...b,
+              utilizationPercent: 0,
+              remainingPercent: 100,
+              resetsAt: null,
+              resetSecondsRemaining: 0,
+              isExhausted: false,
+              severity: 'normal' as const,
+            };
+          }
+          return b;
+        }),
+      }
+    : undefined;
+
+  if (!acc.isActive) {
+    status = 'paused';
+  } else if (
+    status === 'rate_limited' &&
+    hadResetTimestamp &&
+    projectedSnapshot &&
+    projectedSnapshot.buckets.every((b) => b.resetsAt === null)
+  ) {
+    status = 'ok';
+    error = null;
+  }
+
+  return { status, error, snapshot: projectedSnapshot };
+}
+
+/** Computes advisory soft-shaping guidance for a projected local_linux account. */
+export function computeLocalAdvisory(
+  projected: {
+    isActive: boolean;
+    providerType: string;
+    status: string;
+    snapshot?: ServerAccount['latestSnapshot'];
+  } | null | undefined,
+  policy?: FullWatermarkPolicy | null,
+  now: number = Date.now()
+): { guidance: LocalGuidance; guidanceReason: string | null } {
+  if (!projected) {
+    return { guidance: 'normal', guidanceReason: null };
+  }
+  const st = projected.status;
+  if (st === 'not_configured' || st === 'logged_out' || st === 'error' || st === 'idle') {
+    return { guidance: 'normal', guidanceReason: null };
+  }
+  if (!projected.isActive || st === 'paused' || st === 'quarantined' || st === 'reauth_required' || st === 'rate_limited') {
+    const reason =
+      !projected.isActive || st === 'paused'
+        ? 'Account paused in FQD'
+        : st === 'quarantined'
+          ? 'Account quarantined'
+          : st === 'reauth_required'
+            ? 'Re-authentication required'
+            : 'Rate limited';
+    return { guidance: 'cooldown', guidanceReason: reason };
+  }
+
+  const adv = resolveAdvisoryConfig(policy, projected.providerType);
+  const buckets = projected.snapshot?.buckets ?? [];
+  if (!adv.enabled || buckets.length === 0) {
+    return { guidance: 'normal', guidanceReason: null };
+  }
+
+  const remaining = dualRingData(projected.snapshot).effectiveRemaining;
+  if (typeof remaining !== 'number' || !Number.isFinite(remaining)) {
+    return { guidance: 'normal', guidanceReason: null };
+  }
+
+  if (remaining <= adv.conserveMaxRemainingPct) {
+    return {
+      guidance: 'conserve',
+      guidanceReason: `${Math.round(remaining)}% remaining (<= ${adv.conserveMaxRemainingPct}%) — conserve quota`,
+    };
+  }
+
+  const weeklyWithReset = buckets.filter((b) => b.windowType === 'weekly_7d' && b.resetsAt);
+  const resetCandidates = weeklyWithReset.length > 0 ? weeklyWithReset : buckets.filter((b) => Boolean(b.resetsAt));
+  const limitHours = weeklyWithReset.length > 0 ? adv.extractionWindowHours : adv.shortWindowExtractionHours;
+
+  let nearestHours = Infinity;
+  for (const b of resetCandidates) {
+    const ms = b.resetsAt ? new Date(b.resetsAt).getTime() : NaN;
+    if (!Number.isNaN(ms) && ms > now) {
+      const h = (ms - now) / 3600000;
+      if (h < nearestHours) nearestHours = h;
+    }
+  }
+
+  if (remaining >= adv.maximizeMinRemainingPct && nearestHours <= limitHours) {
+    return {
+      guidance: 'maximize',
+      guidanceReason: `${Math.round(remaining)}% remaining, resets in ${nearestHours.toFixed(1)}h — maximize this account`,
+    };
+  }
+
+  return { guidance: 'normal', guidanceReason: null };
 }
 
 export interface QuotaView {
@@ -163,44 +290,24 @@ export function buildQuotaView(
     // local_linux accounts (event-driven) and manual-polling mode (intervalSec <= 0) do not go stale from age alone
     const stale = isLocalLinux || intervalSec <= 0 ? isStale : isStale || ageSeconds > 3 * intervalSec;
 
-    let status = snapshot?.status || acc.lastStatus || 'not_configured';
+    let status: string = snapshot?.status || acc.lastStatus || 'not_configured';
     let error = snapshot?.errorMessage || acc.lastError || null;
-
-    // Project reset-elapsed buckets for local_linux accounts without polling
-    const projectedSnapshot =
-      isLocalLinux && snapshot
-        ? {
-            ...snapshot,
-            buckets: snapshot.buckets.map((b) => {
-              const resetMs = b.resetsAt ? new Date(b.resetsAt).getTime() : NaN;
-              if (!Number.isNaN(resetMs) && resetMs <= t) {
-                return {
-                  ...b,
-                  utilizationPercent: 0,
-                  remainingPercent: 100,
-                  resetsAt: null,
-                  resetSecondsRemaining: 0,
-                  isExhausted: false,
-                  severity: 'normal' as const,
-                };
-              }
-              return b;
-            }),
-          }
-        : snapshot;
+    let projectedSnapshot = snapshot;
+    let guidance: LocalGuidance | undefined;
+    let guidanceReason: string | null | undefined;
 
     if (isLocalLinux) {
-      if (!acc.isActive) {
-        status = 'paused';
-      } else if (
-        status === 'rate_limited' &&
-        snapshot &&
-        snapshot.buckets.length > 0 &&
-        projectedSnapshot?.buckets.every((b) => b.resetsAt === null)
-      ) {
-        status = 'ok';
-        error = null;
-      }
+      const proj = projectLocalAccount(acc, t);
+      status = proj.status;
+      error = proj.error;
+      projectedSnapshot = proj.snapshot;
+      const adv = computeLocalAdvisory(
+        { isActive: acc.isActive, providerType: acc.providerType, status, snapshot: projectedSnapshot },
+        ctx?.policy,
+        t
+      );
+      guidance = adv.guidance;
+      guidanceReason = adv.guidanceReason;
     }
 
     // Headroom calculation using §4.2 headroom function
@@ -325,6 +432,7 @@ export function buildQuotaView(
       stale,
       headroom: headroomScore,
       effectiveRemainingPct,
+      ...(isLocalLinux ? { guidance, guidanceReason } : {}),
       windows,
       routing: {
         planned,

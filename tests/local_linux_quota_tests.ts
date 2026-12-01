@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createApp } from '../server/src/app';
 import { CpaPolicyLoader } from '../server/src/cpaWatermarkPolicy';
 import { renderMetrics } from '../server/src/metrics';
-import { QuotaCache } from '../server/src/quotaCache';
+import { QuotaCache, computeLocalAdvisory } from '../server/src/quotaCache';
 import { Store } from '../server/src/store';
 import { Tracker } from '../server/src/tracker';
 import { reconcile } from '../src/services/cpa/reconcile';
@@ -281,6 +281,79 @@ async function run() {
     const modeBody = (await modeResp.json()) as any;
     assert.equal(modeBody.routingMode, 'enforce');
     assert.equal(policyLoader.getPolicy().mode, 'enforce');
+
+    // 7. Advisory Soft-Shaping guidance (maximize, conserve, cooldown, normal + short-window guard)
+    const nowMs = Date.now();
+    const advPolicy = {
+      ...policyLoader.getPolicy(),
+      providers: {
+        antigravity: {
+          advisory: { enabled: true, maximizeMinRemainingPct: 60, conserveMaxRemainingPct: 20, extractionWindowHours: 24, shortWindowExtractionHours: 1.5 },
+        },
+      },
+    };
+    // session_5h with 4h left -> normal (NOT maximize under 24h weekly extraction window!)
+    const advNormal5h = computeLocalAdvisory(
+      {
+        isActive: true,
+        providerType: 'antigravity',
+        status: 'ok',
+        snapshot: {
+          accountId: 'a1',
+          providerType: 'antigravity',
+          planName: 'Pro',
+          status: 'ok',
+          fetchedAt: new Date(nowMs).toISOString(),
+          buckets: [{ id: 'g5h', label: 'Gemini 5h', windowType: 'session_5h', utilizationPercent: 10, remainingPercent: 90, resetsAt: new Date(nowMs + 4 * 3600000).toISOString(), isExhausted: false, severity: 'normal' }],
+        },
+      },
+      advPolicy,
+      nowMs
+    );
+    assert.equal(advNormal5h.guidance, 'normal', 'session_5h with 4h left is normal under 1.5h short-window threshold');
+
+    // session_5h with 1h left and 90% remaining -> maximize
+    const advMax5h = computeLocalAdvisory(
+      {
+        isActive: true,
+        providerType: 'antigravity',
+        status: 'ok',
+        snapshot: {
+          accountId: 'a1',
+          providerType: 'antigravity',
+          planName: 'Pro',
+          status: 'ok',
+          fetchedAt: new Date(nowMs).toISOString(),
+          buckets: [{ id: 'g5h', label: 'Gemini 5h', windowType: 'session_5h', utilizationPercent: 10, remainingPercent: 90, resetsAt: new Date(nowMs + 1 * 3600000).toISOString(), isExhausted: false, severity: 'normal' }],
+        },
+      },
+      advPolicy,
+      nowMs
+    );
+    assert.equal(advMax5h.guidance, 'maximize');
+
+    // not_configured / logged_out / empty buckets -> normal (never maximize)
+    assert.equal(computeLocalAdvisory({ isActive: true, providerType: 'antigravity', status: 'not_configured', snapshot: { accountId: 'a1', providerType: 'antigravity', planName: '', status: 'not_configured', fetchedAt: new Date(nowMs).toISOString(), buckets: [] } }, advPolicy, nowMs).guidance, 'normal');
+
+    // paused -> cooldown
+    assert.equal(computeLocalAdvisory({ isActive: false, providerType: 'antigravity', status: 'paused' }, advPolicy, nowMs).guidance, 'cooldown');
+
+    // HTTP /api/local/quota returns guidance field
+    const advQuotaResp = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({
+        linuxUser: 'soniya',
+        linuxHost: '192.168.2.162',
+        provider: 'antigravity',
+        email: 'soniya@example.com',
+        status: 'ok',
+        buckets: [{ id: 'g5h', label: 'Gemini 5h', windowType: 'session_5h', usedPct: 85, resetsAt: new Date(nowMs + 3 * 3600000).toISOString() }],
+      }),
+    });
+    assert.equal(advQuotaResp.status, 200);
+    const advQuotaBody = (await advQuotaResp.json()) as any;
+    assert.equal(advQuotaBody.guidance, 'conserve');
 
     // Simulate restart: new Store + new CpaPolicyLoader reading from same SQLite DB
     const store2 = new Store(dir, 'tracker.db', appSecret);

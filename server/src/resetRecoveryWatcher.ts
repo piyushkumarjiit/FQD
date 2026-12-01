@@ -1,6 +1,6 @@
 import type { Store } from './store';
 import type { Tracker } from './tracker';
-import { CpaPolicyLoader, classifyAccount } from './cpaWatermarkPolicy';
+import { CpaPolicyLoader, classifyAccount, canonicalProvider, resolveProviderTierConfig } from './cpaWatermarkPolicy';
 import { holdOwner } from './cpaHoldState';
 import { dualRingData, type RingWindow } from '../../src/services/capacity';
 
@@ -113,7 +113,13 @@ export class ResetRecoveryWatcher {
       const fetchedAtMs = snapshot?.fetchedAt ? new Date(snapshot.fetchedAt).getTime() : 0;
 
       const cls = classifyAccount(link.cpaName, policy.classificationRules);
-      const tierPolicy = cls.tier === 'non_pro' ? policy.nonPro : policy.pro;
+      const provKey =
+        canonicalProvider(cls.provider !== 'auto' ? cls.provider : null) ??
+        canonicalProvider(account.providerType);
+      const tierPolicy =
+        cls.tier === 'non_pro'
+          ? resolveProviderTierConfig(policy, provKey, 'non_pro')
+          : resolveProviderTierConfig(policy, provKey, 'pro');
       const thresholdPct = tierPolicy.hardStopRecoveryPct ?? (cls.tier === 'non_pro' ? 8 : 5);
 
       let recoveryAt: number | undefined;

@@ -1085,6 +1085,51 @@ console.log('\nSuite 14: Staleness Precedence in Fallback & Modality Bypass & Mo
   assert(emergencyNext.targets.get('a')?.targetWeight === 1, 'Drain W=1 bypasses 10m dwell immediately');
 }
 
+// Per-provider mode & threshold overrides in computeWatermarkTargets
+console.log('\nSuite 11: Per-provider mode & threshold overrides');
+{
+  const now = 1_700_000_000_000;
+  const multiSnaps = [
+    makeProSnapshot('claude-1', 80, { provider: 'claude', currentWeight: 1 }),
+    makeProSnapshot('codex-1', 80, { provider: 'codex', currentWeight: 1 }),
+    makeProSnapshot('agy-1', 0, { provider: 'antigravity', currentWeight: 50 }),
+  ];
+  const multiPolicy = {
+    mode: 'shadow' as const,
+    providers: {
+      claude: { mode: 'enforce' as const },
+      codex: { mode: 'shadow' as const },
+      antigravity: { mode: 'off' as const },
+    },
+  };
+  const prev = {
+    mode: 'shadow' as const,
+    tierStates: {},
+    tierStateEnteredAt: {},
+    accountStates: {
+      'agy-1': { state: 'healthy' as const, enteredAt: now - 60_000, targetWeight: 50 },
+    },
+    generation: 1,
+  };
+  const res = computeWatermarkTargets(multiSnaps, multiPolicy, prev, now);
+  assert(
+    res.writeBatch.length === 1 && res.writeBatch[0].name === 'claude-1' && res.writeBatch[0].weight === 100,
+    'Only enforce provider (claude) emits writeBatch entries'
+  );
+  assert(
+    res.targets.get('codex-1')?.targetWeight === 100,
+    'Shadow provider (codex) still computes targetWeight=100'
+  );
+  assert(
+    res.targets.get('agy-1')?.reason === 'mode_off' && res.targets.get('agy-1')?.targetWeight === 50,
+    'Off provider (antigravity) keeps currentWeight=50 with reason=mode_off and does not crash Invariants 1-3'
+  );
+  assert(
+    res.nextState.accountStates['agy-1']?.state === 'healthy',
+    'Off provider preserves prevState accountState'
+  );
+}
+
 console.log('\n========================================');
 console.log(`SUMMARY: Total: ${totalTests} | Passed: ${passedTests} | Failed: ${failedTests}`);
 console.log('========================================\n');

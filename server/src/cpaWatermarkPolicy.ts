@@ -15,6 +15,41 @@ export const MAX_POLICY_FILE_SIZE = 256 * 1024;
  * Classification rule defining glob pattern matching on account credentials or CPA names,
  * assigning provider, tier, modality, and managed status.
  */
+export type CanonicalProvider = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'deepseek';
+
+const CANONICAL_PROVIDERS = new Set<CanonicalProvider>([
+  'claude',
+  'codex',
+  'antigravity',
+  'gemini',
+  'deepseek',
+]);
+
+/** Normalizes provider aliases ('chatgpt' -> 'codex', 'agy' -> 'antigravity') to canonical names. */
+export function canonicalProvider(raw?: string | null): CanonicalProvider | null {
+  if (typeof raw !== 'string') return null;
+  const lower = raw.toLowerCase().trim();
+  if (!lower) return null;
+  if (lower === 'chatgpt') return 'codex';
+  if (lower === 'agy') return 'antigravity';
+  return CANONICAL_PROVIDERS.has(lower as CanonicalProvider) ? (lower as CanonicalProvider) : null;
+}
+
+export interface AdvisoryPolicyConfig {
+  enabled: boolean;
+  maximizeMinRemainingPct: number;
+  conserveMaxRemainingPct: number;
+  extractionWindowHours: number;
+  shortWindowExtractionHours: number;
+}
+
+export interface ProviderPolicyOverride {
+  mode?: 'off' | 'shadow' | 'enforce';
+  pro?: Partial<FullWatermarkPolicy['pro']>;
+  nonPro?: Partial<FullWatermarkPolicy['nonPro']>;
+  advisory?: Partial<AdvisoryPolicyConfig>;
+}
+
 export interface ClassificationRule {
   /**
    * Glob pattern supporting '*' (multi-character) and '?' (single-character) wildcards.
@@ -57,6 +92,8 @@ export interface FullWatermarkPolicy extends WatermarkPolicyConfig {
     hardStopPct: number;
     hardStopRecoveryPct: number;
   };
+  advisory?: AdvisoryPolicyConfig;
+  providers?: Partial<Record<CanonicalProvider, ProviderPolicyOverride>>;
   classificationRules: ClassificationRule[];
 }
 
@@ -124,6 +161,77 @@ export function effectiveRoutingMode(
   }
   const raw = env.CPA_ROUTING_MODE?.trim();
   return raw === 'off' || raw === 'shadow' || raw === 'enforce' ? raw : policyMode;
+}
+
+export function defaultAdvisoryConfig(proDrainPct: number = DEFAULT_STATUS_LEVELS.pro.tightPct, extractionWindowHours: number = 24): AdvisoryPolicyConfig {
+  return {
+    enabled: true,
+    maximizeMinRemainingPct: 60,
+    conserveMaxRemainingPct: proDrainPct,
+    extractionWindowHours,
+    shortWindowExtractionHours: 1.5,
+  };
+}
+
+/**
+ * Resolves the effective routing mode for a specific provider pool, respecting
+ * global safety ceilings ('off' and 'shadow') and broken-policy shadow fallback.
+ */
+export function resolveProviderMode(
+  rawPolicy: Pick<FullWatermarkPolicy, 'mode' | 'providers'>,
+  provider?: string | null,
+  globalOverride?: 'off' | 'shadow' | 'enforce' | null,
+  isFallback: boolean = false
+): 'off' | 'shadow' | 'enforce' {
+  if (isFallback) return 'shadow';
+  const canon = canonicalProvider(provider);
+  const providerMode = canon ? rawPolicy.providers?.[canon]?.mode : undefined;
+  if (globalOverride === 'off') return 'off';
+  if (globalOverride === 'shadow') return providerMode === 'off' ? 'off' : 'shadow';
+  return providerMode ?? globalOverride ?? rawPolicy.mode ?? 'shadow';
+}
+
+/** Resolves merged Pro or Non-Pro tier thresholds for a provider. */
+export function resolveProviderTierConfig(
+  policy: Pick<FullWatermarkPolicy, 'pro' | 'nonPro' | 'providers'>,
+  provider: string | null | undefined,
+  tier: 'pro'
+): FullWatermarkPolicy['pro'];
+export function resolveProviderTierConfig(
+  policy: Pick<FullWatermarkPolicy, 'pro' | 'nonPro' | 'providers'>,
+  provider: string | null | undefined,
+  tier: 'non_pro'
+): FullWatermarkPolicy['nonPro'];
+export function resolveProviderTierConfig(
+  policy: Pick<FullWatermarkPolicy, 'pro' | 'nonPro' | 'providers'>,
+  provider: string | null | undefined,
+  tier: 'pro' | 'non_pro'
+): FullWatermarkPolicy['pro'] | FullWatermarkPolicy['nonPro'] {
+  const canon = canonicalProvider(provider);
+  const ov = canon ? policy.providers?.[canon] : undefined;
+  if (tier === 'non_pro') {
+    return ov?.nonPro ? { ...policy.nonPro, ...ov.nonPro } : policy.nonPro;
+  }
+  return ov?.pro ? { ...policy.pro, ...ov.pro } : policy.pro;
+}
+
+/** Resolves merged advisory configuration for a provider. */
+export function resolveAdvisoryConfig(
+  policy: Pick<FullWatermarkPolicy, 'pro' | 'advisory' | 'providers'> | undefined | null,
+  provider?: string | null
+): AdvisoryPolicyConfig {
+  const pro = policy ? resolveProviderTierConfig(policy as FullWatermarkPolicy, provider, 'pro') : DEFAULT_WATERMARK_POLICY.pro;
+  const base = defaultAdvisoryConfig(pro.drainPct, pro.extractionWindowHours);
+  const canon = canonicalProvider(provider);
+  const globalAdv = policy?.advisory;
+  const provAdv = canon ? policy?.providers?.[canon]?.advisory : undefined;
+  return {
+    enabled: provAdv?.enabled ?? globalAdv?.enabled ?? base.enabled,
+    maximizeMinRemainingPct: provAdv?.maximizeMinRemainingPct ?? globalAdv?.maximizeMinRemainingPct ?? base.maximizeMinRemainingPct,
+    conserveMaxRemainingPct: provAdv?.conserveMaxRemainingPct ?? globalAdv?.conserveMaxRemainingPct ?? base.conserveMaxRemainingPct,
+    extractionWindowHours: provAdv?.extractionWindowHours ?? globalAdv?.extractionWindowHours ?? base.extractionWindowHours,
+    shortWindowExtractionHours: provAdv?.shortWindowExtractionHours ?? globalAdv?.shortWindowExtractionHours ?? base.shortWindowExtractionHours,
+  };
 }
 
 export interface AccountClassification {
@@ -625,6 +733,231 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
     }
   }
 
+  const basePro: FullWatermarkPolicy['pro'] = {
+    drainPct: proDrainPct,
+    drainRecoveryPct: proDrainRecoveryPct,
+    hardStopPct: proHardStopPct,
+    hardStopRecoveryPct: proHardStopRecoveryPct,
+    fallbackMinDwellSec,
+    recoveryDwellSec,
+    rotationStrategy,
+    urgencyFloorPct,
+    terminalFloorPct,
+    extractionWindowHours,
+    minStandbyWeight,
+    weightSteps,
+    weightMinDwellSec,
+  };
+  const baseNonPro: FullWatermarkPolicy['nonPro'] = {
+    drainPct: nonProDrainPct,
+    drainRecoveryPct: nonProDrainRecoveryPct,
+    hardStopPct: nonProHardStopPct,
+    hardStopRecoveryPct: nonProHardStopRecoveryPct,
+  };
+
+  const parseAdvisoryBlock = (
+    rawAdv: unknown,
+    fallback: AdvisoryPolicyConfig,
+    ctxLabel: string
+  ): AdvisoryPolicyConfig | undefined => {
+    if (rawAdv === undefined || rawAdv === null) return undefined;
+    if (typeof rawAdv !== 'object' || Array.isArray(rawAdv)) {
+      errors.push(`Property '${ctxLabel}' must be a mapping/object`);
+      return undefined;
+    }
+    const advObj = rawAdv as Record<string, unknown>;
+    const enabledRaw = getProp(advObj, 'enabled', 'enabled');
+    let enabled = fallback.enabled;
+    if (enabledRaw !== undefined) {
+      if (typeof enabledRaw !== 'boolean') {
+        errors.push(`Property '${ctxLabel}.enabled' must be a boolean`);
+      } else {
+        enabled = enabledRaw;
+      }
+    }
+    const maxRem = readNumber('maximizeMinRemainingPct', 'maximize_min_remaining_pct', fallback.maximizeMinRemainingPct, advObj);
+    const minConserve = readNumber('conserveMaxRemainingPct', 'conserve_max_remaining_pct', fallback.conserveMaxRemainingPct, advObj);
+    const extH = readNumber('extractionWindowHours', 'extraction_window_hours', fallback.extractionWindowHours, advObj);
+    const shortExtH = readNumber('shortWindowExtractionHours', 'short_window_extraction_hours', fallback.shortWindowExtractionHours, advObj);
+    if (minConserve < 0 || minConserve > 100 || maxRem < 0 || maxRem > 100) {
+      errors.push(`Advisory percentages in '${ctxLabel}' must be between 0 and 100`);
+    }
+    if (minConserve >= maxRem) {
+      errors.push(`'${ctxLabel}.conserveMaxRemainingPct' (${minConserve}) must be strictly less than 'maximizeMinRemainingPct' (${maxRem})`);
+    }
+    if (extH <= 0 || extH > 168) {
+      errors.push(`'${ctxLabel}.extractionWindowHours' must be in (0, 168], got ${extH}`);
+    }
+    if (shortExtH <= 0 || shortExtH > 24) {
+      errors.push(`'${ctxLabel}.shortWindowExtractionHours' must be in (0, 24], got ${shortExtH}`);
+    }
+    return {
+      enabled,
+      maximizeMinRemainingPct: maxRem,
+      conserveMaxRemainingPct: minConserve,
+      extractionWindowHours: extH,
+      shortWindowExtractionHours: shortExtH,
+    };
+  };
+
+  const baseAdvisoryDefault = defaultAdvisoryConfig(proDrainPct, extractionWindowHours);
+  const rawAdvisory = getProp(raw, 'advisory', 'advisory');
+  const parsedAdvisory = parseAdvisoryBlock(rawAdvisory, baseAdvisoryDefault, 'advisory');
+  const resolvedBaseAdvisory = parsedAdvisory ?? baseAdvisoryDefault;
+
+  let providers: Partial<Record<CanonicalProvider, ProviderPolicyOverride>> | undefined;
+  const rawProviders = getProp(raw, 'providers', 'providers');
+  if (rawProviders !== undefined && rawProviders !== null) {
+    if (typeof rawProviders !== 'object' || Array.isArray(rawProviders)) {
+      errors.push("Property 'providers' must be a mapping/object");
+    } else {
+      const seenCanonical = new Map<CanonicalProvider, string>();
+      const outProviders: Partial<Record<CanonicalProvider, ProviderPolicyOverride>> = {};
+      for (const [rawKey, rawOverride] of Object.entries(rawProviders as Record<string, unknown>)) {
+        if (rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') {
+          errors.push(`Unsafe provider key '${rawKey}' is forbidden`);
+          continue;
+        }
+        const canon = canonicalProvider(rawKey);
+        if (!canon) {
+          errors.push(`Unknown provider '${rawKey}' in 'providers' (allowed: claude, codex, antigravity, gemini, deepseek)`);
+          continue;
+        }
+        if (seenCanonical.has(canon)) {
+          errors.push(`Duplicate canonical provider '${canon}' in 'providers' (keys '${seenCanonical.get(canon)}' and '${rawKey}')`);
+          continue;
+        }
+        seenCanonical.set(canon, rawKey);
+        if (rawOverride === null || rawOverride === undefined) {
+          outProviders[canon] = {};
+          continue;
+        }
+        if (typeof rawOverride !== 'object' || Array.isArray(rawOverride)) {
+          errors.push(`Property 'providers.${rawKey}' must be a mapping/object`);
+          continue;
+        }
+        const ovObj = rawOverride as Record<string, unknown>;
+        const provOverride: ProviderPolicyOverride = {};
+
+        const ovMode = ovObj.mode;
+        if (ovMode !== undefined) {
+          if (ovMode !== 'off' && ovMode !== 'shadow' && ovMode !== 'enforce') {
+            errors.push(`Invalid 'providers.${rawKey}.mode' '${String(ovMode)}': must be 'off', 'shadow', or 'enforce'`);
+          } else {
+            provOverride.mode = ovMode;
+          }
+        }
+
+        const ovProRaw = getProp(ovObj, 'pro', 'pro');
+        if (ovProRaw !== undefined && ovProRaw !== null) {
+          if (typeof ovProRaw !== 'object' || Array.isArray(ovProRaw)) {
+            errors.push(`Property 'providers.${rawKey}.pro' must be a mapping/object`);
+          } else {
+            const pObj = ovProRaw as Record<string, unknown>;
+            const dp = readNumber('drainPct', 'drain_pct', basePro.drainPct, pObj);
+            const drp = readNumber('drainRecoveryPct', 'drain_recovery_pct', basePro.drainRecoveryPct, pObj);
+            const hsp = readNumber('hardStopPct', 'hard_stop_pct', basePro.hardStopPct, pObj);
+            const hsrp = readNumber('hardStopRecoveryPct', 'hard_stop_recovery_pct', basePro.hardStopRecoveryPct, pObj);
+            const fmds = readNumber('fallbackMinDwellSec', 'fallback_min_dwell_sec', basePro.fallbackMinDwellSec, pObj);
+            const rds = readNumber('recoveryDwellSec', 'recovery_dwell_sec', basePro.recoveryDwellSec, pObj);
+            const rawStrat = getProp(pObj, 'rotationStrategy', 'rotation_strategy') ?? basePro.rotationStrategy;
+            if (rawStrat !== 'balanced' && rawStrat !== 'burn_urgency') {
+              errors.push(`Invalid 'providers.${rawKey}.pro.rotationStrategy' '${String(rawStrat)}'`);
+            }
+            const ufp = readNumber('urgencyFloorPct', 'urgency_floor_pct', Math.min(100, Math.max(basePro.urgencyFloorPct, dp + 1)), pObj);
+            const tfp = readNumber('terminalFloorPct', 'terminal_floor_pct', hsp + 1, pObj);
+            const ewh = readNumber('extractionWindowHours', 'extraction_window_hours', basePro.extractionWindowHours, pObj);
+            const msw = readNumber('minStandbyWeight', 'min_standby_weight', basePro.minStandbyWeight, pObj);
+            const wmds = readNumber('weightMinDwellSec', 'weight_min_dwell_sec', basePro.weightMinDwellSec, pObj);
+
+            for (const [fn, fv] of [['drainPct', dp], ['drainRecoveryPct', drp], ['hardStopPct', hsp], ['hardStopRecoveryPct', hsrp]] as const) {
+              if (fv < 0 || fv > 100) errors.push(`Percentage 'providers.${rawKey}.pro.${fn}' must be between 0 and 100, got ${fv}`);
+            }
+            if (hsp >= dp) errors.push(`'providers.${rawKey}.pro.hardStopPct' (${hsp}) must be strictly less than drainPct (${dp})`);
+            if (dp >= drp) errors.push(`'providers.${rawKey}.pro.drainRecoveryPct' (${drp}) must be strictly greater than drainPct (${dp})`);
+            if (hsp >= hsrp) errors.push(`'providers.${rawKey}.pro.hardStopRecoveryPct' (${hsrp}) must be strictly greater than hardStopPct (${hsp})`);
+            if (ufp <= dp || ufp > 100) errors.push(`'providers.${rawKey}.pro.urgencyFloorPct' (${ufp}) must be > drainPct (${dp}) and <= 100`);
+            if (tfp <= hsp || tfp > 100) errors.push(`'providers.${rawKey}.pro.terminalFloorPct' (${tfp}) must be > hardStopPct (${hsp}) and <= 100`);
+
+            let ws = basePro.weightSteps;
+            const rawWs = getProp(pObj, 'weightSteps', 'weight_steps');
+            if (rawWs !== undefined && rawWs !== null) {
+              if (!Array.isArray(rawWs) || rawWs.length === 0) {
+                errors.push(`Property 'providers.${rawKey}.pro.weightSteps' must be a non-empty array`);
+              } else {
+                const parsedWs: number[] = [];
+                for (let i = 0; i < rawWs.length; i++) {
+                  const s = rawWs[i];
+                  if (typeof s !== 'number' || !Number.isInteger(s) || s < 2 || s > 100 || (i > 0 && s <= rawWs[i - 1])) {
+                    errors.push(`Invalid 'providers.${rawKey}.pro.weightSteps[${i}]': ${String(s)}`);
+                  } else {
+                    parsedWs.push(s);
+                  }
+                }
+                if (parsedWs.length === rawWs.length) ws = parsedWs;
+              }
+            }
+
+            provOverride.pro = {
+              drainPct: dp,
+              drainRecoveryPct: drp,
+              hardStopPct: hsp,
+              hardStopRecoveryPct: hsrp,
+              fallbackMinDwellSec: fmds,
+              recoveryDwellSec: rds,
+              rotationStrategy: rawStrat === 'burn_urgency' ? 'burn_urgency' : 'balanced',
+              urgencyFloorPct: ufp,
+              terminalFloorPct: tfp,
+              extractionWindowHours: ewh,
+              minStandbyWeight: msw,
+              weightSteps: ws,
+              weightMinDwellSec: wmds,
+            };
+          }
+        }
+
+        const ovNonProRaw = getProp(ovObj, 'nonPro', 'non_pro');
+        if (ovNonProRaw !== undefined && ovNonProRaw !== null) {
+          if (typeof ovNonProRaw !== 'object' || Array.isArray(ovNonProRaw)) {
+            errors.push(`Property 'providers.${rawKey}.nonPro' must be a mapping/object`);
+          } else {
+            const npObj = ovNonProRaw as Record<string, unknown>;
+            const dp = readNumber('drainPct', 'drain_pct', baseNonPro.drainPct, npObj);
+            const drp = readNumber('drainRecoveryPct', 'drain_recovery_pct', baseNonPro.drainRecoveryPct, npObj);
+            const hsp = readNumber('hardStopPct', 'hard_stop_pct', baseNonPro.hardStopPct, npObj);
+            const hsrp = readNumber('hardStopRecoveryPct', 'hard_stop_recovery_pct', baseNonPro.hardStopRecoveryPct, npObj);
+            for (const [fn, fv] of [['drainPct', dp], ['drainRecoveryPct', drp], ['hardStopPct', hsp], ['hardStopRecoveryPct', hsrp]] as const) {
+              if (fv < 0 || fv > 100) errors.push(`Percentage 'providers.${rawKey}.nonPro.${fn}' must be between 0 and 100, got ${fv}`);
+            }
+            if (hsp >= dp) errors.push(`'providers.${rawKey}.nonPro.hardStopPct' (${hsp}) must be strictly less than drainPct (${dp})`);
+            if (dp >= drp) errors.push(`'providers.${rawKey}.nonPro.drainRecoveryPct' (${drp}) must be strictly greater than drainPct (${dp})`);
+            if (hsp >= hsrp) errors.push(`'providers.${rawKey}.nonPro.hardStopRecoveryPct' (${hsrp}) must be strictly greater than hardStopPct (${hsp})`);
+            provOverride.nonPro = {
+              drainPct: dp,
+              drainRecoveryPct: drp,
+              hardStopPct: hsp,
+              hardStopRecoveryPct: hsrp,
+            };
+          }
+        }
+
+        const ovAdvRaw = getProp(ovObj, 'advisory', 'advisory');
+        const ovAdvBase = provOverride.pro
+          ? defaultAdvisoryConfig(provOverride.pro.drainPct ?? basePro.drainPct, provOverride.pro.extractionWindowHours ?? basePro.extractionWindowHours)
+          : resolvedBaseAdvisory;
+        const parsedOvAdv = parseAdvisoryBlock(ovAdvRaw, ovAdvBase, `providers.${rawKey}.advisory`);
+        if (parsedOvAdv) {
+          provOverride.advisory = parsedOvAdv;
+        }
+
+        outProviders[canon] = provOverride;
+      }
+      if (Object.keys(outProviders).length > 0) {
+        providers = outProviders;
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors };
   }
@@ -637,27 +970,10 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
       intervalSec,
       applyLatencySec,
       burnRateMax,
-      pro: {
-        drainPct: proDrainPct,
-        drainRecoveryPct: proDrainRecoveryPct,
-        hardStopPct: proHardStopPct,
-        hardStopRecoveryPct: proHardStopRecoveryPct,
-        fallbackMinDwellSec,
-        recoveryDwellSec,
-        rotationStrategy,
-        urgencyFloorPct,
-        terminalFloorPct,
-        extractionWindowHours,
-        minStandbyWeight,
-        weightSteps,
-        weightMinDwellSec,
-      },
-      nonPro: {
-        drainPct: nonProDrainPct,
-        drainRecoveryPct: nonProDrainRecoveryPct,
-        hardStopPct: nonProHardStopPct,
-        hardStopRecoveryPct: nonProHardStopRecoveryPct,
-      },
+      pro: basePro,
+      nonPro: baseNonPro,
+      ...(parsedAdvisory ? { advisory: parsedAdvisory } : {}),
+      ...(providers ? { providers } : {}),
       classificationRules,
     },
   };
@@ -866,6 +1182,23 @@ export class CpaPolicyLoader {
 
   public getModeOverride(): 'off' | 'shadow' | 'enforce' | null {
     return this.modeOverride;
+  }
+
+  public getGlobalModeOverride(): 'off' | 'shadow' | 'enforce' | null {
+    if (this.modeOverride === 'off' || this.modeOverride === 'shadow' || this.modeOverride === 'enforce') {
+      return this.modeOverride;
+    }
+    const raw = process.env.CPA_ROUTING_MODE?.trim();
+    return raw === 'off' || raw === 'shadow' || raw === 'enforce' ? raw : null;
+  }
+
+  public isFallbackShadow(): boolean {
+    return this.lastErrorSignature !== null;
+  }
+
+  /** Raw loaded policy without effectiveRoutingMode() overwriting policy.mode. */
+  public getRawPolicy(): FullWatermarkPolicy {
+    return structuredClone(this.currentPolicy);
   }
 
   /**

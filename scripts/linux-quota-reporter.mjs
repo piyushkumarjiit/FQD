@@ -290,6 +290,43 @@ function syncCooldownMarker(provider, info) {
   } catch {}
 }
 
+function clearGuidanceMarker(provider) {
+  for (const p of [
+    join(CACHE_DIR, `fqd-guidance-${provider}.txt`),
+    join(CACHE_DIR, `fqd-guidance-${provider}.json`),
+  ]) {
+    try {
+      unlinkSync(p);
+    } catch (e) {
+      if (e?.code !== 'ENOENT') logError(`guidance unlink error: ${e.message}`);
+    }
+  }
+}
+
+function syncGuidanceMarker(provider, info) {
+  const g = info?.guidance;
+  if (!info || info.paused || (g !== 'maximize' && g !== 'conserve')) {
+    clearGuidanceMarker(provider);
+    return;
+  }
+  const jsonPath = join(CACHE_DIR, `fqd-guidance-${provider}.json`);
+  const txtPath = join(CACHE_DIR, `fqd-guidance-${provider}.txt`);
+  const payload = {
+    accountId: info.accountId || null,
+    provider,
+    guidance: g,
+    reason: info.guidanceReason || null,
+    resetsAt: info.resetsAt || null,
+    updatedAt: new Date().toISOString(),
+  };
+  const tag = g === 'maximize' ? '[FQD MAXIMIZE]' : '[FQD CONSERVE]';
+  const textLine = `${tag} ${provider}: ${payload.reason || (g === 'maximize' ? 'Prefer this account' : 'Conserve quota')}\n`;
+  try {
+    writeAtomic(jsonPath, JSON.stringify(payload, null, 2) + '\n');
+    writeAtomic(txtPath, textLine);
+  } catch {}
+}
+
 function jitteredMs(baseSec) {
   return Math.round(baseSec * 1000 * (0.8 + Math.random() * 0.4));
 }
@@ -1049,6 +1086,7 @@ async function runProvider(provider, opts) {
               state.lastUsageTs = Math.max(state.lastUsageTs || 0, ...events.map((e) => e.ts));
             }
             syncCooldownMarker(provider, uResp.json);
+            syncGuidanceMarker(provider, uResp.json);
             saveState(provider, state);
           } else {
             state.fqdBackoffUntil = now + 300_000;
@@ -1063,16 +1101,21 @@ async function runProvider(provider, opts) {
     }
 
     // 2. If paused in FQD, never call upstream provider APIs
-    if (state.paused) return;
+    if (state.paused) {
+      clearGuidanceMarker(provider);
+      return;
+    }
 
     // 3. Quarantine halt is identity-locked (email + refresh_token hash) and NEVER bypassed by --force/--seed
     if (state.quarantinedIdKey && state.quarantinedIdKey === idInfo.idKey && !idInfo.loggedOut) {
       syncCooldownMarker(provider, { provider, status: 'quarantined', reason: 'Quarantined locally (403 TOS)' });
+      clearGuidanceMarker(provider);
       return;
     }
 
     // 4. Logout transition (zero upstream calls)
     if (idInfo.loggedOut) {
+      clearGuidanceMarker(provider);
       const wasLoggedOut = state.lastStatus === 'logged_out';
       if (!wasLoggedOut || opts.force) {
         state.lastStatus = 'logged_out';
@@ -1094,6 +1137,7 @@ async function runProvider(provider, opts) {
 
     // 5. Reauth halt (mtime-based recovery)
     if (state.haltedCredMtimeMs && state.haltedCredMtimeMs === idInfo.credMtime && idInfo.credMtime > 0) {
+      clearGuidanceMarker(provider);
       return;
     }
     if (state.backoffUntil && now < state.backoffUntil) {
@@ -1132,8 +1176,11 @@ async function runProvider(provider, opts) {
     }
 
     state.lastStatus = extracted.status;
-    if (extracted.status === 'quarantined' || extracted.status === 'rate_limited') {
-      syncCooldownMarker(provider, { provider, status: extracted.status, reason: extracted.errorMessage });
+    if (extracted.status === 'quarantined' || extracted.status === 'rate_limited' || extracted.status === 'reauth_required') {
+      clearGuidanceMarker(provider);
+      if (extracted.status === 'quarantined' || extracted.status === 'rate_limited') {
+        syncCooldownMarker(provider, { provider, status: extracted.status, reason: extracted.errorMessage });
+      }
     }
     saveState(provider, state);
 
@@ -1163,6 +1210,7 @@ async function runProvider(provider, opts) {
       state.paused = Boolean(qResp.json.paused);
       if (state.paused) state.pausedCheckAt = Date.now() + PAUSED_CHECK_TTL_MS;
       syncCooldownMarker(provider, qResp.json);
+      syncGuidanceMarker(provider, qResp.json);
     }
     saveState(provider, state);
   } finally {

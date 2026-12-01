@@ -13,6 +13,9 @@ import {
   CpaPolicyLoader,
   classifyAccount,
   statusLevelsOf,
+  canonicalProvider,
+  resolveProviderMode,
+  resolveProviderTierConfig,
   DEFAULT_ACCOUNT_CLASSIFICATION,
   type AccountClassification,
   type FullWatermarkPolicy,
@@ -243,21 +246,37 @@ export class CpaWatermarkService {
   ): Promise<CpaWatermarkRunResult> {
     const currentNow = simulatedNow ?? this.now();
     const policy = this.policyLoader.getPolicy();
+    const globalOverride: 'off' | 'shadow' | 'enforce' | null =
+      typeof (this.policyLoader as any).getGlobalModeOverride === 'function'
+        ? (this.policyLoader as any).getGlobalModeOverride()
+        : null;
+    const isFallback: boolean =
+      typeof (this.policyLoader as any).isFallbackShadow === 'function'
+        ? (this.policyLoader as any).isFallbackShadow()
+        : false;
     const mode = policy.mode ?? 'shadow';
+    const providerKeys = Object.keys(policy.providers ?? {});
+    const allConfiguredOff =
+      resolveProviderMode(policy, null, globalOverride, isFallback) === 'off' &&
+      providerKeys.every((p) => resolveProviderMode(policy, p, globalOverride, isFallback) === 'off');
 
-    if (mode === 'off') {
+    if (allConfiguredOff) {
       this.lastPlansList = [];
       this.lastRunBlocked = null;
       this.lastWritesCount = { ok: 0, error: 0, skipped: 0 };
       return { mode: 'off', applied: false, plans: [], writes: 0, blocked: null };
     }
 
-    const writesActive = await this.engineWritesActive(currentNow);
+    const anyEnforceConfigured =
+      resolveProviderMode(policy, null, globalOverride, isFallback) === 'enforce' ||
+      providerKeys.some((p) => resolveProviderMode(policy, p, globalOverride, isFallback) === 'enforce');
+
+    const writesActive = anyEnforceConfigured ? await this.engineWritesActive(currentNow) : false;
     let blocked: string | null = null;
-    let effectiveMode = mode;
-    if (mode === 'enforce' && !writesActive) {
+    let effectiveGlobalOverride = globalOverride;
+    if (anyEnforceConfigured && !writesActive) {
       blocked = 'strategy';
-      effectiveMode = 'shadow';
+      effectiveGlobalOverride = 'shadow';
     }
 
     // Say so once when enforce mode cannot write, instead of failing silently.
@@ -335,9 +354,12 @@ export class CpaWatermarkService {
 
     // Adapt policy config for the engine
     const enginePolicyCfg: WatermarkPolicyConfig = {
-      mode: effectiveMode,
+      mode,
+      globalModeOverride: effectiveGlobalOverride,
+      isFallbackShadow: isFallback,
       pro: policy.pro,
       nonPro: policy.nonPro,
+      providers: policy.providers,
       burnRateMax: policy.burnRateMax ?? 15,
       intervalSec: policy.intervalSec ?? 60,
       applyLatencySec: policy.applyLatencySec ?? 5,
@@ -377,8 +399,8 @@ export class CpaWatermarkService {
     const plans = this.buildWeightPlans(snapshots, computation, currentNow);
     this.lastPlansList = plans;
 
-    // If shadow mode or blocked, persist state audit and return without executing writes
-    if (effectiveMode !== 'enforce' || blocked !== null) {
+    // If shadow/off or blocked (no writeBatch entries), persist state audit and return without executing writes
+    if (computation.writeBatch.length === 0 || blocked !== null) {
       try {
         this.watermarkStore.saveState(this.engineState, 'eval', policy);
       } catch (err) {
@@ -552,12 +574,10 @@ export class CpaWatermarkService {
       }
 
       const snapProvider = (
-        ['antigravity', 'claude', 'codex', 'deepseek'].includes(classification.provider)
-          ? classification.provider
-          : ['antigravity', 'claude', 'codex', 'deepseek'].includes(account.providerType)
-          ? account.providerType
-          : 'claude'
-      ) as 'antigravity' | 'claude' | 'codex' | 'deepseek';
+        canonicalProvider(classification.provider !== 'auto' ? classification.provider : null) ??
+        canonicalProvider(account.providerType) ??
+        'claude'
+      ) as WatermarkSnapshot['provider'];
 
       let weeklyRemainingPct: number | null = null;
       let weeklyResetsAtMs: number | null = null;
@@ -824,11 +844,18 @@ export class CpaWatermarkService {
       });
     }
 
-    // 3. Find CPA link and update routing / dispatch write if automatic writes active
+    // 3. Find CPA link and update routing / dispatch write if automatic writes active for this provider
     const link = this.store.getCpaLink(accountId);
     if (link) {
       const routing = this.store.getCpaLinkRouting(accountId) || {};
-      const writesActive = await this.engineWritesActive(now);
+      const account = this.store.getAccount(accountId);
+      const policy = this.policyLoader.getPolicy();
+      const classification = classifyAccount(link.cpaName, policy.classificationRules);
+      const providerKey =
+        canonicalProvider(classification.provider !== 'auto' ? classification.provider : null) ??
+        canonicalProvider(account?.providerType) ??
+        'claude';
+      const writesActive = await this.engineWritesActive(now, providerKey);
 
       if (writesActive) {
         this.store.updateCpaLinkRouting(accountId, {
@@ -960,9 +987,14 @@ export class CpaWatermarkService {
     }
 
     const routing = this.store.getCpaLinkRouting(accountId) || {};
+    const account = this.store.getAccount(accountId);
     const policy = this.policyLoader.getPolicy();
     const classification = classifyAccount(link.cpaName, policy.classificationRules);
-    const writesActive = await this.engineWritesActive(now);
+    const providerKey =
+      canonicalProvider(classification.provider !== 'auto' ? classification.provider : null) ??
+      canonicalProvider(account?.providerType) ??
+      'claude';
+    const writesActive = await this.engineWritesActive(now, providerKey);
     const policyManages = classification.managed !== false;
 
     if (writesActive && policyManages) {
@@ -1082,10 +1114,24 @@ export class CpaWatermarkService {
     this.store.setSetting('routing_provenance_v1', '1');
   }
 
-  private async engineWritesActive(currentNow: number = this.now()): Promise<boolean> {
+  private async engineWritesActive(currentNow: number = this.now(), provider?: string | null): Promise<boolean> {
     const policy = this.policyLoader.getPolicy();
-    const mode = policy.mode ?? 'shadow';
-    if (mode !== 'enforce') {
+    const globalOverride: 'off' | 'shadow' | 'enforce' | null =
+      typeof (this.policyLoader as any).getGlobalModeOverride === 'function'
+        ? (this.policyLoader as any).getGlobalModeOverride()
+        : null;
+    const isFallback: boolean =
+      typeof (this.policyLoader as any).isFallbackShadow === 'function'
+        ? (this.policyLoader as any).isFallbackShadow()
+        : false;
+
+    const isEnforce = provider
+      ? resolveProviderMode(policy, provider, globalOverride, isFallback) === 'enforce'
+      : resolveProviderMode(policy, null, globalOverride, isFallback) === 'enforce' ||
+        Object.keys(policy.providers ?? {}).some(
+          (p) => resolveProviderMode(policy, p, globalOverride, isFallback) === 'enforce'
+        );
+    if (!isEnforce) {
       return false;
     }
 
@@ -1169,9 +1215,15 @@ export class CpaWatermarkService {
         }
       }
 
-      // Tight / exhausted levels come from the policy for this account's tier.
+      // Tight / exhausted levels come from the policy for this account's provider and tier.
       const classification = classifyAccount(link.cpaName, policy.classificationRules);
-      const levels = classification.tier === 'non_pro' ? policy.nonPro : policy.pro;
+      const providerKey =
+        canonicalProvider(classification.provider !== 'auto' ? classification.provider : null) ??
+        canonicalProvider(account.providerType);
+      const levels =
+        classification.tier === 'non_pro'
+          ? resolveProviderTierConfig(policy, providerKey, 'non_pro')
+          : resolveProviderTierConfig(policy, providerKey, 'pro');
       classifications.set(link.accountId, classification);
 
       const evalResult = evaluateAccountTripwire(

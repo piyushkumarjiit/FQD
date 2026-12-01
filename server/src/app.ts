@@ -24,13 +24,15 @@ import type { CpaWatermarkService } from './cpaWatermarkService';
 import {
   CpaPolicyLoader,
   classifyAccount,
+  canonicalProvider,
+  resolveProviderTierConfig,
   DEFAULT_WATERMARK_POLICY,
   effectiveRoutingMode,
   statusLevelsOf,
   type FullWatermarkPolicy,
 } from './cpaWatermarkPolicy';
 import { validateRoutingConfig, type RoutingConfig } from '../../src/services/cpa/routingPlanner';
-import { QuotaCache, QuotaQuery } from './quotaCache';
+import { QuotaCache, QuotaQuery, projectLocalAccount, computeLocalAdvisory } from './quotaCache';
 import { renderMetrics } from './metrics';
 import { TelemetryService } from './telemetry';
 import { sendTelegram } from './notify';
@@ -267,8 +269,16 @@ async function handleApi(
   /** Tight / exhausted levels for one account, by its policy tier. */
   const levelsFor = (accountId: string, fallbackName: string) => {
     const policy = activePolicy();
+    const account = store.getAccount(accountId);
     const cls = classifyAccount(store.getCpaLink(accountId)?.cpaName ?? fallbackName, policy.classificationRules);
-    return { cls, levels: cls.tier === 'non_pro' ? policy.nonPro : policy.pro };
+    const provKey =
+      canonicalProvider(cls.provider !== 'auto' ? cls.provider : null) ??
+      canonicalProvider(account?.providerType);
+    const levels =
+      cls.tier === 'non_pro'
+        ? resolveProviderTierConfig(policy, provKey, 'non_pro')
+        : resolveProviderTierConfig(policy, provKey, 'pro');
+    return { cls, levels };
   };
 
   if (path === '/api/health') return send(res, 200, { ok: true });
@@ -408,27 +418,42 @@ async function handleApi(
 
     const summarizeLocalState = (acc: ReturnType<Store['getAccount']>) => {
       if (!acc) {
-        return { paused: false, status: 'not_configured', reason: null as string | null, resetsAt: null as string | null };
+        return {
+          paused: false,
+          status: 'not_configured',
+          reason: null as string | null,
+          resetsAt: null as string | null,
+          guidance: 'normal' as const,
+          guidanceReason: null as string | null,
+        };
       }
       const now = Date.now();
-      const buckets = acc.latestSnapshot?.buckets || [];
+      const proj = projectLocalAccount(acc, now);
+      const buckets = proj.snapshot?.buckets || [];
       const futureResets = buckets
         .map((b) => (b.resetsAt ? new Date(b.resetsAt).getTime() : NaN))
         .filter((ms) => !Number.isNaN(ms) && ms > now);
       const earliestResetMs = futureResets.length ? Math.min(...futureResets) : null;
       const resetsAt = earliestResetMs ? new Date(earliestResetMs).toISOString() : null;
-      let status = acc.latestSnapshot?.status || acc.lastStatus || 'ok';
-      if (!acc.isActive) {
-        status = 'paused';
-      } else if (status === 'rate_limited' && buckets.length > 0 && futureResets.length === 0) {
-        status = 'ok';
-      }
+      const status = proj.status;
       const reason = !acc.isActive
         ? 'Paused in FQD'
         : status === 'ok'
           ? null
-          : acc.lastError || acc.latestSnapshot?.errorMessage || null;
-      return { paused: !acc.isActive, status, reason, resetsAt };
+          : proj.error;
+      const adv = computeLocalAdvisory(
+        { isActive: acc.isActive, providerType: acc.providerType, status, snapshot: proj.snapshot },
+        activePolicy(),
+        now
+      );
+      return {
+        paused: !acc.isActive,
+        status,
+        reason,
+        resetsAt,
+        guidance: adv.guidance,
+        guidanceReason: adv.guidanceReason,
+      };
     };
 
     if (path === '/api/local/usage') {
