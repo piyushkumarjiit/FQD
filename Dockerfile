@@ -34,7 +34,7 @@ ENV NODE_ENV=production \
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/web/dist ./web/dist
 
-RUN mkdir -p /app/data && chown -R node:node /app/data
+RUN apk upgrade --no-cache && mkdir -p /app/data && chown -R node:node /app/data
 USER node
 
 EXPOSE 1455
