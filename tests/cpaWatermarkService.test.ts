@@ -7,6 +7,7 @@ import { CpaPolicyLoader, FullWatermarkPolicy, DEFAULT_WATERMARK_POLICY } from '
 import { CpaWatermarkStore } from '../server/src/cpaWatermarkStore';
 import { CpaTransport } from '../src/services/cpa/CpaTransport';
 import { CpaCredential } from '../src/services/cpa/types';
+import { buildQuotaView, filterQuotaView } from '../server/src/quotaCache';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -760,6 +761,129 @@ async function runTests() {
     pass('Engine state and generation persist to SQLite and restore cleanly across service restarts');
   } catch (err) {
     fail('Engine state and generation persist to SQLite and restore cleanly across service restarts', err);
+  }
+
+  // Test 12: Manual polling mode does not mark accounts stale or disable them in enforce mode
+  console.log('\n[Test 12] Manual polling mode prevents staleness demotion / disabling');
+  try {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'fqd-wm-manual-'));
+    const store = new Store(tmpDir, 'test.db', APP_SECRET);
+    const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
+
+    let patchCalls: Array<{ name: string; disabled: boolean; weight: number }> = [];
+    const mockTransport = {
+      async listCredentials(): Promise<CpaCredential[]> {
+        return [
+          { name: 'claude-manual-1.json', auth_index: 'idx-m1', provider: 'claude', weight: 100, disabled: false },
+          { name: 'claude-manual-2.json', auth_index: 'idx-m2', provider: 'claude', weight: 100, disabled: false },
+        ];
+      },
+      async getRoutingStrategy() {
+        return 'weighted-round-robin';
+      },
+      async patchCredentialDualBarrier(name: string, disabled: boolean, weight: number) {
+        patchCalls.push({ name, disabled, weight });
+      },
+      async patchFields() {
+        return { ok: true };
+      },
+    } as unknown as CpaTransport;
+
+    const policy: FullWatermarkPolicy = {
+      ...DEFAULT_WATERMARK_POLICY,
+      mode: 'enforce',
+      classificationRules: [
+        { pattern: 'claude-*', provider: 'claude', tier: 'pro', modality: 'subscription_pool', managed: true },
+      ],
+    };
+    const policyLoader = new MockPolicyLoader(policy);
+
+    store.upsertAccount({
+      id: 'acc-m1',
+      name: 'Claude Manual Old',
+      providerType: 'claude',
+      orderIndex: 0,
+      isActive: true,
+      createdAt: twoHoursAgo,
+      latestSnapshot: {
+        accountId: 'acc-m1',
+        providerType: 'claude',
+        planName: 'Pro',
+        status: 'ok',
+        fetchedAt: new Date(twoHoursAgo).toISOString(),
+        buckets: [
+          {
+            id: 'five_hour',
+            label: '5-hour',
+            windowType: 'session_5h',
+            remainingPercent: 85,
+            utilizationPercent: 15,
+            resetsAt: new Date(Date.now() + 3600000).toISOString(),
+            isExhausted: false,
+            severity: 'healthy',
+          },
+        ],
+      },
+    });
+    store.upsertCpaLink({
+      accountId: 'acc-m1',
+      cpaName: 'claude-manual-1.json',
+      authIndex: 'idx-m1',
+      identityKey: 'claude:idx-m1',
+      state: 'linked',
+      lastSeenAt: Date.now(),
+      unlinkedAt: null,
+      routingJson: JSON.stringify({ applied: 100, managed: true }),
+    });
+
+    // Account with no snapshot yet
+    store.upsertAccount({
+      id: 'acc-m2',
+      name: 'Claude Manual NoSnap',
+      providerType: 'claude',
+      orderIndex: 1,
+      isActive: true,
+      createdAt: twoHoursAgo,
+    });
+    store.upsertCpaLink({
+      accountId: 'acc-m2',
+      cpaName: 'claude-manual-2.json',
+      authIndex: 'idx-m2',
+      identityKey: 'claude:idx-m2',
+      state: 'linked',
+      lastSeenAt: Date.now(),
+      unlinkedAt: null,
+      routingJson: JSON.stringify({ applied: 100, managed: true }),
+    });
+
+    const manualTracker = { isPollingPaused: () => true, setReactive429Handler: () => {} } as any;
+    const service = new CpaWatermarkService({
+      store,
+      transport: mockTransport,
+      policyLoader,
+      tracker: manualTracker,
+    });
+
+    const result = await service.run();
+    assert(result.plans.length === 2, 'Both manual accounts evaluated');
+    for (const p of result.plans) {
+      assert(p.target > 0, `Expected weight > 0 in manual mode for ${p.cpaName}, got ${p.target} (${p.reason})`);
+      assert(!String(p.reason).includes('stale'), `Expected non-stale reason for ${p.cpaName}, got ${p.reason}`);
+    }
+    assert(
+      patchCalls.every((c) => !c.disabled && c.weight > 0),
+      `Expected no disabled=true writes in manual mode, got ${JSON.stringify(patchCalls)}`
+    );
+
+    const view = buildQuotaView(store.listAccounts(), { cpaLinks: store.listCpaLinks(), intervalSec: 0 });
+    const filtered = filterQuotaView(view, undefined, Date.now());
+    for (const acc of filtered.accounts) {
+      assert(acc.stale === false, `Expected stale=false in QuotaView when intervalSec=0 for ${acc.id}`);
+    }
+
+    pass('Manual polling mode does not mark accounts stale or disable them');
+  } catch (err) {
+    fail('Manual polling mode prevents staleness demotion / disabling', err);
   }
 
   console.log('\n========================================================');

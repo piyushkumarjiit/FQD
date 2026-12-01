@@ -160,8 +160,8 @@ export function buildQuotaView(
       : 0;
 
     const isStale = Boolean(snapshot?.isStale);
-    // local_linux accounts are event-driven (idle when not used), not stale after 3*intervalSec
-    const stale = isLocalLinux ? isStale : isStale || ageSeconds > 3 * intervalSec;
+    // local_linux accounts (event-driven) and manual-polling mode (intervalSec <= 0) do not go stale from age alone
+    const stale = isLocalLinux || intervalSec <= 0 ? isStale : isStale || ageSeconds > 3 * intervalSec;
 
     let status = snapshot?.status || acc.lastStatus || 'not_configured';
     let error = snapshot?.errorMessage || acc.lastError || null;
@@ -356,7 +356,7 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     const ageSeconds = !Number.isNaN(fetchedAtMs)
       ? Math.max(0, Math.round((t - fetchedAtMs) / 1000))
       : a.ageSeconds;
-    const stale = a.source === 'local_linux' ? a.stale : a.stale || ageSeconds > 3 * view.intervalSec;
+    const stale = a.source === 'local_linux' || view.intervalSec <= 0 ? a.stale : a.stale || ageSeconds > 3 * view.intervalSec;
     return { ...a, ageSeconds, stale };
   });
 

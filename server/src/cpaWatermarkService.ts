@@ -524,15 +524,18 @@ export class CpaWatermarkService {
         }
       }
 
-      // Compute staleness in seconds
+      // Compute staleness in seconds (do not penalize elapsed age when polling is manually paused)
+      const pollingPaused = Boolean(this.tracker?.isPollingPaused?.());
       let stalenessSec = 0;
-      if (snapshot?.fetchedAt) {
-        const fetchedMs = new Date(snapshot.fetchedAt).getTime();
-        if (!Number.isNaN(fetchedMs)) {
-          stalenessSec = Math.max(0, Math.round((currentNow - fetchedMs) / 1000));
+      if (!pollingPaused || snapshot?.isStale) {
+        if (snapshot?.fetchedAt) {
+          const fetchedMs = new Date(snapshot.fetchedAt).getTime();
+          if (!Number.isNaN(fetchedMs)) {
+            stalenessSec = Math.max(0, Math.round((currentNow - fetchedMs) / 1000));
+          }
+        } else {
+          stalenessSec = 9999;
         }
-      } else {
-        stalenessSec = 9999;
       }
 
       const cooldownUntil = routing.cooldownUntil ?? ((routing.at ?? 0) + DEFAULT_COOLDOWN_SEC * 1000);
