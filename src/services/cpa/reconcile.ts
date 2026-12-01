@@ -1,6 +1,32 @@
 import type { AccountCredentials, AccountEntity, ProviderType } from '../../models/types';
 import type { CpaCredential } from './types';
-import { isTerminalQuarantineError } from './CpaUsageProvider';
+import { isRateLimitStatusMessage, isTerminalQuarantineError } from './CpaUsageProvider';
+
+function classifyEntryStatus(entry: CpaCredential): {
+  statusHintDisabled: boolean;
+  statusHintRateLimited: boolean;
+  statusHintRequiresReauth: boolean;
+  cpaStatus: string | undefined;
+} {
+  const statusHintDisabled = entry.disabled === true || entry.status === 'disabled';
+  const statusHintRateLimited =
+    !statusHintDisabled &&
+    entry.requires_sign_in !== true &&
+    entry.status === 'error' &&
+    isRateLimitStatusMessage(entry.status_message);
+  const statusHintRequiresReauth =
+    !statusHintDisabled &&
+    !statusHintRateLimited &&
+    (entry.requires_sign_in === true || entry.status === 'error');
+  const cpaStatus = statusHintDisabled
+    ? 'disabled'
+    : statusHintRateLimited
+      ? 'rate_limited'
+      : statusHintRequiresReauth
+        ? 'error'
+        : entry.status || undefined;
+  return { statusHintDisabled, statusHintRateLimited, statusHintRequiresReauth, cpaStatus };
+}
 
 export type ServerAccount = AccountEntity;
 
@@ -180,15 +206,7 @@ export function reconcile(
 
       let acc = currentAccounts.find((a) => a.id === matchedLink.accountId);
 
-      const statusHintRequiresReauth =
-        entry.requires_sign_in === true || entry.status === 'error';
-      const statusHintDisabled = entry.disabled === true || entry.status === 'disabled';
-
-      const cpaStatus = statusHintDisabled
-        ? 'disabled'
-        : statusHintRequiresReauth
-          ? 'error'
-          : entry.status || undefined;
+      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
 
       const updatedCreds: AccountCredentials = {
         authType: 'cpa',
@@ -218,6 +236,9 @@ export function reconcile(
           if (termQuarantine.isQuarantined) {
             acc.lastStatus = 'quarantined';
             acc.lastError = entry.status_message || termQuarantine.reason;
+          } else if (statusHintRateLimited) {
+            acc.lastStatus = 'rate_limited';
+            acc.lastError = entry.status_message || 'Rate limited in CLIProxy';
           } else if (statusHintRequiresReauth) {
             acc.lastStatus = 'reauth_required';
             acc.lastError =
@@ -244,6 +265,11 @@ export function reconcile(
             acc.lastError = entry.status_message || termQuarantine.reason;
             accountUpserts.push({ ...acc });
             changed = true;
+          } else if (statusHintRateLimited && acc.lastStatus !== 'rate_limited' && acc.lastStatus !== 'quarantined') {
+            acc.lastStatus = 'rate_limited';
+            acc.lastError = entry.status_message || 'Rate limited in CLIProxy';
+            accountUpserts.push({ ...acc });
+            changed = true;
           } else if (statusHintRequiresReauth && acc.lastStatus !== 'reauth_required' && acc.lastStatus !== 'quarantined') {
             acc.lastStatus = 'reauth_required';
             acc.lastError =
@@ -252,6 +278,7 @@ export function reconcile(
             changed = true;
           } else if (
             !statusHintRequiresReauth &&
+            !statusHintRateLimited &&
             !termQuarantine.isQuarantined &&
             (acc.lastStatus === 'reauth_required' || acc.lastStatus === 'quarantined') &&
             statusChanged
@@ -302,15 +329,7 @@ export function reconcile(
       }
       seenIdentityKeys.add(entryIdentityKey);
 
-      const statusHintRequiresReauth =
-        entry.requires_sign_in === true || entry.status === 'error';
-      const statusHintDisabled = entry.disabled === true || entry.status === 'disabled';
-
-      const cpaStatus = statusHintDisabled
-        ? 'disabled'
-        : statusHintRequiresReauth
-          ? 'error'
-          : entry.status || undefined;
+      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
 
       const newLink: CpaLink = {
         accountId: adoptedAccount.id,
@@ -341,6 +360,9 @@ export function reconcile(
       if (termQuarantine.isQuarantined) {
         adoptedAccount.lastStatus = 'quarantined';
         adoptedAccount.lastError = entry.status_message || termQuarantine.reason;
+      } else if (statusHintRateLimited) {
+        adoptedAccount.lastStatus = 'rate_limited';
+        adoptedAccount.lastError = entry.status_message || 'Rate limited in CLIProxy';
       } else if (statusHintRequiresReauth) {
         adoptedAccount.lastStatus = 'reauth_required';
         adoptedAccount.lastError =
@@ -376,15 +398,7 @@ export function reconcile(
     }
     seenIdentityKeys.add(entryIdentityKey);
 
-    const statusHintRequiresReauth =
-      entry.requires_sign_in === true || entry.status === 'error';
-    const statusHintDisabled = entry.disabled === true || entry.status === 'disabled';
-
-    const cpaStatus = statusHintDisabled
-      ? 'disabled'
-      : statusHintRequiresReauth
-        ? 'error'
-        : entry.status || undefined;
+    const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
 
     const newLink: CpaLink = {
       accountId: newId,
@@ -428,14 +442,18 @@ export function reconcile(
       lastSyncAt: undefined,
       lastStatus: termQuarantine.isQuarantined
         ? 'quarantined'
-        : statusHintRequiresReauth
-          ? 'reauth_required'
-          : 'idle',
+        : statusHintRateLimited
+          ? 'rate_limited'
+          : statusHintRequiresReauth
+            ? 'reauth_required'
+            : 'idle',
       lastError: termQuarantine.isQuarantined
         ? entry.status_message || termQuarantine.reason
-        : statusHintRequiresReauth
-          ? entry.status_message || 'Re-authentication required in CLIProxy'
-          : undefined,
+        : statusHintRateLimited
+          ? entry.status_message || 'Rate limited in CLIProxy'
+          : statusHintRequiresReauth
+            ? entry.status_message || 'Re-authentication required in CLIProxy'
+            : undefined,
       createdAt: new Date(now).toISOString(),
       latestSnapshot: undefined,
     };

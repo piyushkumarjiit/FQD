@@ -338,6 +338,45 @@ async function runTests() {
     );
   }
 
+  // Test 1.6b: status=error with rate_limit_error status_message maps to rate_limited (not reauth_required)
+  {
+    const entries: CpaCredential[] = [
+      {
+        auth_index: 'idx-rl',
+        name: 'claude-rl.json',
+        provider: 'claude',
+        source: 'file',
+        email: 'rl@example.com',
+        status: 'error',
+        status_message:
+          '{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}',
+      },
+    ];
+    const result = reconcile(entries, [], [], now, {
+      purgeDays: 7,
+      adoptExisting: false,
+      emptyStreak: 0,
+    });
+    assertEquals(result.credUpserts[0][1].cpaStatus, 'rate_limited', 'New rate-limited CPA cred has cpaStatus=rate_limited');
+    assertEquals(result.accountUpserts[0].lastStatus, 'rate_limited', 'New rate-limited CPA account has lastStatus=rate_limited');
+
+    // Also heals an existing account that was previously marked error / reauth_required
+    const existingCreds = new Map<string, AccountCredentials>([
+      [result.accountUpserts[0].id, { authType: 'cpa', cpaStatus: 'error' }],
+    ]);
+    const existingAcc = { ...result.accountUpserts[0], lastStatus: 'reauth_required' as const };
+    const healResult = reconcile(
+      entries,
+      result.links,
+      [existingAcc],
+      now + 1000,
+      { purgeDays: 7, adoptExisting: false, emptyStreak: 0 },
+      existingCreds
+    );
+    assertEquals(healResult.credUpserts[0][1].cpaStatus, 'rate_limited', 'Existing CPA cred heals cpaStatus to rate_limited');
+    assertEquals(healResult.accountUpserts[0].lastStatus, 'rate_limited', 'Existing CPA account heals lastStatus to rate_limited');
+  }
+
   // Suite 2: Store cpa_links SQLite CRUD
   console.log('\nSuite 2: Store cpa_links SQLite CRUD');
   const tempDir = createTempDir();

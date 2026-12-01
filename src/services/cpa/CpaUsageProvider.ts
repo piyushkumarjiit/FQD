@@ -44,6 +44,21 @@ export function isTerminalQuarantineError(body: unknown): { isQuarantined: boole
   return { isQuarantined: false, reason: '' };
 }
 
+/**
+ * Returns true when a CLIProxy credential `status_message` reflects a transient 429 / quota
+ * rate-limit rather than an authentication failure requiring re-sign-in.
+ */
+export function isRateLimitStatusMessage(message?: string | null): boolean {
+  if (!message) return false;
+  const lower = String(message).toLowerCase();
+  return (
+    lower.includes('rate_limit_error') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    /\b429\b/.test(lower)
+  );
+}
+
 function makeQuarantinedCredentials(creds: AccountCredentials, reason: string): AccountCredentials {
   return {
     ...creds,
