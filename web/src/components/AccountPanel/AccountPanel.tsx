@@ -249,6 +249,13 @@ export const AccountPanel: React.FC<{
               <>
                 <button
                   className="btn"
+                  disabled
+                  title="Push-only local account; refreshed automatically by the Linux host's event hook."
+                >
+                  Refresh
+                </button>
+                <button
+                  className="btn"
                   disabled={busy}
                   title={a.isActive ? 'Pause alerts and mark this account held (e.g. after 429 or TOS notice).' : 'Resume active monitoring and alerts for this local account.'}
                   onClick={() => run(() => api.setActive(a.id, !a.isActive), a.isActive ? 'Account paused' : 'Account resumed')}
@@ -265,27 +272,45 @@ export const AccountPanel: React.FC<{
                 </button>
               </>
             ) : fromCliproxy ? (
-              onHold ? (
+              <>
                 <button
                   className="btn"
                   disabled={busy}
-                  title="Clear the manual hold and return this account to automatic routing."
-                  onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'none' }), 'Back in rotation')}
+                  title="Fetch fresh quota for this account from CLIProxy now."
+                  onClick={() => run(() => api.refresh(a.id), 'Account refreshed')}
                 >
-                  Return to rotation
+                  Refresh
                 </button>
-              ) : (
-                <button
-                  className="btn"
-                  disabled={busy}
-                  title="Take this account out of the CLIProxy pool now (weight 0, disabled). The hold ends automatically after 24 hours."
-                  onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'airgap' }), 'Taken out of rotation for 24 hours')}
-                >
-                  Cooldown
-                </button>
-              )
+                {onHold ? (
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    title="Clear the manual hold and return this account to automatic routing."
+                    onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'none' }), 'Back in rotation')}
+                  >
+                    Return to rotation
+                  </button>
+                ) : (
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    title="Take this account out of the CLIProxy pool now (weight 0, disabled). The hold ends automatically after 24 hours."
+                    onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'airgap' }), 'Taken out of rotation for 24 hours')}
+                  >
+                    Cooldown
+                  </button>
+                )}
+              </>
             ) : (
               <>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  title="Fetch fresh quota for this account now."
+                  onClick={() => run(() => api.refresh(a.id), 'Account refreshed')}
+                >
+                  Refresh
+                </button>
                 <button
                   className="btn"
                   disabled={busy}
