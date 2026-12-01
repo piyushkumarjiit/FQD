@@ -86,6 +86,7 @@ All integrations are configured through environment variables; see [`.env.exampl
 | Routing policy | `CPA_WATERMARK_POLICY_FILE` | YAML with the status levels, account tiers and routing mode; see [`deploy/policy.example.yaml`](deploy/policy.example.yaml). Without a file FQD uses the defaults shown there. |
 | Routing mode | `CPA_ROUTING_MODE` | `off`, `shadow` or `enforce`. Overrides the mode in the policy file. |
 | LiteLLM | `LITELLM_URL`, `LITELLM_KEY` | Usage by alias, model and provider. Use a read-only key (see below), never your master key. |
+| Local Linux Ingest | `LOCAL_INGEST_TOKEN` | Bearer token (at least 24 characters) for event-driven pushes (`POST /api/local/quota`, `POST /api/local/usage`) from Linux workstations/servers. |
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional alert channel. |
 
 Accounts that CLIProxy does not serve can be added directly from the Accounts page; FQD then signs in and polls them itself.
@@ -96,6 +97,27 @@ FQD only reads LiteLLM's daily usage summary and model list; it never creates ke
 curl -X POST http://<litellm>:4000/user/new \
   -H "Authorization: Bearer MASTER_KEY" -H "Content-Type: application/json" \
   -d '{"user_role": "proxy_admin_viewer", "user_alias": "fqd-telemetry"}'
+```
+
+### Choosing how FQD tracks usage
+
+FQD supports four complementary tracking patterns depending on where your accounts live and how you want them managed:
+
+| Situation | Mode / Source | How it works |
+| :--- | :--- | :--- |
+| **Shared CLIProxy pool (`cpa`) with active weight routing** | `CPA_BASE_URL` + auto polling + `CPA_ROUTING_MODE=enforce` | FQD discovers accounts from CLIProxy, polls their quota on a schedule, and adjusts weights/cooldowns automatically. |
+| **Shared CLIProxy pool (`cpa`) in observe-only or manual mode** | `CPA_BASE_URL` + `CPA_ROUTING_MODE=shadow` (and optionally `manual` polling in Settings) | FQD displays quota and shadow routing decisions without modifying CLIProxy weights. In `manual` polling mode, FQD does not mark or disable accounts as stale between manual refreshes. |
+| **Gateway / API-key spend & token telemetry** | `LITELLM_URL` + `LITELLM_KEY` | FQD reads LiteLLM's daily usage summary and model list by alias, model, and provider. |
+| **Local or multi-user Linux CLI/IDE accounts (`local_linux`)** | `LOCAL_INGEST_TOKEN` + [`scripts/setup-linux-reporter.sh`](scripts/setup-linux-reporter.sh) | Event-driven, zero-polling, zero-prompt-token pushes triggered by OOTB hooks in Antigravity (`~/.gemini/config/hooks.json`), Gemini CLI (`~/.gemini/settings.json`), and Codex CLI (`~/.codex/config.toml`). Accounts are **read-only** in FQD (never polled or routed by CLIProxy); pausing an account in FQD creates local cooldown marker files (`~/.cache/fqd-cooldown-<provider>.{json,txt}`) for Linux users. |
+
+To set up the event-driven Linux reporter on a single- or multi-user Linux host (leaves Claude Code untouched by default so CLIProxy remains the source of truth for `claude` pools; pass `--with-claude` only if you also want local Claude Code hooks):
+
+```bash
+sudo bash scripts/setup-linux-reporter.sh \
+  --fqd-url https://192.168.2.184 \
+  --token "$LOCAL_INGEST_TOKEN" \
+  --ca-cert /path/to/caddy-root.crt \
+  --users user1,user2
 ```
 
 ---

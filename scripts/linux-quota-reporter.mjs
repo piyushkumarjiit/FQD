@@ -966,27 +966,40 @@ function mergeAgyHooks(filePath, cmd, scriptPath) {
   }
 }
 
-function installHooks() {
+function installHooks(providers = ['antigravity', 'gemini', 'codex']) {
+  const wanted = new Set(providers.map((p) => (p === 'agy' ? 'antigravity' : p === 'chatgpt' ? 'codex' : p.toLowerCase())));
   const scriptPath = resolve(process.argv[1]);
   const nodeBin = JSON.stringify(process.execPath);
   const cmdFor = (prov) => `${nodeBin} ${JSON.stringify(scriptPath)} --provider ${prov} --detached 2>/dev/null || true`;
+  const installed = [];
 
-  mergeJsonHooks(join(HOME, '.claude', 'settings.json'), ['Stop', 'SessionStart'], cmdFor('claude'), scriptPath);
-  mergeJsonHooks(join(HOME, '.gemini', 'settings.json'), ['AfterAgent', 'SessionStart'], cmdFor('gemini'), scriptPath);
-  mergeAgyHooks(join(HOME, '.gemini', 'config', 'hooks.json'), cmdFor('antigravity'), scriptPath);
-
-  const codexFile = join(HOME, '.codex', 'config.toml');
-  mkdirSync(dirname(codexFile), { recursive: true });
-  const existingToml = existsSync(codexFile) ? readFileSync(codexFile, 'utf8') : '';
-  if (!existingToml.includes(scriptPath)) {
-    if (/^\s*notify\s*=/m.test(existingToml)) {
-      console.warn('Warning: ~/.codex/config.toml already defines notify = ...; skipping Codex hook.');
-    } else {
-      const notifyLine = `notify = [${nodeBin}, ${JSON.stringify(scriptPath)}, "--provider", "codex", "--detached"]\n`;
-      writeFileSync(codexFile, notifyLine + existingToml, 'utf8');
-    }
+  if (wanted.has('claude')) {
+    mergeJsonHooks(join(HOME, '.claude', 'settings.json'), ['Stop', 'SessionStart'], cmdFor('claude'), scriptPath);
+    installed.push('Claude (~/.claude/settings.json)');
   }
-  console.log('FQD hooks installed (Claude, Gemini CLI, AGY ~/.gemini/config/hooks.json, Codex).');
+  if (wanted.has('gemini')) {
+    mergeJsonHooks(join(HOME, '.gemini', 'settings.json'), ['AfterAgent', 'SessionStart'], cmdFor('gemini'), scriptPath);
+    installed.push('Gemini CLI (~/.gemini/settings.json)');
+  }
+  if (wanted.has('antigravity')) {
+    mergeAgyHooks(join(HOME, '.gemini', 'config', 'hooks.json'), cmdFor('antigravity'), scriptPath);
+    installed.push('AGY (~/.gemini/config/hooks.json)');
+  }
+  if (wanted.has('codex')) {
+    const codexFile = join(HOME, '.codex', 'config.toml');
+    mkdirSync(dirname(codexFile), { recursive: true });
+    const existingToml = existsSync(codexFile) ? readFileSync(codexFile, 'utf8') : '';
+    if (!existingToml.includes(scriptPath)) {
+      if (/^\s*notify\s*=/m.test(existingToml)) {
+        console.warn('Warning: ~/.codex/config.toml already defines notify = ...; skipping Codex hook.');
+      } else {
+        const notifyLine = `notify = [${nodeBin}, ${JSON.stringify(scriptPath)}, "--provider", "codex", "--detached"]\n`;
+        writeFileSync(codexFile, notifyLine + existingToml, 'utf8');
+      }
+    }
+    installed.push('Codex (~/.codex/config.toml)');
+  }
+  console.log(`FQD hooks installed (${installed.join(', ') || 'none'}).`);
 }
 
 /* ---------------- Main Orchestration ---------------- */
@@ -1183,9 +1196,18 @@ function drainStdinShort(maxBytes = 65536, timeoutMs = 200) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--install')) {
-    installHooks();
+    const pIdx = args.indexOf('--providers');
+    let providers =
+      pIdx >= 0 && args[pIdx + 1]
+        ? args[pIdx + 1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : ['antigravity', 'gemini', 'codex'];
+    if (args.includes('--with-claude') && !providers.includes('claude')) {
+      providers.push('claude');
+    }
+    providers = providers.map((p) => (p === 'agy' ? 'antigravity' : p === 'chatgpt' ? 'codex' : p));
+    installHooks(providers);
     if (args.includes('--seed')) {
-      for (const p of ['claude', 'codex', 'gemini', 'antigravity']) {
+      for (const p of providers) {
         await runProvider(p, { force: true, event: 'seed' }).catch((e) => logError(String(e)));
       }
     }
