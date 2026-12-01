@@ -59,15 +59,20 @@ export const AccountPanel: React.FC<{
   const run = async (fn: () => Promise<unknown>, done: string) => {
     setBusy(true);
     try {
-      await fn();
+      const res = await fn();
       await reload();
-      notify(done);
+      notify(typeof res === 'string' && res ? res : done);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'That did not work.');
     } finally {
       setBusy(false);
     }
   };
+  const refreshAccount = () =>
+    run(async () => {
+      const res = await api.refresh(a.id);
+      if (res?.skipped) return res.reason || 'Refresh skipped';
+    }, 'Account refreshed');
   const saveName = async () => {
     const next = name.trim();
     if (!next || next === a.name) return setEditing(false);
@@ -275,9 +280,15 @@ export const AccountPanel: React.FC<{
               <>
                 <button
                   className="btn"
-                  disabled={busy}
-                  title="Fetch fresh quota for this account from CLIProxy now."
-                  onClick={() => run(() => api.refresh(a.id), 'Account refreshed')}
+                  disabled={busy || onHold || st === 'tos'}
+                  title={
+                    onHold
+                      ? 'Polling is paused while this account is in cooldown/manual hold.'
+                      : st === 'tos'
+                        ? 'Polling is paused while this account is quarantined.'
+                        : 'Fetch fresh quota for this account from CLIProxy now.'
+                  }
+                  onClick={refreshAccount}
                 >
                   Refresh
                 </button>
@@ -305,9 +316,9 @@ export const AccountPanel: React.FC<{
               <>
                 <button
                   className="btn"
-                  disabled={busy}
-                  title="Fetch fresh quota for this account now."
-                  onClick={() => run(() => api.refresh(a.id), 'Account refreshed')}
+                  disabled={busy || st === 'tos'}
+                  title={st === 'tos' ? 'Polling is paused while this account is quarantined.' : 'Fetch fresh quota for this account now.'}
+                  onClick={refreshAccount}
                 >
                   Refresh
                 </button>

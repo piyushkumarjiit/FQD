@@ -972,12 +972,20 @@ async function handleApi(
 
   if (path === '/api/settings' && method === 'PUT') {
     const body = await readBody(req);
+    let pollingChanged = false;
     if (typeof body.pollingMode === 'string') {
       if (body.pollingMode === 'manual' || body.pollingMode === 'auto') {
         tracker.setPollingMode(body.pollingMode);
+        pollingChanged = true;
       }
     }
-    if (typeof body.intervalMin === 'number') tracker.setIntervalMin(body.intervalMin);
+    if (typeof body.intervalMin === 'number') {
+      tracker.setIntervalMin(body.intervalMin);
+      pollingChanged = true;
+    }
+    if (pollingChanged) {
+      quotaCache?.invalidateImmediate();
+    }
     let routingConfig: RoutingConfig | undefined;
     if (body.cpaRouting !== undefined) {
       try {
@@ -1073,8 +1081,21 @@ async function handleApi(
       if (account.readOnly) {
         return send(res, 400, { error: 'Read-only local account cannot be polled' });
       }
+      const creds = store.getCredentials(id);
+      if (store.getManualHold(id)) {
+        return send(res, 200, { account, skipped: true, reason: 'Refresh skipped: account is under a manual hold' });
+      }
+      if (creds?.quarantined || account.lastStatus === 'quarantined' || creds?.cpaRisk === 'suspended') {
+        return send(res, 200, { account, skipped: true, reason: 'Refresh skipped: account is quarantined' });
+      }
       await tracker.sync(id);
-      return send(res, 200, { account: store.getAccount(id) });
+      if (cpaWatermarkService && store.getCpaLink(id)?.state === 'linked') {
+        await cpaWatermarkService.run().catch((err) => {
+          console.error('[refresh] cpaWatermarkService.run after account refresh failed:', err);
+        });
+      }
+      quotaCache?.invalidateImmediate();
+      return send(res, 200, { account: store.getAccount(id), skipped: false });
     }
     if (method === 'PATCH') {
       const body = await readBody(req);

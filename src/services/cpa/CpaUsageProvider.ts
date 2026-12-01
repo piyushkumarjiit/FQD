@@ -55,7 +55,7 @@ export function isRateLimitStatusMessage(message?: string | null): boolean {
     lower.includes('rate_limit_error') ||
     lower.includes('rate limit') ||
     lower.includes('too many requests') ||
-    /\b429\b/.test(lower)
+    /(?:http|status|code|error)[^\n]{0,16}\b429\b|\b429\b(?=\s+(?:too many|rate))/.test(lower)
   );
 }
 

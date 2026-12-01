@@ -74,8 +74,17 @@ if [[ -z "$NODE_BIN" ]]; then
   echo "Error: Node.js (>= 20) not found in PATH or /usr/local/bin/node." >&2
   exit 1
 fi
-if [[ "$NODE_BIN" != "/usr/local/bin/node" && ! -e /usr/local/bin/node ]]; then
-  ln -s "$NODE_BIN" /usr/local/bin/node
+RUN_NODE="$NODE_BIN"
+if [[ "$NODE_BIN" != "/usr/local/bin/node" ]]; then
+  if [[ ! -e /usr/local/bin/node && ! -L /usr/local/bin/node ]]; then
+    ln -s "$NODE_BIN" /usr/local/bin/node
+    RUN_NODE="/usr/local/bin/node"
+  elif [[ -x /usr/local/bin/node ]]; then
+    RUN_NODE="/usr/local/bin/node"
+  fi
+fi
+if [[ "$RUN_NODE" == /root/* ]]; then
+  echo "Warning: $RUN_NODE is under /root and may not be executable by non-root users." >&2
 fi
 
 if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
@@ -85,13 +94,12 @@ fi
 install -d -m 0755 /etc/fqd
 install -m 0755 "$REPORTER_SRC" /usr/local/bin/fqd-quota-reporter.mjs
 
+install -m 0640 -o root -g "$GROUP_NAME" /dev/null /etc/fqd/reporter.env
 {
   printf 'FQD_URL=%s\n' "${FQD_URL%/}"
   printf 'LOCAL_INGEST_TOKEN=%s\n' "$TOKEN"
   printf 'LINUX_HOST=%s\n' "$LINUX_HOST"
 } > /etc/fqd/reporter.env
-chown "root:${GROUP_NAME}" /etc/fqd/reporter.env
-chmod 0640 /etc/fqd/reporter.env
 
 if [[ -n "$CA_CERT" ]]; then
   if [[ ! -f "$CA_CERT" ]]; then
@@ -121,11 +129,15 @@ if [[ "$SEED" -eq 1 ]]; then
   INSTALL_ARGS+=(--seed)
 fi
 
+if [[ "${#TARGET_USERS[@]}" -eq 0 ]]; then
+  echo "Warning: no target users resolved (group '$GROUP_NAME' is empty and --users not specified); skipping hook install." >&2
+fi
+
 for u in "${TARGET_USERS[@]}"; do
   [[ -z "$u" ]] && continue
   usermod -aG "$GROUP_NAME" "$u" 2>/dev/null || true
   echo "Installing FQD hooks for user: $u"
-  su -s /bin/bash "$u" -c "/usr/local/bin/node /usr/local/bin/fqd-quota-reporter.mjs ${INSTALL_ARGS[*]}"
+  su -l -s /bin/bash "$u" -c "$(printf '%q ' "$RUN_NODE" /usr/local/bin/fqd-quota-reporter.mjs "${INSTALL_ARGS[@]}")"
 done
 
 echo "Done. Reporter installed at /usr/local/bin/fqd-quota-reporter.mjs with config /etc/fqd/reporter.env."

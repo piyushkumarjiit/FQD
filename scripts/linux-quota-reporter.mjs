@@ -995,9 +995,11 @@ function installHooks(providers = ['antigravity', 'gemini', 'codex']) {
       } else {
         const notifyLine = `notify = [${nodeBin}, ${JSON.stringify(scriptPath)}, "--provider", "codex", "--detached"]\n`;
         writeFileSync(codexFile, notifyLine + existingToml, 'utf8');
+        installed.push('Codex (~/.codex/config.toml)');
       }
+    } else {
+      installed.push('Codex (~/.codex/config.toml)');
     }
-    installed.push('Codex (~/.codex/config.toml)');
   }
   console.log(`FQD hooks installed (${installed.join(', ') || 'none'}).`);
 }
@@ -1196,18 +1198,26 @@ function drainStdinShort(maxBytes = 65536, timeoutMs = 200) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--install')) {
+    const validProviders = new Set(['claude', 'codex', 'gemini', 'antigravity']);
     const pIdx = args.indexOf('--providers');
-    let providers =
-      pIdx >= 0 && args[pIdx + 1]
-        ? args[pIdx + 1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
-        : ['antigravity', 'gemini', 'codex'];
-    if (args.includes('--with-claude') && !providers.includes('claude')) {
-      providers.push('claude');
+    const rawList = pIdx >= 0 && args[pIdx + 1] && !args[pIdx + 1].startsWith('--')
+      ? args[pIdx + 1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : ['antigravity', 'gemini', 'codex'];
+    const normalized = [];
+    for (const raw of rawList) {
+      const p = raw === 'agy' ? 'antigravity' : raw === 'chatgpt' ? 'codex' : raw;
+      if (!validProviders.has(p)) {
+        console.warn(`Warning: ignoring unknown provider '${raw}'.`);
+        continue;
+      }
+      if (!normalized.includes(p)) normalized.push(p);
     }
-    providers = providers.map((p) => (p === 'agy' ? 'antigravity' : p === 'chatgpt' ? 'codex' : p));
-    installHooks(providers);
+    if (args.includes('--with-claude') && !normalized.includes('claude')) {
+      normalized.push('claude');
+    }
+    installHooks(normalized);
     if (args.includes('--seed')) {
-      for (const p of providers) {
+      for (const p of normalized) {
         await runProvider(p, { force: true, event: 'seed' }).catch((e) => logError(String(e)));
       }
     }

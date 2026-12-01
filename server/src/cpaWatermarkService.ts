@@ -437,6 +437,7 @@ export class CpaWatermarkService {
   ): WatermarkSnapshot[] {
     const links = this.store.listCpaLinks().filter((l) => l.state === 'linked');
     const snapshots: WatermarkSnapshot[] = [];
+    const pollingPaused = Boolean(this.tracker?.isPollingPaused?.());
 
     for (const link of links) {
       const account = this.store.getAccount(link.accountId);
@@ -525,7 +526,6 @@ export class CpaWatermarkService {
       }
 
       // Compute staleness in seconds (do not penalize elapsed age when polling is manually paused)
-      const pollingPaused = Boolean(this.tracker?.isPollingPaused?.());
       let stalenessSec = 0;
       if (!pollingPaused || snapshot?.isStale) {
         if (snapshot?.fetchedAt) {

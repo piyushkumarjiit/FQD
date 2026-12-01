@@ -265,9 +265,20 @@ export function reconcile(
             acc.lastError = entry.status_message || termQuarantine.reason;
             accountUpserts.push({ ...acc });
             changed = true;
-          } else if (statusHintRateLimited && acc.lastStatus !== 'rate_limited' && acc.lastStatus !== 'quarantined') {
+          } else if (
+            statusHintRateLimited &&
+            (acc.lastStatus !== 'rate_limited' || acc.latestSnapshot?.status === 'reauth_required') &&
+            acc.lastStatus !== 'quarantined'
+          ) {
             acc.lastStatus = 'rate_limited';
             acc.lastError = entry.status_message || 'Rate limited in CLIProxy';
+            if (acc.latestSnapshot?.status === 'reauth_required') {
+              acc.latestSnapshot = {
+                ...acc.latestSnapshot,
+                status: 'rate_limited',
+                errorMessage: acc.lastError,
+              };
+            }
             accountUpserts.push({ ...acc });
             changed = true;
           } else if (statusHintRequiresReauth && acc.lastStatus !== 'reauth_required' && acc.lastStatus !== 'quarantined') {
@@ -280,11 +291,17 @@ export function reconcile(
             !statusHintRequiresReauth &&
             !statusHintRateLimited &&
             !termQuarantine.isQuarantined &&
-            (acc.lastStatus === 'reauth_required' || acc.lastStatus === 'quarantined') &&
+            (acc.lastStatus === 'reauth_required' ||
+              acc.lastStatus === 'quarantined' ||
+              acc.lastStatus === 'rate_limited' ||
+              acc.latestSnapshot?.status === 'reauth_required') &&
             statusChanged
           ) {
             acc.lastStatus = 'idle';
             acc.lastError = undefined;
+            if (acc.latestSnapshot?.status === 'reauth_required') {
+              acc.latestSnapshot = undefined;
+            }
             accountUpserts.push({ ...acc });
             changed = true;
           }

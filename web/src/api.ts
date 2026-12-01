@@ -50,7 +50,7 @@ export const api = {
       gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
     }>('/api/state'),
   refreshAll: () => call('/api/refresh', { method: 'POST' }),
-  refresh: (id: string) => call<{ account: Account }>(`/api/accounts/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
+  refresh: (id: string) => call<{ account: Account; skipped?: boolean; reason?: string }>(`/api/accounts/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
   rename: (id: string, name: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ name }) }),
   setActive: (id: string, isActive: boolean) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ isActive }) }),
   remove: (id: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),

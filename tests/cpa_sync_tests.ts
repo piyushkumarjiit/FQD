@@ -360,11 +360,23 @@ async function runTests() {
     assertEquals(result.credUpserts[0][1].cpaStatus, 'rate_limited', 'New rate-limited CPA cred has cpaStatus=rate_limited');
     assertEquals(result.accountUpserts[0].lastStatus, 'rate_limited', 'New rate-limited CPA account has lastStatus=rate_limited');
 
-    // Also heals an existing account that was previously marked error / reauth_required
+    // Also heals an existing account that was previously marked error / reauth_required (including stale latestSnapshot)
     const existingCreds = new Map<string, AccountCredentials>([
       [result.accountUpserts[0].id, { authType: 'cpa', cpaStatus: 'error' }],
     ]);
-    const existingAcc = { ...result.accountUpserts[0], lastStatus: 'reauth_required' as const };
+    const existingAcc = {
+      ...result.accountUpserts[0],
+      lastStatus: 'reauth_required' as const,
+      latestSnapshot: {
+        accountId: result.accountUpserts[0].id,
+        providerType: 'claude' as const,
+        planName: 'oauth',
+        status: 'reauth_required' as const,
+        fetchedAt: new Date(now - 60000).toISOString(),
+        buckets: [],
+        errorMessage: 'CPA credential status is error',
+      },
+    };
     const healResult = reconcile(
       entries,
       result.links,
@@ -375,6 +387,28 @@ async function runTests() {
     );
     assertEquals(healResult.credUpserts[0][1].cpaStatus, 'rate_limited', 'Existing CPA cred heals cpaStatus to rate_limited');
     assertEquals(healResult.accountUpserts[0].lastStatus, 'rate_limited', 'Existing CPA account heals lastStatus to rate_limited');
+    assertEquals(
+      healResult.accountUpserts[0].latestSnapshot?.status,
+      'rate_limited',
+      'Existing CPA account heals stale latestSnapshot.status to rate_limited'
+    );
+
+    // Recovering from rate_limited back to active clears lastStatus to idle
+    const activeEntries: CpaCredential[] = [
+      { ...entries[0], status: 'active', status_message: '' },
+    ];
+    const activeCreds = new Map<string, AccountCredentials>([
+      [result.accountUpserts[0].id, { authType: 'cpa', cpaStatus: 'rate_limited' }],
+    ]);
+    const recoverResult = reconcile(
+      activeEntries,
+      healResult.links,
+      [healResult.accountUpserts[0]],
+      now + 2000,
+      { purgeDays: 7, adoptExisting: false, emptyStreak: 0 },
+      activeCreds
+    );
+    assertEquals(recoverResult.accountUpserts[0].lastStatus, 'idle', 'Recovered CPA account clears rate_limited to idle');
   }
 
   // Suite 2: Store cpa_links SQLite CRUD
