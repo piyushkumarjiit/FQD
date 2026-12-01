@@ -46,6 +46,7 @@ export const api = {
       lastSyncAllAt: string | null;
       intervalMin: number;
       telegram: boolean;
+      localIngest?: boolean;
       gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
     }>('/api/state'),
   refreshAll: () => call('/api/refresh', { method: 'POST' }),

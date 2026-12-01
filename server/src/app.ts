@@ -1,6 +1,7 @@
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import { NATIVE_PROVIDERS, type ProviderType, type QuotaBucket, type QuotaWindowType, RECIPE_PROVIDERS } from '../../src/models/types';
 import { makeBucket } from '../../src/services/providers/common';
+import { agyFamily } from '../../src/services/providers/antigravityQuota';
 import { computeStats, forecastWindow } from '../../src/services/stats';
 import {
   AuthConfig,
@@ -248,7 +249,8 @@ async function handleApi(
   auth: AuthConfig,
   deps: AppDeps,
   limiter: ReturnType<typeof createLoginLimiter>,
-  bearerLimiter: ReturnType<typeof createLoginLimiter>
+  bearerLimiter: ReturnType<typeof createLoginLimiter>,
+  localIngestLimiter: ReturnType<typeof createLoginLimiter>
 ) {
   const { store, tracker, cpaSync, cpaRouting, quotaCache } = deps;
   const cpaWatermarkService: CpaWatermarkService | undefined =
@@ -309,7 +311,7 @@ async function handleApi(
     let authorized = false;
     if (bearerMatch) {
       const ip = clientIp(req, config.trustProxy);
-      if (bearerLimiter.tooManyAttempts(ip) || bearerLimiter.globalExceeded()) {
+      if (localIngestLimiter.tooManyAttempts(ip) || localIngestLimiter.globalExceeded()) {
         return send(res, 429, { error: 'Too many attempts, please wait 15 minutes' });
       }
       const token = bearerMatch[1];
@@ -318,8 +320,8 @@ async function handleApi(
       } else if (isAuthed(req, auth)) {
         authorized = true;
       } else {
-        const failures = bearerLimiter.recordFailure(ip);
-        await sleep(bearerLimiter.delayMs(failures));
+        const failures = localIngestLimiter.recordFailure(ip);
+        await sleep(localIngestLimiter.delayMs(failures));
         return send(res, 401, { error: 'unauthorized' });
       }
     } else if (isAuthed(req, auth)) {
@@ -330,6 +332,9 @@ async function handleApi(
     }
 
     const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return send(res, 400, { error: 'Request body must be a JSON object' });
+    }
     const linuxUser = typeof body.linuxUser === 'string' ? body.linuxUser.trim() : '';
     if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(linuxUser)) {
       return send(res, 400, { error: 'Invalid linuxUser' });
@@ -344,14 +349,25 @@ async function handleApi(
         ? 'claude'
         : rawProvider === 'gemini'
           ? 'gemini'
-          : rawProvider === 'chatgpt' || rawProvider === 'codex'
-            ? 'chatgpt'
-            : null;
+          : rawProvider === 'antigravity' || rawProvider === 'agy'
+            ? 'antigravity'
+            : rawProvider === 'chatgpt' || rawProvider === 'codex'
+              ? 'chatgpt'
+              : null;
     if (!providerType) {
-      return send(res, 400, { error: 'Invalid provider; must be claude, gemini, or codex/chatgpt' });
+      return send(res, 400, { error: 'Invalid provider; must be claude, gemini, antigravity/agy, or codex/chatgpt' });
     }
 
     const accountId = `local:${linuxHost}:${linuxUser}:${providerType}`;
+    const existingAcc = store.getAccount(accountId);
+    if (!existingAcc) {
+      const localCount = store.listAccounts().filter((a) => a.readOnly || a.id.startsWith('local:')).length;
+      if (localCount >= 500) {
+        return send(res, 429, { error: 'Maximum local account limit (500) reached' });
+      }
+    }
+    const emailFromBody = typeof body.email === 'string' ? body.email.trim().slice(0, 160) : undefined;
+    const usageEmail = emailFromBody || existingAcc?.email;
     const ingestUsageEvents = (rawEvents: unknown): number => {
       if (!Array.isArray(rawEvents) || rawEvents.length === 0) return 0;
       const rows = [];
@@ -370,6 +386,7 @@ async function handleApi(
           Math.floor(Number((ev as any).totalTokens) || inputTokens + outputTokens + cacheReadTokens)
         );
         const estimatedCostUsd = Math.max(0, Number((ev as any).estimatedCostUsd) || 0);
+        const evEmail = typeof (ev as any).email === 'string' ? (ev as any).email.trim().slice(0, 160) : usageEmail;
         rows.push({
           requestId: `${accountId}:${reqId}`,
           ts,
@@ -377,6 +394,7 @@ async function handleApi(
           linuxUser,
           linuxHost,
           provider: providerType,
+          email: evEmail,
           model,
           inputTokens,
           outputTokens,
@@ -388,9 +406,35 @@ async function handleApi(
       return store.recordLocalUsage(rows);
     };
 
+    const summarizeLocalState = (acc: ReturnType<Store['getAccount']>) => {
+      if (!acc) {
+        return { paused: false, status: 'not_configured', reason: null as string | null, resetsAt: null as string | null };
+      }
+      const now = Date.now();
+      const buckets = acc.latestSnapshot?.buckets || [];
+      const futureResets = buckets
+        .map((b) => (b.resetsAt ? new Date(b.resetsAt).getTime() : NaN))
+        .filter((ms) => !Number.isNaN(ms) && ms > now);
+      const earliestResetMs = futureResets.length ? Math.min(...futureResets) : null;
+      const resetsAt = earliestResetMs ? new Date(earliestResetMs).toISOString() : null;
+      let status = acc.latestSnapshot?.status || acc.lastStatus || 'ok';
+      if (!acc.isActive) {
+        status = 'paused';
+      } else if (status === 'rate_limited' && buckets.length > 0 && futureResets.length === 0) {
+        status = 'ok';
+      }
+      const reason = !acc.isActive
+        ? 'Paused in FQD'
+        : status === 'ok'
+          ? null
+          : acc.lastError || acc.latestSnapshot?.errorMessage || null;
+      return { paused: !acc.isActive, status, reason, resetsAt };
+    };
+
     if (path === '/api/local/usage') {
       const inserted = ingestUsageEvents(body.events ?? body.usageEvents);
-      return send(res, 200, { ok: true, accountId, inserted });
+      const stateInfo = summarizeLocalState(existingAcc);
+      return send(res, 200, { ok: true, accountId, inserted, ...stateInfo });
     }
 
     const allowedWindowTypes = new Set<QuotaWindowType>([
@@ -400,6 +444,7 @@ async function handleApi(
       'sliding_window',
       'balance',
     ]);
+    const allowedAgyFamilies = new Set(['gemini', '3p', 'argon', 'other']);
     const rawBuckets = Array.isArray(body.buckets) ? body.buckets : [];
     const buckets: QuotaBucket[] = [];
     for (const item of rawBuckets.slice(0, 20)) {
@@ -421,18 +466,27 @@ async function handleApi(
         const d = new Date(item.resetsAt);
         if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
       }
-      buckets.push(makeBucket(id, label, windowType, usedPct, resetsAt));
+      const details =
+        providerType === 'antigravity'
+          ? {
+              family:
+                typeof item.family === 'string' && allowedAgyFamilies.has(item.family.toLowerCase())
+                  ? item.family.toLowerCase()
+                  : agyFamily(label, id),
+            }
+          : undefined;
+      buckets.push(makeBucket(id, label, windowType, usedPct, resetsAt, details));
     }
 
     const rawStatus = typeof body.status === 'string' ? body.status : 'ok';
-    const allowedStatuses = new Set(['ok', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out']);
+    const allowedStatuses = new Set(['ok', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out', 'quarantined']);
     const mappedStatus =
       rawStatus === 'logged_out'
         ? 'not_configured'
         : allowedStatuses.has(rawStatus)
           ? rawStatus
           : 'ok';
-    const email = typeof body.email === 'string' ? body.email.trim().slice(0, 160) : undefined;
+    const email = emailFromBody;
     const plan = typeof body.plan === 'string' ? body.plan.trim().slice(0, 80) : '';
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : undefined;
     const errorMessage =
@@ -469,13 +523,14 @@ async function handleApi(
     });
     const insertedUsage = ingestUsageEvents(body.usageEvents);
     quotaCache?.invalidateImmediate();
+    const stateInfo = summarizeLocalState(account);
     return send(res, 200, {
       ok: true,
       accountId: account.id,
       readOnly: true,
-      paused: !account.isActive,
       insertedUsage,
       updatedAt: activeAt,
+      ...stateInfo,
     });
   }
 
@@ -515,6 +570,7 @@ async function handleApi(
       lastSyncAllAt: tracker.lastSyncAllAt,
       intervalMin: tracker.intervalMin(),
       telegram: Boolean(config.telegram),
+      localIngest: Boolean(config.localIngestToken),
       cpaRouting: store.getCpaRoutingConfig(),
       gateways: {
         cliproxyUrl: displayUrl(deps.gatewayUrls?.cliproxy),
@@ -871,7 +927,7 @@ async function handleApi(
   if (path === '/api/usage' && method === 'GET') {
     const service = deps.telemetryService ?? (defaultTelemetry ??= new TelemetryService());
     const idByEmail = new Map<string, string>();
-    for (const a of store.listAccounts()) if (a.email) idByEmail.set(a.email.toLowerCase(), a.id);
+    for (const a of store.listAccounts()) if (!a.readOnly && a.email) idByEmail.set(a.email.toLowerCase(), a.id);
     const days = Number(url.searchParams.get('days')) || 1;
     const sinceMs = Date.now() - Math.max(1, days) * 86400 * 1000;
     const baseUsage = await service.usage(days, idByEmail);
@@ -879,11 +935,40 @@ async function handleApi(
   }
 
   if (path === '/api/telemetry' && method === 'GET') {
-  const service = deps.telemetryService ?? (defaultTelemetry ??= new TelemetryService());
-  const accounts = store.listAccounts().map((a) => ({ id: a.id, email: a.email }));
-  const telemetry = await service.getTelemetry(accounts);
-  return send(res, 200, telemetry);
-}
+    const service = deps.telemetryService ?? (defaultTelemetry ??= new TelemetryService());
+    const allAccounts = store.listAccounts();
+    const accounts = allAccounts.map((a) => ({ id: a.id, email: a.email, readOnly: a.readOnly }));
+    const telemetry = await service.getTelemetry(accounts);
+    const since24h = Date.now() - 86400 * 1000;
+    const localRows = store.localUsageSummary(since24h);
+    if (localRows.length === 0) return send(res, 200, telemetry);
+    const localMap: Record<string, any> = {};
+    for (const r of localRows) {
+      const cur = localMap[r.accountId] ?? {
+        requestsLastHour: 0,
+        failedLastHour: 0,
+        successCount: 0,
+        failedCount: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        models: [] as Array<{ model: string; requests: number; totalTokens: number; estimatedCostUsd: number }>,
+      };
+      cur.successCount += r.requests;
+      cur.totalTokens += r.totalTokens;
+      cur.estimatedCostUsd += r.estimatedCostUsd;
+      cur.models.push({
+        model: r.model,
+        requests: r.requests,
+        totalTokens: r.totalTokens,
+        estimatedCostUsd: r.estimatedCostUsd,
+      });
+      localMap[r.accountId] = cur;
+    }
+    return send(res, 200, {
+      ...telemetry,
+      accounts: { ...telemetry.accounts, ...localMap },
+    });
+  }
 
   if (path === '/api/settings' && method === 'PUT') {
     const body = await readBody(req);
@@ -997,10 +1082,12 @@ async function handleApi(
       if (typeof body.name === 'string' && body.name.trim()) next.name = body.name.trim().slice(0, 80);
       if (typeof body.isActive === 'boolean') next.isActive = body.isActive;
       store.upsertAccount(next);
+      quotaCache?.invalidateImmediate();
       return send(res, 200, { account: next });
     }
     if (method === 'DELETE') {
       store.deleteAccount(id);
+      quotaCache?.invalidateImmediate();
       return send(res, 200, { ok: true });
     }
   }
@@ -1096,6 +1183,7 @@ export function createApp(config: AppConfig, deps: AppDeps) {
   };
   const limiter = createLoginLimiter();
   const bearerLimiter = createLoginLimiter();
+  const localIngestLimiter = createLoginLimiter();
   const allowedHosts = (config.allowedHosts || []).map((entry) => {
     const hostname = hostnameOf(entry);
     if (!hostname) throw new Error(`Invalid ALLOWED_HOSTS entry: ${JSON.stringify(entry)}`);
@@ -1166,8 +1254,11 @@ export function createApp(config: AppConfig, deps: AppDeps) {
         res.end(metricsText);
         return;
       }
-      if (url.pathname.startsWith('/api/')) await handleApi(req, res, url, config, auth, deps, limiter, bearerLimiter);
-      else serveStatic(req, res, url.pathname, config.webDir);
+      if (url.pathname.startsWith('/api/')) {
+        await handleApi(req, res, url, config, auth, deps, limiter, bearerLimiter, localIngestLimiter);
+      } else {
+        serveStatic(req, res, url.pathname, config.webDir);
+      }
     } catch (e: any) {
       if (e instanceof BodyTooLargeError) {
         if (!res.headersSent) send(res, 413, { error: 'payload too large' });

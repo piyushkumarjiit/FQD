@@ -19,6 +19,7 @@ export interface PanelData {
   gateways: { cliproxyUrl: string | null; litellmUrl: string | null };
   intervalMin: number;
   telegram: boolean;
+  localIngest?: boolean;
 }
 
 export function viewOf(data: PanelData, accountId: string): WatermarkAccountView | null {
@@ -62,18 +63,32 @@ export function reasonOf(data: PanelData, a: Account): string {
   const lv = levelsOf(data, a);
   const back = b?.resetsAt ? ` Resets in ${untilText(b.resetsAt)}.` : '';
   if (st === 'tos') {
-    return 'Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.';
+    return a.readOnly
+      ? 'Account quarantined (403 TOS / disabled notice). Local reporter halted until credentials change.'
+      : 'Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.';
+  }
+  if (st === 'paused') {
+    return 'Paused by operator (429 / TOS protection). Alerts muted and upstream checks halted.';
+  }
+  if (st === 'reauth') {
+    return a.readOnly
+      ? 'Sign-in expired on host; waiting for user to re-authenticate locally.'
+      : 'Session expired — sign in again to resume monitoring.';
+  }
+  if (st === 'logged_out') {
+    return 'Logged out on host (no local credentials present).';
   }
   if (st === 'cooldown') {
-    if (a.readOnly) {
-      return 'Paused by operator (429 / TOS protection). Alerts muted.';
-    }
     const hold = viewOf(data, a.id)?.manualHold;
     return hold && hold !== 'none'
       ? 'Taken out of rotation by an admin. Not receiving traffic.'
       : 'Taken out of rotation by the routing policy. Not receiving traffic.';
   }
-  if (a.latestSnapshot?.status === 'rate_limited') return `The provider is rate-limiting this account, so callers may get 429 errors.${back}`;
+  if (st === 'exhausted' && a.latestSnapshot?.status === 'rate_limited') {
+    return a.readOnly
+      ? `The provider rate-limited this local account.${back}`
+      : `The provider is rate-limiting this account, so callers may get 429 errors.${back}`;
+  }
   if (!b) return 'The provider has not reported any quota for this account yet.';
   if (st === 'exhausted') {
     if (b.remaining <= lv.exhaustedPct) {
@@ -143,6 +158,9 @@ export const STATUS_COLOR: Record<AccountStatus, string> = {
   healthy: 'var(--ok)',
   exhausted: 'var(--bad)',
   cooldown: 'var(--cool)',
+  paused: 'var(--cool)',
+  reauth: 'var(--warn)',
+  logged_out: 'var(--muted)',
   tos: 'var(--tos)',
 };
 

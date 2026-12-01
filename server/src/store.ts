@@ -188,6 +188,7 @@ export class Store {
         linux_user TEXT NOT NULL,
         linux_host TEXT NOT NULL,
         provider TEXT NOT NULL,
+        email TEXT,
         model TEXT NOT NULL,
         input_tokens INTEGER NOT NULL,
         output_tokens INTEGER NOT NULL,
@@ -212,6 +213,11 @@ export class Store {
     if (!cols.has('linux_user')) this.db.exec('ALTER TABLE accounts ADD COLUMN linux_user TEXT');
     if (!cols.has('linux_host')) this.db.exec('ALTER TABLE accounts ADD COLUMN linux_host TEXT');
     if (!cols.has('last_active_at')) this.db.exec('ALTER TABLE accounts ADD COLUMN last_active_at TEXT');
+
+    const localUsageCols = new Set(
+      (this.db.prepare('PRAGMA table_info(local_usage)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    if (!localUsageCols.has('email')) this.db.exec('ALTER TABLE local_usage ADD COLUMN email TEXT');
   }
 
   private rowToAccount(r: any): ServerAccount {
@@ -617,6 +623,7 @@ export class Store {
       linuxUser: string;
       linuxHost: string;
       provider: string;
+      email?: string;
       model: string;
       inputTokens: number;
       outputTokens: number;
@@ -628,8 +635,8 @@ export class Store {
     if (!rows.length) return 0;
     const stmt = this.db.prepare(
       `INSERT OR IGNORE INTO local_usage
-       (request_id, ts, account_id, linux_user, linux_host, provider, model, input_tokens, output_tokens, cache_read_tokens, total_tokens, estimated_cost_usd)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (request_id, ts, account_id, linux_user, linux_host, provider, email, model, input_tokens, output_tokens, cache_read_tokens, total_tokens, estimated_cost_usd)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let inserted = 0;
     this.transaction(() => {
@@ -641,6 +648,7 @@ export class Store {
           r.linuxUser,
           r.linuxHost,
           r.provider,
+          r.email ?? null,
           r.model,
           r.inputTokens,
           r.outputTokens,
@@ -652,6 +660,10 @@ export class Store {
       }
     });
     return inserted;
+  }
+
+  pruneLocalUsage(cutoffMs: number): void {
+    this.db.prepare('DELETE FROM local_usage WHERE ts < ?').run(cutoffMs);
   }
 
   localUsageSummary(sinceMs: number): Array<{

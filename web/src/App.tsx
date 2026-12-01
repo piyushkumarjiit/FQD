@@ -24,6 +24,7 @@ interface StateResponse {
   accounts: Account[];
   intervalMin: number;
   telegram: boolean;
+  localIngest?: boolean;
   gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
 }
 
@@ -104,8 +105,9 @@ export function App() {
     gateways: state.gateways ?? { cliproxyUrl: null, litellmUrl: null },
     intervalMin: state.intervalMin,
     telegram: state.telegram,
+    localIngest: state.localIngest,
   };
-  const exhausted = data.accounts.filter((a) => statusOf(data, a) === 'exhausted').length;
+  const exhausted = data.accounts.filter((a) => !a.readOnly && statusOf(data, a) === 'exhausted').length;
   const openAccount = (id: string) => setOpenId(id);
   const opened = openId ? data.accounts.find((a) => a.id === openId) : undefined;
   const tab = TABS.some(([k]) => k === route.path) ? route.path : route.path === 'add' ? 'accounts' : 'overview';

@@ -34,7 +34,7 @@ export type QuotaWindowType = 'session_5h' | 'weekly_7d' | 'monthly_30d' | 'slid
 
 export type LimitSeverity = 'normal' | 'warning' | 'critical' | 'exhausted' | 'unavailable';
 
-export type SyncStatus = 'ok' | 'error' | 'reauth_required' | 'rate_limited' | 'not_configured' | 'quarantined';
+export type SyncStatus = 'ok' | 'error' | 'reauth_required' | 'rate_limited' | 'not_configured' | 'quarantined' | 'paused';
 
 export interface QuotaBucket {
   id: string;

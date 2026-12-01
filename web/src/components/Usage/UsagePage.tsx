@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { href, setParams, type Route } from '../../route';
 import { useUsage, USAGE_RANGE_LABEL } from './useUsage';
+import { accountFamily } from '../../../../src/services/liteLlmUsage';
 import { ContextBar, Dot, familyOf, fmtCompact, fmtNum, fmtSpend, providerColor, providerName, type PanelData } from '../common/bits';
 
 /** All traffic in one place: LiteLLM usage by alias, and CLIProxy traffic per account. */
@@ -217,7 +218,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
               </thead>
               <tbody>
                 {report.localUsage
-                  .filter((r) => !fam || r.provider === fam || (fam === 'codex' && r.provider === 'chatgpt'))
+                  .filter((r) => !fam || accountFamily(r.provider) === fam)
                   .map((r) => (
                     <tr
                       key={`${r.accountId}:${r.model}`}

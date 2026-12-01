@@ -3,6 +3,7 @@ import { createApp, hostnameOf } from './app';
 import { DEFAULT_SESSION_DAYS } from './auth';
 import {
   allowsWeakSecrets,
+  normalizeEnv,
   resolveSessionDays,
   validateConfig,
   validateConfigWarnings,
@@ -39,6 +40,11 @@ process.on('uncaughtException', (err) => {
   console.error('uncaughtException:', err);
   process.exitCode = 1;
 });
+
+const normalizedEnv = normalizeEnv(process.env);
+for (const [k, v] of Object.entries(normalizedEnv)) {
+  if (v !== undefined) process.env[k] = v;
+}
 
 const warnings = validateConfigWarnings(process.env);
 for (const warning of warnings) console.warn(`[config] warning: ${warning}`);

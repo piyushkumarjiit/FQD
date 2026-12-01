@@ -188,7 +188,7 @@ export class TelemetryService {
    * CLIProxy supplies per-credential request counts and per-model tokens; LiteLLM supplies alias usage.
    * NEVER triggers native token refreshes.
    */
-  async getTelemetry(accounts: Array<string | { id: string; email?: string | null }> = []): Promise<TelemetryResponse> {
+  async getTelemetry(accounts: Array<string | { id: string; email?: string | null; readOnly?: boolean }> = []): Promise<TelemetryResponse> {
     const now = Date.now();
     if (this.cache && now < this.cacheExpiresAt) {
       return this.cache;
@@ -200,10 +200,10 @@ export class TelemetryService {
     const accountTelemetryMap: Record<string, AccountTelemetry> = {};
     let models: ModelUsage[] | undefined;
 
-    // FQD accounts are matched to CLIProxy credentials by email.
+    // FQD accounts are matched to CLIProxy credentials by email (never readOnly local_linux accounts).
     const idByEmail = new Map<string, string>();
     for (const acc of accounts) {
-      if (typeof acc !== 'string' && acc.email) idByEmail.set(acc.email.toLowerCase(), acc.id);
+      if (typeof acc !== 'string' && !acc.readOnly && acc.email) idByEmail.set(acc.email.toLowerCase(), acc.id);
     }
 
     // 1. CLIProxy: per-credential request counters from the management API

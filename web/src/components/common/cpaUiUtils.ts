@@ -169,13 +169,16 @@ export function deriveRoutingEnforcement(
 
 /* ---------------- 4. Account Status ---------------- */
 
-export type AccountStatus = 'cooldown' | 'exhausted' | 'healthy' | 'tos';
+export type AccountStatus = 'cooldown' | 'exhausted' | 'healthy' | 'tos' | 'paused' | 'reauth' | 'logged_out';
 
 export const ACCOUNT_STATUS_LABEL: Record<AccountStatus, string> = {
   cooldown: 'Cooldown',
   exhausted: 'Exhausted',
   healthy: 'Healthy',
   tos: 'TOS',
+  paused: 'Paused',
+  reauth: 'Reauth',
+  logged_out: 'Logged out',
 };
 
 export const ACCOUNT_STATUS_BADGE: Record<AccountStatus, string> = {
@@ -183,26 +186,27 @@ export const ACCOUNT_STATUS_BADGE: Record<AccountStatus, string> = {
   exhausted: 'badge-bad',
   healthy: 'badge-ok',
   tos: 'badge-tos',
+  paused: 'badge-cool',
+  reauth: 'badge-warn',
+  logged_out: 'badge-muted',
 };
 
 export function isTosAccount(account: Account, accountView?: WatermarkAccountView | null): boolean {
   const err = (account.latestSnapshot?.errorMessage || account.lastError || '').toLowerCase();
   const vReason = (accountView?.reason || '').toLowerCase();
-  const name = account.name.toLowerCase();
+  if (account.latestSnapshot?.status === 'quarantined') {
+    return true;
+  }
   if (
     err.includes('tos') ||
     err.includes('terms of service') ||
+    err.includes('has been disabled') ||
+    err.includes('only authorized for use with claude code') ||
     (err.includes('403') && (err.includes('restriction') || err.includes('violation') || err.includes('appeal')))
   ) {
     return true;
   }
-  if (vReason.includes('tos') || name.includes('tos')) {
-    return true;
-  }
-  if (
-    account.latestSnapshot?.status === 'quarantined' &&
-    (err.includes('403') || err.includes('violation') || err.includes('tos') || err.includes('terms'))
-  ) {
+  if (vReason.includes('tos')) {
     return true;
   }
   return false;
@@ -272,9 +276,11 @@ export function accountStatus(
     return 'cooldown';
   }
   if (account.readOnly && !account.isActive) {
-    return 'cooldown';
+    return 'paused';
   }
   const snap = effectiveSnapshot(account);
+  if (snap?.status === 'reauth_required') return 'reauth';
+  if (snap?.status === 'not_configured') return 'logged_out';
   if (snap?.status === 'rate_limited') {
     const hasActiveBucket = snap.buckets.some((b) => b.resetsAt !== null);
     if (!account.readOnly || snap.buckets.length === 0 || hasActiveBucket) {

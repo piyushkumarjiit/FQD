@@ -163,8 +163,8 @@ export function buildQuotaView(
     // local_linux accounts are event-driven (idle when not used), not stale after 3*intervalSec
     const stale = isLocalLinux ? isStale : isStale || ageSeconds > 3 * intervalSec;
 
-    const status = snapshot?.status || acc.lastStatus || 'not_configured';
-    const error = snapshot?.errorMessage || acc.lastError || null;
+    let status = snapshot?.status || acc.lastStatus || 'not_configured';
+    let error = snapshot?.errorMessage || acc.lastError || null;
 
     // Project reset-elapsed buckets for local_linux accounts without polling
     const projectedSnapshot =
@@ -178,6 +178,7 @@ export function buildQuotaView(
                   ...b,
                   utilizationPercent: 0,
                   remainingPercent: 100,
+                  resetsAt: null,
                   resetSecondsRemaining: 0,
                   isExhausted: false,
                   severity: 'normal' as const,
@@ -188,10 +189,24 @@ export function buildQuotaView(
           }
         : snapshot;
 
+    if (isLocalLinux) {
+      if (!acc.isActive) {
+        status = 'paused';
+      } else if (
+        status === 'rate_limited' &&
+        snapshot &&
+        snapshot.buckets.length > 0 &&
+        projectedSnapshot?.buckets.every((b) => b.resetsAt === null)
+      ) {
+        status = 'ok';
+        error = null;
+      }
+    }
+
     // Headroom calculation using §4.2 headroom function
     const history = ctx?.getHistory ? ctx.getHistory(acc.id) : [];
     let headroomScore: number | null = null;
-    if (projectedSnapshot && projectedSnapshot.status === 'ok' && !stale) {
+    if (projectedSnapshot && status === 'ok' && !stale) {
       headroomScore = headroom(projectedSnapshot, history, t);
     }
 
@@ -427,13 +442,16 @@ export class QuotaCache {
     const needsResetProjection = this.cachedView.accounts.some(
       (a) =>
         a.source === 'local_linux' &&
-        a.windows.some(
+        (a.windows.some(
           (w) =>
             w.resetsAt &&
             new Date(w.resetsAt).getTime() <= t &&
             w.usedPct !== null &&
             w.usedPct !== 0
-        )
+        ) ||
+          (a.status === 'rate_limited' &&
+            a.windows.length > 0 &&
+            a.windows.every((w) => w.resetsAt !== null && new Date(w.resetsAt).getTime() <= t)))
     );
     if (needsResetProjection) {
       this.doInvalidate();

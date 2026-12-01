@@ -82,7 +82,29 @@ export class AntigravityProvider implements UsageProvider {
             },
             body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
           });
-          if (profileResp.ok) {
+          if (profileResp.status === 403) {
+            const bodyText = await readTextSafe(profileResp);
+            const isToS =
+              /violation of terms of service/i.test(bodyText) ||
+              /tos_violation/i.test(bodyText) ||
+              /has been disabled/i.test(bodyText);
+            if (isToS) {
+              return {
+                snapshot: failureSnapshot(
+                  accountId,
+                  'antigravity',
+                  'quarantined',
+                  'Google has disabled Antigravity access for this account (TOS)'
+                ),
+                updatedCredentials: {
+                  ...creds,
+                  quarantined: true,
+                  quarantinedAt: new Date().toISOString(),
+                  quarantineReason: 'Google 403 TOS violation',
+                },
+              };
+            }
+          } else if (profileResp.ok) {
             const data = await readJsonSafe(profileResp);
             const plan = data?.paidTier?.name ?? data?.currentTier?.name ?? 'Antigravity';
             const companion = data?.cloudaicompanionProject;
@@ -198,17 +220,27 @@ export class AntigravityProvider implements UsageProvider {
         const bodyText = await readTextSafe(resp);
         const isToS =
           /violation of terms of service/i.test(bodyText) ||
+          /tos_violation/i.test(bodyText) ||
           /has been disabled/i.test(bodyText);
         return {
           snapshot: failureSnapshot(
             accountId,
             'antigravity',
-            isToS ? 'reauth_required' : 'error',
+            isToS ? 'quarantined' : 'error',
             isToS
-              ? 'Google has disabled Antigravity access for this account'
+              ? 'Google has disabled Antigravity access for this account (TOS)'
               : 'This Google account has no Antigravity access (HTTP 403)'
           ),
-          updatedCredentials: changed ? creds : undefined,
+          updatedCredentials: isToS
+            ? {
+                ...creds,
+                quarantined: true,
+                quarantinedAt: new Date().toISOString(),
+                quarantineReason: 'Google 403 TOS violation',
+              }
+            : changed
+              ? creds
+              : undefined,
         };
       }
 

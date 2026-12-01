@@ -149,6 +149,27 @@ export const SettingsPage: React.FC<{
           </p>
           {data.telegram && <button className="btn" onClick={sendTest}>Send test message</button>}
         </div>
+        <div className="card">
+          <div className="section-head">
+            <h2>Local Linux Ingest</h2>
+            {plainBadge(data.localIngest ? 'b-healthy' : 'b-cooldown', data.localIngest ? 'Enabled' : 'Not configured')}
+          </div>
+          {(() => {
+            const localAccounts = data.accounts.filter((a) => a.readOnly);
+            const hosts = new Set(localAccounts.map((a) => a.linuxHost).filter(Boolean));
+            return (
+              <>
+                <div className="kv"><span className="muted">Local accounts</span><span>{localAccounts.length}</span></div>
+                <div className="kv"><span className="muted">Reporting hosts</span><span>{hosts.size}</span></div>
+                {!data.localIngest && (
+                  <p className="muted small" style={{ margin: '6px 0 0' }}>
+                    Set <code>LOCAL_INGEST_TOKEN</code> in the server environment to enable scoped push ingest.
+                  </p>
+                )}
+              </>
+            );
+          })()}
+        </div>
       </div>
 
       <div className="grid-auto n1">

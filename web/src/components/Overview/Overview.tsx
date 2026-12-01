@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import type { Account } from '../../api';
 import { href, go } from '../../route';
 import { useUsage } from '../Usage/useUsage';
-import { quotaWindows } from '../common/cpaUiUtils';
+import { quotaWindows, type AccountStatus } from '../common/cpaUiUtils';
 import {
   Badge,
   CloseIcon,
@@ -44,13 +44,18 @@ function readDismissedTos(): string | null {
 
 const avg = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((s, x) => s + x, 0) / xs.length) : null);
 
-function getBatteryColor(st: 'healthy' | 'exhausted' | 'cooldown' | 'tos', remainingPercent: number): string {
+function getBatteryColor(st: AccountStatus, remainingPercent: number): string {
   if (st === 'tos') return 'var(--tos)';
-  if (st === 'cooldown') return 'var(--cool)';
+  if (st === 'cooldown' || st === 'paused') return 'var(--cool)';
+  if (st === 'reauth') return 'var(--warn)';
+  if (st === 'logged_out') return 'var(--muted)';
   if (remainingPercent <= 2) return 'var(--bad)';
   if (remainingPercent <= 20) return 'var(--warn)';
   return 'var(--ok)';
 }
+
+const isInactiveStatus = (st: AccountStatus) =>
+  st === 'cooldown' || st === 'tos' || st === 'paused' || st === 'reauth' || st === 'logged_out';
 
 /** The one screen to check: anything wrong, how much room is left, and where. */
 export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => void; refreshKey: number }> = ({ data, openAccount, refreshKey }) => {
@@ -61,7 +66,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const status = (a: Account) => statusOf(data, a);
-  const live = accounts.filter((a) => !a.readOnly && status(a) !== 'cooldown' && status(a) !== 'tos');
+  const live = accounts.filter((a) => !a.readOnly && !isInactiveStatus(status(a)));
   const win = (a: Account) => quotaWindows(a);
   const withFive = live.filter((a) => win(a).fiveHour);
   const withWeek = live.filter((a) => win(a).weekly);
@@ -107,7 +112,10 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   );
 
   const attention = accounts
-    .filter((a) => status(a) === 'exhausted' || status(a) === 'tos')
+    .filter((a) => {
+      const st = status(a);
+      return st === 'exhausted' || st === 'tos' || st === 'reauth';
+    })
     .sort((a, b) => (bindingOf(a)?.remaining ?? 100) - (bindingOf(b)?.remaining ?? 100));
 
   const operationalCount = accounts.filter((a) => status(a) === 'healthy').length;
@@ -218,14 +226,28 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           href('accounts', { sort: 'weekly', dir: 'asc', from: 'overview' }),
           levelColor(week, pro)
         )}
-        {usage?.connected
-          ? tile(
+        {(() => {
+          const localRows = usage?.localUsage ?? [];
+          const localReqs = localRows.reduce((s, r) => s + r.requests, 0);
+          const localSpend = localRows.reduce((s, r) => s + r.estimatedCostUsd, 0);
+          if (usage?.connected) {
+            return tile(
               'Usage · 7 days',
-              `${fmtCompact(usage.totals.requests)} req`,
-              `${fmtSpend(usage.totals.spend)} spend · ${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`,
+              `${fmtCompact(usage.totals.requests + localReqs)} req`,
+              `${fmtSpend(usage.totals.spend)} API · ${localReqs ? `${fmtCompact(localReqs)} local turns` : `${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`}`,
               href('usage', { range: 7, from: 'overview' })
-            )
-          : tile('Usage', 'Not connected', 'Connect LiteLLM to see requests and spend', href('settings', { focus: 'litellm' }), 'var(--muted)')}
+            );
+          }
+          if (localReqs > 0) {
+            return tile(
+              'Local CLI · 7 days',
+              `${fmtCompact(localReqs)} turns`,
+              localSpend > 0 ? `Est. ${fmtSpend(localSpend)} API-equiv value` : 'Native OAuth CLI / AGY sessions',
+              href('usage', { range: 7, from: 'overview' })
+            );
+          }
+          return tile('Usage', 'Not connected', 'Connect LiteLLM or local CLI reporter', href('settings', { focus: 'litellm' }), 'var(--muted)');
+        })()}
       </div>
 
       <section className="section">
@@ -242,8 +264,11 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
         {groups.map(([name, g]) => {
           const accs = g.accounts;
           const open = Boolean(expanded[name]) && accs.length > 0;
-          const h = avg(accs.filter((a) => status(a) !== 'cooldown' && status(a) !== 'tos').map((a) => bindingOf(a)?.remaining).filter((v): v is number => typeof v === 'number'));
-          const attn = accs.filter((a) => status(a) === 'exhausted' || status(a) === 'tos').length;
+          const h = avg(accs.filter((a) => !isInactiveStatus(status(a))).map((a) => bindingOf(a)?.remaining).filter((v): v is number => typeof v === 'number'));
+          const attn = accs.filter((a) => {
+            const st = status(a);
+            return st === 'exhausted' || st === 'tos' || st === 'reauth';
+          }).length;
           const color = accs[0] ? providerColor(accs[0].providerType) : 'var(--muted)';
           const usageLink = href('usage', { family: name, range: 7, from: 'overview' });
           const onRow = () => (accs.length ? setExpanded((e) => ({ ...e, [name]: !e[name] })) : go('usage', { family: name, from: 'overview' }));
@@ -314,7 +339,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                     return (
                       <div className="mini-row" key={a.id} role="button" tabIndex={0} onClick={() => openAccount(a.id)} onKeyDown={(e) => (e.key === 'Enter' ? openAccount(a.id) : undefined)}>
                         <span>{a.name}<span className="muted small"> · slot {slotOf(data, a)}</span></span>
-                        <span className="hide-sm"><Meter value={w.fiveHour?.remaining} levels={levelsOf(data, a)} /></span>
+                        <span className="hide-sm"><Meter value={(w.fiveHour ?? w.binding)?.remaining} levels={levelsOf(data, a)} /></span>
                         <span className="hide-sm"><Meter value={w.weekly?.remaining} levels={levelsOf(data, a)} /></span>
                         <span><Badge status={status(a)} /></span>
                       </div>
@@ -342,7 +367,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           <div className="card muted small">Nothing needs attention right now.</div>
         ) : (
           <div className="card" style={{ padding: 6 }}>
-            {(['exhausted', 'tos'] as const).map((st) => {
+            {(['exhausted', 'tos', 'reauth'] as const).map((st) => {
               const xs = attention.filter((a) => status(a) === st);
               if (!xs.length) return null;
               return (

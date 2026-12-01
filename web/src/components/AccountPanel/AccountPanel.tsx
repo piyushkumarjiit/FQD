@@ -12,6 +12,7 @@ import {
   familyOf,
   fmtCompact,
   fmtNum,
+  fmtSpend,
   levelsOf,
   providerColor,
   providerName,
@@ -144,7 +145,7 @@ export const AccountPanel: React.FC<{
             )}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {!editing && a.readOnly && <span className="badge b-cooldown">Read-Only</span>}
+            {!editing && a.readOnly && <span className="badge b-readonly">Read-Only</span>}
             {!editing && <Badge status={st} />}
             <button className="btn" aria-label="Close panel" onClick={onClose}>
               Close
@@ -156,9 +157,18 @@ export const AccountPanel: React.FC<{
 
         {st === 'tos' && (
           <div className="d-banner d-banner-tos">
-            <b>Google 403 TOS Restriction</b><br />
-            Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.<br />
-            <small style={{ opacity: 0.85 }}>Appeal submitted. Routing &amp; quota polling paused in cooldown to protect account.</small>
+            {a.readOnly ? (
+              <>
+                <b>Account Restricted (403 TOS / Disabled)</b><br />
+                Upstream quota checks are halted on the host until local credentials change.
+              </>
+            ) : (
+              <>
+                <b>Google 403 TOS Restriction</b><br />
+                Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.<br />
+                <small style={{ opacity: 0.85 }}>Appeal submitted. Routing &amp; quota polling paused in cooldown to protect account.</small>
+              </>
+            )}
           </div>
         )}
 
@@ -172,8 +182,22 @@ export const AccountPanel: React.FC<{
         </div>
 
         <div className="d-sec">
-          <h4>Proxy traffic</h4>
-          {fromCliproxy && tele ? (
+          <h4>{a.readOnly ? 'Local activity (last 24 h)' : 'Proxy traffic'}</h4>
+          {a.readOnly && tele ? (
+            <>
+              <div className="kv"><span className="muted">Turns (24 h)</span><b>{fmtNum(tele.successCount ?? 0)}</b></div>
+              <div className="kv"><span className="muted">Tokens (24 h)</span><b>{fmtCompact(tele.totalTokens ?? 0)}</b></div>
+              {typeof (tele as any).estimatedCostUsd === 'number' && (tele as any).estimatedCostUsd > 0 && (
+                <div className="kv"><span className="muted">Est. API-equiv value</span><b>{fmtSpend((tele as any).estimatedCostUsd)}</b></div>
+              )}
+              {tele.models?.map((m: any) => (
+                <div className="kv" key={m.model} style={{ paddingLeft: 10 }}>
+                  <span className="muted">{m.model}</span>
+                  <span>{fmtNum(m.requests)} turns · {fmtCompact(m.totalTokens)} tokens{m.estimatedCostUsd > 0 ? ` · ${fmtSpend(m.estimatedCostUsd)}` : ''}</span>
+                </div>
+              ))}
+            </>
+          ) : fromCliproxy && tele ? (
             <>
               <div className="kv">
                 <span className="muted">CLIProxy status</span>

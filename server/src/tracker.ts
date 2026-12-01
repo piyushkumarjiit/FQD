@@ -133,8 +133,9 @@ export class Tracker {
       this.scheduleNextSync();
       this.syncAll().catch(() => {});
     }
-    // Keep roughly 13 months of history
+    // Keep roughly 13 months of history and 90 days of local_usage
     this.store.pruneHistory(Date.now() - 400 * 86400 * 1000);
+    this.store.pruneLocalUsage(Date.now() - 90 * 86400 * 1000);
   }
 
   /** Stops the polling timer (shutdown); in-flight syncs are left to finish or be cut by the hard timeout. */
@@ -407,6 +408,7 @@ export class Tracker {
     const accountId = `local:${input.linuxHost}:${input.linuxUser}:${input.providerType}`;
     const existing = this.store.getAccount(accountId);
     const nowIso = input.activeAt || new Date().toISOString();
+    const isLoggedOut = input.snapshot.status === 'not_configured';
     const emailChanged = Boolean(
       existing?.email && input.email && existing.email.toLowerCase() !== input.email.toLowerCase()
     );
@@ -416,32 +418,28 @@ export class Tracker {
       providerType: input.providerType,
       fetchedAt: input.snapshot.fetchedAt || nowIso,
     };
-    const mergedSnapshot = emailChanged
-      ? snapshot
-      : mergeWithPrevious(snapshot, existing?.latestSnapshot);
-    const previousStatus = emailChanged ? 'idle' : (existing?.lastStatus ?? 'idle');
-    if (emailChanged) {
+    const mergedSnapshot =
+      isLoggedOut || emailChanged
+        ? snapshot
+        : mergeWithPrevious(snapshot, existing?.latestSnapshot);
+    const previousStatus = isLoggedOut || emailChanged ? 'idle' : (existing?.lastStatus ?? 'idle');
+    if (isLoggedOut || emailChanged) {
       this.store.setAlertState(accountId, { armed20: true, armed10: true, armed0: true });
     }
 
     const existingCreds = this.store.getCredentials(accountId) || {};
-    this.store.setCredentials(accountId, {
-      ...existingCreds,
-      authType: 'local_linux',
-      linuxUser: input.linuxUser,
-      linuxHost: input.linuxHost,
-      lastActiveAt: nowIso,
-      email: input.email || existing?.email,
-      plan: input.plan || existing?.plan,
-    });
+    const nextEmail = isLoggedOut ? undefined : (input.email || mergedSnapshot.email || existing?.email);
+    const nextPlan = isLoggedOut
+      ? ''
+      : (mergedSnapshot.status === 'ok' && mergedSnapshot.planName) || input.plan || existing?.plan || '';
 
     const defaultName = `${input.linuxUser}@${input.linuxHost}`;
     const account: ServerAccount = {
       id: accountId,
       name: existing?.name || input.name || defaultName,
       providerType: input.providerType,
-      plan: (mergedSnapshot.status === 'ok' && mergedSnapshot.planName) || input.plan || existing?.plan || '',
-      email: input.email || mergedSnapshot.email || existing?.email,
+      plan: nextPlan,
+      email: nextEmail,
       orderIndex: existing?.orderIndex ?? this.store.listAccounts().length,
       isActive: existing?.isActive ?? true,
       readOnly: true,
@@ -455,7 +453,17 @@ export class Tracker {
       latestSnapshot: mergedSnapshot,
     };
 
+    // Upsert row BEFORE setCredentials() so new accounts don't drop encrypted credentials
     this.store.upsertAccount(account);
+    this.store.setCredentials(accountId, {
+      ...existingCreds,
+      authType: 'local_linux',
+      linuxUser: input.linuxUser,
+      linuxHost: input.linuxHost,
+      lastActiveAt: nowIso,
+      email: nextEmail,
+      plan: nextPlan,
+    });
     if (mergedSnapshot.status === 'ok' && !mergedSnapshot.isStale) {
       this.recordHistory(accountId, mergedSnapshot);
     }

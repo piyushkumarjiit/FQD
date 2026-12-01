@@ -210,6 +210,67 @@ async function run() {
     assert.ok(Array.isArray(usageBody.localUsage) && usageBody.localUsage.length >= 1, 'localUsage must be returned');
     assert.equal(usageBody.localUsage[0].totalTokens, 1500);
 
+    // 5f. AGY (antigravity) ingest preserves details.family, paused status in /metrics, & logged_out clears email
+    const agyResp = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({
+        linuxUser: 'deepak',
+        linuxHost: '192.168.2.162',
+        provider: 'antigravity',
+        email: 'deepak@example.com',
+        plan: 'Consumer',
+        buckets: [
+          { id: 'gemini_5h', label: 'gemini 5h', family: 'gemini', windowType: 'session_5h', usedPct: 30, resetsAt: futureReset },
+          { id: '3p_5h', label: '3p 5h', family: '3p', windowType: 'session_5h', usedPct: 100, resetsAt: futureReset },
+        ],
+      }),
+    });
+    assert.equal(agyResp.status, 200);
+    const agyQuota = await fetch(`${base}/api/quota?provider=antigravity&source=local_linux`, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+    assert.equal(agyQuota.status, 200);
+    const agyView = (await agyQuota.json()) as any;
+    assert.equal(agyView.accounts.length, 1);
+    assert.deepEqual(
+      agyView.accounts[0].windows.map((w: any) => w.id),
+      ['gemini_5h', '3p_5h'],
+      'AGY bucket families must not collide'
+    );
+
+    // Pausing AGY account reflects in /api/local/usage and /metrics (alt_account_up = 0)
+    await fetch(`${base}/api/accounts/${encodeURIComponent('local:192.168.2.162:deepak:antigravity')}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
+      body: JSON.stringify({ isActive: false }),
+    });
+    const agyUsageCheck = await fetch(`${base}/api/local/usage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({ linuxUser: 'deepak', linuxHost: '192.168.2.162', provider: 'antigravity', events: [] }),
+    });
+    assert.equal(agyUsageCheck.status, 200);
+    const agyUsageBody = (await agyUsageCheck.json()) as any;
+    assert.equal(agyUsageBody.paused, true);
+    assert.equal(agyUsageBody.status, 'paused');
+
+    const pausedMetrics = await (await fetch(`${base}/metrics`, { headers: { Authorization: `Bearer ${metricsToken}` } })).text();
+    assert.ok(
+      pausedMetrics.includes('alt_account_up{provider="antigravity",account="local:192.168.2.162:deepak:antigravity",auth_index="",email="deepak@example.com",status="paused"} 0')
+    );
+
+    // logged_out clears stale email & buckets
+    const logoutResp = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({ linuxUser: 'deepak', linuxHost: '192.168.2.162', provider: 'antigravity', status: 'logged_out', buckets: [] }),
+    });
+    assert.equal(logoutResp.status, 200);
+    const loggedOutAcc = store.getAccount('local:192.168.2.162:deepak:antigravity');
+    assert.equal(loggedOutAcc?.email, undefined);
+    assert.equal(loggedOutAcc?.latestSnapshot?.buckets.length, 0);
+
     // 6. Dynamic Observe vs Enforce toggle persists in SQLite settings
     const modeResp = await fetch(`${base}/api/settings`, {
       method: 'PUT',

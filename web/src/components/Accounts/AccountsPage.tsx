@@ -22,7 +22,16 @@ import {
 } from '../common/bits';
 
 type StatusFilter = 'all' | 'attention' | AccountStatus;
-const STATUS_ORDER: Record<AccountStatus, number> = { exhausted: 0, tos: 1, cooldown: 2, healthy: 3 };
+type SourceFilter = 'all' | 'cpa' | 'local_linux' | 'native';
+const STATUS_ORDER: Record<AccountStatus, number> = {
+  exhausted: 0,
+  tos: 1,
+  reauth: 2,
+  paused: 3,
+  cooldown: 4,
+  logged_out: 5,
+  healthy: 6,
+};
 const SORT_LABEL: Record<string, string> = {
   name: 'account',
   provider: 'provider',
@@ -37,6 +46,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
   const p = route.params;
   const st = (p.get('status') || 'all') as StatusFilter;
   const prov = p.get('provider') || '';
+  const src = (p.get('source') || 'all') as SourceFilter;
   const search = p.get('q') || '';
   const sort = p.get('sort') || 'slot';
   const dir = p.get('dir') || 'asc';
@@ -45,7 +55,12 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
 
   const status = (a: Account) => statusOf(data, a);
   const matchStatus = (a: Account, f: StatusFilter) =>
-    f === 'all' || (f === 'attention' ? status(a) === 'exhausted' || status(a) === 'tos' : status(a) === f);
+    f === 'all' ||
+    (f === 'attention'
+      ? status(a) === 'exhausted' || status(a) === 'tos' || status(a) === 'reauth'
+      : status(a) === f);
+  const matchSource = (a: Account, s: SourceFilter) =>
+    s === 'all' || (s === 'local_linux' ? Boolean(a.readOnly) : s === 'cpa' ? Boolean(a.cpaLinked) : !a.readOnly && !a.cpaLinked);
   const counts = (f: StatusFilter) => data.accounts.filter((a) => matchStatus(a, f)).length;
 
   const key = (a: Account): string | number => {
@@ -53,7 +68,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
     switch (sort) {
       case 'name': return a.name.toLowerCase();
       case 'provider': return familyOf(a);
-      case 'fiveHour': return w.fiveHour?.remaining ?? 101;
+      case 'fiveHour': return (w.fiveHour ?? w.binding)?.remaining ?? 101;
       case 'weekly': return w.weekly?.remaining ?? 101;
       case 'reset': return bindingOf(a)?.resetsAt ? new Date(bindingOf(a)!.resetsAt!).getTime() : Infinity;
       case 'status': return STATUS_ORDER[status(a)];
@@ -62,8 +77,15 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
   };
   const list = data.accounts
     .filter((a) => matchStatus(a, st))
+    .filter((a) => matchSource(a, src))
     .filter((a) => !prov || familyOf(a) === prov)
-    .filter((a) => !search || `${a.name} ${a.email ?? ''} ${slotOf(data, a)}`.toLowerCase().includes(search.toLowerCase()))
+    .filter(
+      (a) =>
+        !search ||
+        `${a.name} ${a.email ?? ''} ${a.linuxUser ?? ''} ${a.linuxHost ?? ''} ${slotOf(data, a)}`
+          .toLowerCase()
+          .includes(search.toLowerCase())
+    )
     .sort((a, b) => {
       const x = key(a);
       const y = key(b);
@@ -113,6 +135,12 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
           <option value="">All providers</option>
           {families.map((f) => <option key={f} value={f}>{f}</option>)}
         </select>
+        <select className="sel" aria-label="Source" value={src} onChange={(e) => setParams({ source: e.target.value === 'all' ? null : e.target.value })}>
+          <option value="all">All sources</option>
+          <option value="cpa">CLIProxy</option>
+          <option value="local_linux">Local CLI</option>
+          <option value="native">Direct</option>
+        </select>
         <input
           className="search"
           placeholder="Search account or slot"
@@ -135,7 +163,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
               <button key={a.id} className="card acard drill" onClick={() => openAccount(a.id)}>
                 <div className="acard-head" style={{ width: '100%' }}>
                   <div>
-                    <strong>{a.name}</strong> {a.readOnly && <span className="badge b-cooldown" title="Event-driven local/remote CLI push (read-only)">Read-Only</span>}
+                    <strong>{a.name}</strong> {a.readOnly && <span className="badge b-readonly" title="Event-driven local/remote CLI push (read-only)">Read-Only</span>}
                     <div className="muted small">
                       <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)}
                       {a.readOnly && (a.lastActiveAt || a.lastSyncAt) ? ` · active ${agoText(a.lastActiveAt || a.lastSyncAt)}` : ''}
@@ -180,7 +208,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                         <strong>
                           {a.name}{' '}
                           {a.readOnly && (
-                            <span className="badge b-cooldown" style={{ marginLeft: 4 }} title="Event-driven local/remote CLI push (read-only)">
+                            <span className="badge b-readonly" style={{ marginLeft: 4 }} title="Event-driven local/remote CLI push (read-only)">
                               Read-Only
                             </span>
                           )}
@@ -192,7 +220,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                       </div>
                     </td>
                     <td><Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)}</td>
-                    <td><Meter value={w.fiveHour?.remaining} levels={levelsOf(data, a)} /></td>
+                    <td><Meter value={(w.fiveHour ?? w.binding)?.remaining} levels={levelsOf(data, a)} /></td>
                     <td><Meter value={w.weekly?.remaining} levels={levelsOf(data, a)} /></td>
                     <td className="muted small">{b?.resetsAt ? `${b.label} in ${untilText(b.resetsAt)}` : '-'}</td>
                     <td><Badge status={status(a)} /></td>
