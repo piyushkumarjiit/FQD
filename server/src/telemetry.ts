@@ -159,6 +159,11 @@ export class TelemetryService {
     return this.liteLlm.get(days, idByEmail);
   }
 
+  /** Prices local_linux usage rows using LiteLLM `/model/info` token rates when estimatedCostUsd is 0. */
+  priceLocalUsage<T extends import('../../src/services/liteLlmUsage').LocalPriceableRow>(rows: T[]): Promise<T[]> {
+    return this.liteLlm.priceLocalUsage(rows);
+  }
+
   /** GET a JSON document from a validated proxy base; returns the HTTP status and body (null on failure). */
   private async getJson(base: URL, path: string, key: string | undefined, timeoutMs = 5000): Promise<{ status: number; body: any }> {
     const target = new URL(path, base);

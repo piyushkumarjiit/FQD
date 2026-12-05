@@ -231,14 +231,83 @@ export function summarizeLiteLlm(
 
 export const USAGE_RANGES = [1, 7, 30] as const;
 
+export interface ModelTokenRate {
+  input: number;
+  output: number;
+  cacheRead: number;
+}
+
+const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max|thinking)$/i;
+
+/** Extracts per-token input/output/cacheRead rates from LiteLLM `/model/info`. */
+export function extractModelRates(modelInfo: any): Map<string, ModelTokenRate> {
+  const rates = new Map<string, ModelTokenRate>();
+  for (const d of Array.isArray(modelInfo?.data) ? modelInfo.data : []) {
+    const info = d?.model_info ?? {};
+    const params = d?.litellm_params ?? {};
+    const input = Number(info.input_cost_per_token ?? params.input_cost_per_token ?? 0) || 0;
+    const output = Number(info.output_cost_per_token ?? params.output_cost_per_token ?? 0) || 0;
+    const cacheRead = Number(info.cache_read_input_token_cost ?? params.cache_read_input_token_cost ?? 0) || 0;
+    if (input <= 0 && output <= 0 && cacheRead <= 0) continue;
+    const rate: ModelTokenRate = { input, output, cacheRead };
+    for (const raw of [d?.model_name, params?.model]) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const full = raw.trim().toLowerCase();
+      const short = full.includes('/') ? full.slice(full.indexOf('/') + 1) : full;
+      if (!rates.has(full)) rates.set(full, rate);
+      if (!rates.has(short)) rates.set(short, rate);
+    }
+  }
+  return rates;
+}
+
+export interface LocalPriceableRow {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  estimatedCostUsd: number;
+}
+
+/** Estimates USD cost for a local usage row using LiteLLM `/model/info` rates when estimatedCostUsd is 0. */
+export function estimateLocalRowCost<T extends LocalPriceableRow>(row: T, rates: Map<string, ModelTokenRate>): T {
+  if (row.estimatedCostUsd > 0 || rates.size === 0) return row;
+  const raw = String(row.model || '').trim().toLowerCase();
+  const base = raw.replace(EFFORT_SUFFIX_RE, '');
+  const rate = rates.get(raw) ?? rates.get(base);
+  if (!rate) return row;
+  const est =
+    row.inputTokens * rate.input +
+    row.outputTokens * rate.output +
+    row.cacheReadTokens * rate.cacheRead;
+  if (!(est > 0)) return row;
+  return { ...row, estimatedCostUsd: est };
+}
+
 export class LiteLlmUsageService {
   private cache = new Map<number, { report: UsageReport; expiresAt: number }>();
+  private ratesCache: { rates: Map<string, ModelTokenRate>; expiresAt: number } | null = null;
   private static readonly TTL_MS = 5 * 60 * 1000;
 
   constructor(
     private readonly getJson: (path: string, timeoutMs?: number) => Promise<{ status: number; body: any } | null>,
     private readonly usageSummary: (sinceMs: number) => UsageFeedRow[] = () => []
   ) {}
+
+  async priceLocalUsage<T extends LocalPriceableRow>(rows: T[]): Promise<T[]> {
+    if (!rows.length || rows.every((r) => r.estimatedCostUsd > 0)) return rows;
+    const now = Date.now();
+    if (!this.ratesCache || now >= this.ratesCache.expiresAt) {
+      const info = await this.getJson('/model/info', 10000);
+      if (info?.status === 200 && info.body) {
+        this.ratesCache = { rates: extractModelRates(info.body), expiresAt: now + LiteLlmUsageService.TTL_MS };
+      } else if (!this.ratesCache) {
+        return rows;
+      }
+    }
+    const rates = this.ratesCache.rates;
+    return rows.map((r) => estimateLocalRowCost(r, rates));
+  }
 
   async get(days: number, idByEmail: Map<string, string>): Promise<UsageReport> {
     const span = (USAGE_RANGES as readonly number[]).includes(days) ? days : 1;
@@ -275,6 +344,9 @@ export class LiteLlmUsageService {
       return empty;
     }
     const info = await this.getJson('/model/info', 10000);
+    if (info?.status === 200 && info.body) {
+      this.ratesCache = { rates: extractModelRates(info.body), expiresAt: now + LiteLlmUsageService.TTL_MS };
+    }
     const notes: string[] = [];
     if (!info || info.status !== 200) notes.push('LiteLLM model list unavailable; aliases are shown without their models.');
     if (activity.body.metadata?.has_more) notes.push('LiteLLM returned more than one page of activity; totals may be partial.');

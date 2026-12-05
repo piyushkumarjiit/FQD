@@ -956,7 +956,8 @@ async function handleApi(
     const days = Number(url.searchParams.get('days')) || 1;
     const sinceMs = Date.now() - Math.max(1, days) * 86400 * 1000;
     const baseUsage = await service.usage(days, idByEmail);
-    return send(res, 200, { ...baseUsage, localUsage: store.localUsageSummary(sinceMs) });
+    const localUsage = await service.priceLocalUsage(store.localUsageSummary(sinceMs));
+    return send(res, 200, { ...baseUsage, localUsage });
   }
 
   if (path === '/api/telemetry' && method === 'GET') {
@@ -965,7 +966,7 @@ async function handleApi(
     const accounts = allAccounts.map((a) => ({ id: a.id, email: a.email, readOnly: a.readOnly }));
     const telemetry = await service.getTelemetry(accounts);
     const since24h = Date.now() - 86400 * 1000;
-    const localRows = store.localUsageSummary(since24h);
+    const localRows = await service.priceLocalUsage(store.localUsageSummary(since24h));
     if (localRows.length === 0) return send(res, 200, telemetry);
     const localMap: Record<string, any> = {};
     for (const r of localRows) {

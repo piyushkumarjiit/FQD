@@ -8,6 +8,7 @@ import {
   CloseIcon,
   Dot,
   STATUS_COLOR,
+  accountFamily,
   bindingOf,
   familyOf,
   fmtCompact,
@@ -98,17 +99,32 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
     } catch {}
   };
 
-  // One row per provider family seen in accounts or LiteLLM usage; nothing hardcoded.
-  const families = new Map<string, { accounts: Account[]; requests: number; spend: number }>();
-  const fam = (f: string) => families.get(f) ?? families.set(f, { accounts: [], requests: 0, spend: 0 }).get(f)!;
+  // One row per provider family seen in accounts, LiteLLM usage, or local CLI/AGY usage.
+  const families = new Map<
+    string,
+    { accounts: Account[]; requests: number; spend: number; localRequests: number; localTokens: number; localSpend: number }
+  >();
+  const fam = (f: string) =>
+    families.get(f) ??
+    families.set(f, { accounts: [], requests: 0, spend: 0, localRequests: 0, localTokens: 0, localSpend: 0 }).get(f)!;
   for (const a of accounts) fam(familyOf(a)).accounts.push(a);
   for (const f of usage?.connected ? usage.families : []) {
     const g = fam(f.family);
     g.requests = f.requests;
     g.spend = f.spend;
   }
+  for (const r of usage?.localUsage ?? []) {
+    const g = fam(accountFamily(r.provider));
+    g.localRequests += r.requests;
+    g.localTokens += r.totalTokens;
+    g.localSpend += r.estimatedCostUsd;
+  }
   const groups = [...families.entries()].sort(
-    ([an, a], [bn, b]) => b.accounts.length - a.accounts.length || b.spend - a.spend || an.localeCompare(bn)
+    ([an, a], [bn, b]) =>
+      b.accounts.length - a.accounts.length ||
+      b.spend + b.localSpend - (a.spend + a.localSpend) ||
+      b.localRequests - a.localRequests ||
+      an.localeCompare(bn)
   );
 
   const attention = accounts
@@ -319,10 +335,12 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                   <span className="muted small">No FQD accounts · routed directly by LiteLLM</span>
                 )}
                 <div className="prov-usage">
-                  {g.requests ? (
+                  {g.requests || g.localRequests ? (
                     <>
                       <a href={usageLink} onClick={(e) => e.stopPropagation()}>
-                        {fmtCompact(g.requests)} req · {fmtSpend(g.spend)}
+                        {g.requests
+                          ? `${fmtCompact(g.requests)} req · ${fmtSpend(g.spend)}${g.localRequests ? ` + ${fmtCompact(g.localRequests)} local` : ''}`
+                          : `${fmtCompact(g.localRequests)} turns · ${g.localSpend > 0 ? `${fmtSpend(g.localSpend)} est.` : `${fmtCompact(g.localTokens)} tok`}`}
                       </a>
                       <div className="muted small">last 7 days</div>
                     </>

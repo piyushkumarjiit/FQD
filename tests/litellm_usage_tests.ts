@@ -1,4 +1,4 @@
-import { modelFamily, modelKey, summarizeLiteLlm } from '../src/services/liteLlmUsage';
+import { estimateLocalRowCost, extractModelRates, modelFamily, modelKey, summarizeLiteLlm } from '../src/services/liteLlmUsage';
 
 let failed = 0;
 function check(cond: boolean, name: string) {
@@ -44,6 +44,35 @@ check(fams.Google?.requests === 10 && fams.DeepSeek?.requests === 5, 'families a
 check(fams.DeepSeek?.aliases.join() === 'deepseek', 'families list their aliases');
 check(fams.Google?.failed === 3 && !fams.Captain, 'failed calls logged under an alias name count toward its family');
 check(fams.Other?.requests === 1 && !fams['Unknown-model'], 'unrecognized model names fall into Other');
+
+const rates = extractModelRates({
+  data: [
+    {
+      model_name: 'gemini-4-hydrogen',
+      litellm_params: { model: 'openai/gemini-4-hydrogen' },
+      model_info: { input_cost_per_token: 1.5e-6, output_cost_per_token: 7.5e-6, cache_read_input_token_cost: 7.5e-8 },
+    },
+  ],
+});
+const priced = estimateLocalRowCost(
+  {
+    accountId: 'local:1:u:antigravity',
+    linuxUser: 'u',
+    linuxHost: '1',
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen-medium',
+    requests: 10,
+    inputTokens: 1_000_000,
+    outputTokens: 200_000,
+    cacheReadTokens: 10_000_000,
+    totalTokens: 11_200_000,
+    estimatedCostUsd: 0,
+  },
+  rates
+);
+check(Math.abs(priced.estimatedCostUsd - 3.75) < 1e-6, 'estimateLocalRowCost strips effort suffix and prices input + output + cacheRead');
+const preserved = estimateLocalRowCost({ ...priced, estimatedCostUsd: 9.99 }, rates);
+check(preserved.estimatedCostUsd === 9.99, 'estimateLocalRowCost preserves existing non-zero estimatedCostUsd');
 
 if (failed) {
   console.error(`${failed} LiteLLM usage test(s) failed`);

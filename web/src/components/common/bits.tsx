@@ -5,6 +5,7 @@ import type { TelemetryResponse } from '../../../../src/services/telemetryServic
 import { DEFAULT_STATUS_LEVELS, levelsForTier, type StatusLevels, type TieredStatusLevels } from '../../../../src/constants/statusLevels';
 import { LAB_BRAND_PALETTES, PROVIDER_NAMES } from '../../../../src/constants/theme';
 import { accountFamily } from '../../../../src/services/liteLlmUsage';
+export { accountFamily };
 import { href, setParams } from '../../route';
 import type { Account } from '../../api';
 import { accountStatus, effectiveSnapshot, quotaWindows, ACCOUNT_STATUS_LABEL, type AccountStatus } from './cpaUiUtils';
