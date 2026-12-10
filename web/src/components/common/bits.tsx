@@ -21,6 +21,7 @@ export interface PanelData {
   intervalMin: number;
   telegram: boolean;
   localIngest?: boolean;
+  usageWindowRetentionDays?: number;
 }
 
 export function viewOf(data: PanelData, accountId: string): WatermarkAccountView | null {

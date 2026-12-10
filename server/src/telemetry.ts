@@ -8,7 +8,7 @@
 
 import { isAllowedHttpHost } from './config';
 import type { CpaUsageSummaryRow } from './store';
-import { LiteLlmUsageService, type UsageReport } from '../../src/services/liteLlmUsage';
+import { accountFamily, LiteLlmUsageService, modelFamily, type UsageReport } from '../../src/services/liteLlmUsage';
 
 export interface AccountTelemetry {
   accountId: string;
@@ -193,9 +193,12 @@ export class TelemetryService {
    * CLIProxy supplies per-credential request counts and per-model tokens; LiteLLM supplies alias usage.
    * NEVER triggers native token refreshes.
    */
-  async getTelemetry(accounts: Array<string | { id: string; email?: string | null; readOnly?: boolean }> = []): Promise<TelemetryResponse> {
+  async getTelemetry(
+    accounts: Array<string | { id: string; email?: string | null; readOnly?: boolean; providerType?: string }> = [],
+    rangeMs = 86_400_000
+  ): Promise<TelemetryResponse> {
     const now = Date.now();
-    if (this.cache && now < this.cacheExpiresAt) {
+    if (rangeMs === 86_400_000 && this.cache && now < this.cacheExpiresAt) {
       return this.cache;
     }
 
@@ -205,11 +208,26 @@ export class TelemetryService {
     const accountTelemetryMap: Record<string, AccountTelemetry> = {};
     let models: ModelUsage[] | undefined;
 
-    // FQD accounts are matched to CLIProxy credentials by email (never readOnly local_linux accounts).
+    // FQD accounts are matched to CLIProxy credentials by email (+ provider family when multiple providers share an email).
+    const accountsByEmail = new Map<string, Array<{ id: string; providerType?: string }>>();
     const idByEmail = new Map<string, string>();
     for (const acc of accounts) {
-      if (typeof acc !== 'string' && !acc.readOnly && acc.email) idByEmail.set(acc.email.toLowerCase(), acc.id);
+      if (typeof acc !== 'string' && !acc.readOnly && acc.email) {
+        const em = acc.email.toLowerCase();
+        const list = accountsByEmail.get(em) ?? [];
+        list.push({ id: acc.id, providerType: acc.providerType });
+        accountsByEmail.set(em, list);
+        if (!idByEmail.has(em)) idByEmail.set(em, acc.id);
+      }
     }
+    const resolveAccountId = (email: string, modelOrProvider?: string): string | undefined => {
+      const list = accountsByEmail.get(email.toLowerCase());
+      if (!list?.length) return undefined;
+      if (list.length === 1 || !modelOrProvider) return list[0].id;
+      const targetFam = modelFamily(modelOrProvider);
+      const match = list.find((a) => a.providerType && accountFamily(a.providerType) === targetFam);
+      return match?.id ?? list[0].id;
+    };
 
     // 1. CLIProxy: per-credential request counters from the management API
     const cliProxyBase = validateTelemetryBaseUrl(this.config.cliProxyUrl);
@@ -219,7 +237,8 @@ export class TelemetryService {
         cliProxyConnected = true;
         for (const file of body.files) {
           const email = String(file.email || file.account || '').toLowerCase();
-          const id = idByEmail.get(email);
+          const fileProvider = String(file.type || file.provider || '');
+          const id = resolveAccountId(email, fileProvider);
           if (!id) continue;
           const recent: any[] = Array.isArray(file.recent_requests) ? file.recent_requests.slice(-6) : [];
           const success = Number(file.success) || 0;
@@ -247,8 +266,8 @@ export class TelemetryService {
       }
     }
 
-    // 1b. CLIProxy usage feed: tokens per account and model over the last 24 hours
-    const usage = this.config.usageSummary ? this.config.usageSummary(now - 86400000) : [];
+    // 1b. CLIProxy usage feed: tokens per account and model over the requested range
+    const usage = this.config.usageSummary ? this.config.usageSummary(now - rangeMs) : [];
     const cliProxyModels = new Map<string, ModelUsage>();
     for (const u of usage) {
       const add = (m: ModelUsage) => {
@@ -260,7 +279,7 @@ export class TelemetryService {
       const fleet = cliProxyModels.get(u.model) ?? { model: u.model, requests: 0, totalTokens: 0, promptTokens: 0, completionTokens: 0 };
       add(fleet);
       cliProxyModels.set(u.model, fleet);
-      const id = idByEmail.get(u.email.toLowerCase());
+      const id = resolveAccountId(u.email, u.model);
       const acc = id ? accountTelemetryMap[id] : undefined;
       if (!acc) continue;
       acc.totalTokens += u.totalTokens;
@@ -308,8 +327,10 @@ export class TelemetryService {
       models,
     };
 
-    this.cache = result;
-    this.cacheExpiresAt = now + this.ttlMs;
+    if (rangeMs === 86_400_000) {
+      this.cache = result;
+      this.cacheExpiresAt = now + this.ttlMs;
+    }
 
     return result;
   }

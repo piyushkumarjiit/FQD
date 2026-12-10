@@ -115,6 +115,17 @@ export function App() {
 
   const cliproxyOk = Boolean(telemetry?.global.providers.cliproxy);
   const litellmOk = Boolean(telemetry?.global.providers.litellm);
+  const localAccounts = data.accounts.filter((a) => a.readOnly);
+  const latestPushMs = Math.max(0, ...localAccounts.map((a) => Date.parse(a.lastActiveAt || a.lastSyncAt || '') || 0));
+  const localPushActive = Boolean(state.localIngest) && localAccounts.length > 0 && Date.now() - latestPushMs <= 24 * 3600_000;
+  const localPushDot = localPushActive ? 'var(--ok)' : state.localIngest ? 'var(--warn)' : 'var(--bad)';
+  const localPushTitle = !state.localIngest
+    ? 'Local Push: not configured'
+    : localAccounts.length === 0
+      ? 'Local Push: enabled (no accounts yet)'
+      : localPushActive
+        ? `Local Push: ${localAccounts.length} accounts (active within 24h)`
+        : `Local Push: ${localAccounts.length} accounts (idle >24h)`;
   const gatewayPill = (key: string, label: string, ok: boolean) => (
     <a className="pill" href={href('settings', { focus: key })} title={`${label}: ${ok ? 'connected' : 'not connected'}`} aria-label={`${label} ${ok ? 'connected' : 'not connected'}`}>
       <span className="dot" style={{ background: ok ? 'var(--ok)' : 'var(--bad)' }} />
@@ -160,6 +171,10 @@ export function App() {
           <div className="nav-right">
             {gatewayPill('cliproxy', 'CLIProxy', cliproxyOk)}
             {gatewayPill('litellm', 'LiteLLM', litellmOk)}
+            <a className="pill" href={href('settings')} title={localPushTitle} aria-label={localPushTitle}>
+              <span className="dot" style={{ background: localPushDot }} />
+              Local Push
+            </a>
             <button className="btn danger" onClick={signOut}>Sign out</button>
           </div>
         </nav>

@@ -91,6 +91,44 @@ export interface CpaUsageSummaryRow {
   totalTokens: number;
 }
 
+export interface ModelRateRow {
+  modelKey: string;
+  source: string;
+  inputCost: number;
+  outputCost: number;
+  cacheReadCost: number;
+  updatedAt: number;
+}
+
+export interface LiteLlmDailyRow {
+  date: string;
+  kind: 'alias' | 'model' | 'meta';
+  name: string;
+  model: string;
+  family: string;
+  requests: number;
+  failed: number;
+  tokens: number;
+  cacheReadTokens: number;
+  spend: number;
+  updatedAt: number;
+}
+
+export interface UsageWindowHistoryRow {
+  id?: number;
+  accountId: string;
+  windowType: string;
+  windowStartTs: number;
+  windowEndTs: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  maxUsedPct: number | null;
+  exhaustedAt: number | null;
+}
+
 export class Store {
   private db: DatabaseSync;
   private vault: Vault;
@@ -198,6 +236,45 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS local_usage_ts ON local_usage (ts);
       CREATE INDEX IF NOT EXISTS local_usage_acc ON local_usage (account_id, ts);
+      CREATE TABLE IF NOT EXISTS model_rates (
+        model_key TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        input_cost REAL NOT NULL,
+        output_cost REAL NOT NULL,
+        cache_read_cost REAL NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS litellm_daily_usage (
+        date TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        model TEXT NOT NULL,
+        family TEXT NOT NULL,
+        requests INTEGER NOT NULL,
+        failed INTEGER NOT NULL,
+        tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        spend REAL NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (date, kind, name, model)
+      );
+      CREATE INDEX IF NOT EXISTS litellm_daily_date ON litellm_daily_usage (date);
+      CREATE TABLE IF NOT EXISTS usage_window_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id TEXT NOT NULL,
+        window_type TEXT NOT NULL,
+        window_start_ts INTEGER NOT NULL,
+        window_end_ts INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        max_used_pct REAL,
+        exhausted_at INTEGER,
+        UNIQUE(account_id, window_type, window_end_ts)
+      );
+      CREATE INDEX IF NOT EXISTS idx_window_history ON usage_window_history (account_id, window_type, window_end_ts DESC);
     `);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
@@ -254,6 +331,7 @@ export class Store {
   }
 
   upsertAccount(a: ServerAccount): void {
+    const prev = a.latestSnapshot ? this.getAccount(a.id) : null;
     this.db
       .prepare(
         `INSERT INTO accounts (id, name, provider_type, plan, email, order_index, is_active, read_only, linux_user, linux_host, last_active_at, last_sync_at, last_status, last_error, created_at, latest_snapshot)
@@ -283,6 +361,9 @@ export class Store {
         a.createdAt,
         a.latestSnapshot ? JSON.stringify(a.latestSnapshot) : null
       );
+    if (a.latestSnapshot) {
+      this.recordWindowSnapshot(a, prev?.latestSnapshot);
+    }
   }
 
   deleteAccount(id: string): void {
@@ -293,6 +374,7 @@ export class Store {
     this.db.prepare('DELETE FROM cpa_links WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM cpa_manual_holds WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM local_usage WHERE account_id = ?').run(id);
+    this.db.prepare('DELETE FROM usage_window_history WHERE account_id = ?').run(id);
   }
 
   private rowToCpaLink(r: any): CpaLink {
@@ -320,14 +402,14 @@ export class Store {
     return added;
   }
 
-  /** Token and request totals per account email and model since `sinceMs`. */
-  cpaUsageSummary(sinceMs: number): CpaUsageSummaryRow[] {
+  /** Token and request totals per account email and model between `sinceMs` and `untilMs`. */
+  cpaUsageSummary(sinceMs: number, untilMs: number = Date.now() + 86_400_000): CpaUsageSummaryRow[] {
     return (
       this.db
         .prepare(
-          'SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(total_tokens) AS total_tokens FROM cpa_usage WHERE ts >= ? GROUP BY email, model'
+          'SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(total_tokens) AS total_tokens FROM cpa_usage WHERE ts >= ? AND ts <= ? GROUP BY email, model'
         )
-        .all(sinceMs) as any[]
+        .all(sinceMs, untilMs) as any[]
     ).map((r) => ({
       email: r.email,
       model: r.model,
@@ -666,7 +748,7 @@ export class Store {
     this.db.prepare('DELETE FROM local_usage WHERE ts < ?').run(cutoffMs);
   }
 
-  localUsageSummary(sinceMs: number): Array<{
+  localUsageSummary(sinceMs: number, untilMs: number = Date.now() + 86_400_000): Array<{
     accountId: string;
     linuxUser: string;
     linuxHost: string;
@@ -690,11 +772,11 @@ export class Store {
                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
                   COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
            FROM local_usage
-           WHERE ts >= ?
+           WHERE ts >= ? AND ts <= ?
            GROUP BY account_id, model
            ORDER BY total_tokens DESC`
         )
-        .all(sinceMs) as Array<any>
+        .all(sinceMs, untilMs) as Array<any>
     ).map((r) => ({
       accountId: String(r.account_id),
       linuxUser: String(r.linux_user),
@@ -708,6 +790,359 @@ export class Store {
       totalTokens: Number(r.total_tokens) || 0,
       estimatedCostUsd: Number(r.estimated_cost_usd) || 0,
     }));
+  }
+
+  /** Computes usage totals and per-model breakdown for a single account between `sinceMs` and `untilMs`. */
+  accountUsageTotals(
+    acc: ServerAccount,
+    sinceMs: number,
+    untilMs: number = Date.now() + 86_400_000
+  ): {
+    requests: number;
+    failed: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    models: Array<{
+      model: string;
+      requests: number;
+      failed: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+    }>;
+  } {
+    if (acc.readOnly) {
+      const rows = (
+        this.db
+          .prepare(
+            `SELECT model, COUNT(*) AS requests,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+             FROM local_usage
+             WHERE account_id = ? AND ts >= ? AND ts <= ?
+             GROUP BY model
+             ORDER BY total_tokens DESC`
+          )
+          .all(acc.id, sinceMs, untilMs) as Array<any>
+      ).map((r) => ({
+        model: String(r.model),
+        requests: Number(r.requests) || 0,
+        failed: 0,
+        inputTokens: Number(r.input_tokens) || 0,
+        outputTokens: Number(r.output_tokens) || 0,
+        cacheReadTokens: Number(r.cache_read_tokens) || 0,
+        totalTokens: Number(r.total_tokens) || 0,
+        estimatedCostUsd: Number(r.estimated_cost_usd) || 0,
+      }));
+      return {
+        requests: rows.reduce((s, r) => s + r.requests, 0),
+        failed: 0,
+        inputTokens: rows.reduce((s, r) => s + r.inputTokens, 0),
+        outputTokens: rows.reduce((s, r) => s + r.outputTokens, 0),
+        cacheReadTokens: rows.reduce((s, r) => s + r.cacheReadTokens, 0),
+        totalTokens: rows.reduce((s, r) => s + r.totalTokens, 0),
+        estimatedCostUsd: rows.reduce((s, r) => s + r.estimatedCostUsd, 0),
+        models: rows,
+      };
+    }
+
+    if (!acc.email) {
+      return { requests: 0, failed: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [] };
+    }
+    const email = acc.email.toLowerCase();
+    const rows = (
+      this.db
+        .prepare(
+          `SELECT model, COUNT(*) AS requests, COALESCE(SUM(failed), 0) AS failed,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens
+           FROM cpa_usage
+           WHERE email = ? AND ts >= ? AND ts <= ?
+           GROUP BY model
+           ORDER BY total_tokens DESC`
+        )
+        .all(email, sinceMs, untilMs) as Array<any>
+    ).map((r) => ({
+      model: String(r.model),
+      requests: Number(r.requests) || 0,
+      failed: Number(r.failed) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      cacheReadTokens: 0,
+      totalTokens: Number(r.total_tokens) || 0,
+      estimatedCostUsd: 0,
+    }));
+    return {
+      requests: rows.reduce((s, r) => s + r.requests, 0),
+      failed: rows.reduce((s, r) => s + r.failed, 0),
+      inputTokens: rows.reduce((s, r) => s + r.inputTokens, 0),
+      outputTokens: rows.reduce((s, r) => s + r.outputTokens, 0),
+      cacheReadTokens: 0,
+      totalTokens: rows.reduce((s, r) => s + r.totalTokens, 0),
+      estimatedCostUsd: 0,
+      models: rows,
+    };
+  }
+
+  getUsageWindowRetentionDays(): number {
+    const raw = this.getSetting('usage_window_retention_days');
+    const n = raw ? Number(raw) : NaN;
+    return Number.isInteger(n) && n >= 7 && n <= 3650 ? n : 180;
+  }
+
+  setUsageWindowRetentionDays(days: number): number {
+    const clamped = Math.max(7, Math.min(3650, Math.round(days)));
+    this.setSetting('usage_window_retention_days', String(clamped));
+    return clamped;
+  }
+
+  pruneAllUsageData(rawDays = 30): void {
+    const now = Date.now();
+    const rawCutoff = now - Math.max(1, rawDays) * 86_400_000;
+    const histDays = this.getUsageWindowRetentionDays();
+    const histCutoff = now - histDays * 86_400_000;
+    const histCutoffDate = new Date(histCutoff).toISOString().slice(0, 10);
+    this.db.prepare('DELETE FROM cpa_usage WHERE ts < ?').run(rawCutoff);
+    this.db.prepare('DELETE FROM local_usage WHERE ts < ?').run(rawCutoff);
+    this.db.prepare('DELETE FROM usage_window_history WHERE window_end_ts < ?').run(histCutoff);
+    this.db.prepare('DELETE FROM litellm_daily_usage WHERE date < ?').run(histCutoffDate);
+  }
+
+  upsertModelRates(rates: ModelRateRow[]): void {
+    if (!rates.length) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO model_rates (model_key, source, input_cost, output_cost, cache_read_cost, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(model_key) DO UPDATE SET
+         source = excluded.source,
+         input_cost = excluded.input_cost,
+         output_cost = excluded.output_cost,
+         cache_read_cost = excluded.cache_read_cost,
+         updated_at = excluded.updated_at`
+    );
+    this.transaction(() => {
+      for (const r of rates) {
+        stmt.run(r.modelKey.toLowerCase(), r.source, r.inputCost, r.outputCost, r.cacheReadCost, r.updatedAt);
+      }
+    });
+  }
+
+  listModelRates(): Map<string, { input: number; output: number; cacheRead: number; source: string }> {
+    const rows = this.db.prepare('SELECT model_key, source, input_cost, output_cost, cache_read_cost FROM model_rates').all() as Array<any>;
+    const map = new Map<string, { input: number; output: number; cacheRead: number; source: string }>();
+    for (const r of rows) {
+      map.set(String(r.model_key), {
+        input: Number(r.input_cost) || 0,
+        output: Number(r.output_cost) || 0,
+        cacheRead: Number(r.cache_read_cost) || 0,
+        source: String(r.source),
+      });
+    }
+    return map;
+  }
+
+  getModelRatesUpdatedAt(): number {
+    const r = this.db.prepare('SELECT MAX(updated_at) AS ts FROM model_rates').get() as any;
+    return Number(r?.ts) || 0;
+  }
+
+  upsertLiteLlmDailyUsage(rows: LiteLlmDailyRow[]): void {
+    if (!rows.length) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO litellm_daily_usage (date, kind, name, model, family, requests, failed, tokens, cache_read_tokens, spend, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(date, kind, name, model) DO UPDATE SET
+         family = excluded.family,
+         requests = excluded.requests,
+         failed = excluded.failed,
+         tokens = excluded.tokens,
+         cache_read_tokens = excluded.cache_read_tokens,
+         spend = excluded.spend,
+         updated_at = excluded.updated_at`
+    );
+    this.transaction(() => {
+      for (const r of rows) {
+        stmt.run(r.date, r.kind, r.name, r.model, r.family, r.requests, r.failed, r.tokens, r.cacheReadTokens, r.spend, r.updatedAt);
+      }
+    });
+  }
+
+  listLiteLlmDailyUsage(startDate: string, endDate: string): LiteLlmDailyRow[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT date, kind, name, model, family, requests, failed, tokens, cache_read_tokens, spend, updated_at
+           FROM litellm_daily_usage
+           WHERE date >= ? AND date <= ?`
+        )
+        .all(startDate, endDate) as Array<any>
+    ).map((r) => ({
+      date: String(r.date),
+      kind: r.kind as 'alias' | 'model' | 'meta',
+      name: String(r.name),
+      model: String(r.model),
+      family: String(r.family),
+      requests: Number(r.requests) || 0,
+      failed: Number(r.failed) || 0,
+      tokens: Number(r.tokens) || 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
+      spend: Number(r.spend) || 0,
+      updatedAt: Number(r.updated_at) || 0,
+    }));
+  }
+
+  getLiteLlmLatestDateSyncedAt(date: string): number {
+    const r = this.db.prepare('SELECT MAX(updated_at) AS ts FROM litellm_daily_usage WHERE date = ?').get(date) as any;
+    return Number(r?.ts) || 0;
+  }
+
+  private recordWindowSnapshot(acc: ServerAccount, prevSnapshot?: UsageSnapshot): void {
+    const cur = acc.latestSnapshot;
+    if (!cur?.buckets?.length) return;
+    const now = Date.now();
+    const prevBuckets = new Map((prevSnapshot?.buckets ?? []).map((b) => [b.id, b]));
+
+    const windowDurMs = (wt: string): number | null => {
+      if (wt === 'session_5h') return 5 * 3600_000;
+      if (wt === 'weekly_7d') return 7 * 86_400_000;
+      return null;
+    };
+
+    const upsertHist = this.db.prepare(
+      `INSERT INTO usage_window_history
+       (account_id, window_type, window_start_ts, window_end_ts, requests, input_tokens, output_tokens, cache_read_tokens, total_tokens, max_used_pct, exhausted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_id, window_type, window_end_ts) DO UPDATE SET
+         requests = MAX(usage_window_history.requests, excluded.requests),
+         input_tokens = MAX(usage_window_history.input_tokens, excluded.input_tokens),
+         output_tokens = MAX(usage_window_history.output_tokens, excluded.output_tokens),
+         cache_read_tokens = MAX(usage_window_history.cache_read_tokens, excluded.cache_read_tokens),
+         total_tokens = MAX(usage_window_history.total_tokens, excluded.total_tokens),
+         max_used_pct = CASE
+           WHEN usage_window_history.max_used_pct IS NULL THEN excluded.max_used_pct
+           WHEN excluded.max_used_pct IS NULL THEN usage_window_history.max_used_pct
+           ELSE MAX(usage_window_history.max_used_pct, excluded.max_used_pct)
+         END,
+         exhausted_at = COALESCE(usage_window_history.exhausted_at, excluded.exhausted_at)`
+    );
+
+    for (const b of cur.buckets) {
+      const dur = windowDurMs(b.windowType);
+      if (!dur) continue;
+      const wType = b.windowType === 'session_5h' ? '5h' : '7d';
+      const prev = prevBuckets.get(b.id);
+      const prevResetMs = prev?.resetsAt ? Date.parse(prev.resetsAt) : NaN;
+      const curResetMs = b.resetsAt ? Date.parse(b.resetsAt) : NaN;
+
+      // 1. If the previous reset timestamp elapsed or rolled forward to a new cycle, finalize the previous window
+      if (Number.isFinite(prevResetMs) && (prevResetMs <= now || (Number.isFinite(curResetMs) && curResetMs - prevResetMs > 60_000))) {
+        const startTs = prevResetMs - dur;
+        const tot = this.accountUsageTotals(acc, startTs, prevResetMs);
+        if (tot.requests > 0 || tot.totalTokens > 0 || (prev?.utilizationPercent ?? 0) > 0) {
+          upsertHist.run(
+            acc.id,
+            wType,
+            startTs,
+            prevResetMs,
+            tot.requests,
+            tot.inputTokens,
+            tot.outputTokens,
+            tot.cacheReadTokens,
+            tot.totalTokens,
+            prev?.utilizationPercent ?? null,
+            prev?.isExhausted ? prevResetMs : null
+          );
+        }
+      }
+
+      // 2. Track the active window if it has a valid future resetsAt and either usage or exhaustion
+      if (Number.isFinite(curResetMs) && curResetMs > now) {
+        const startTs = curResetMs - dur;
+        const tot = this.accountUsageTotals(acc, startTs, now);
+        const usedPct = b.utilizationPercent ?? null;
+        const exhaustedAt = b.isExhausted || (usedPct != null && usedPct >= 99.5) ? now : null;
+        if (tot.requests > 0 || tot.totalTokens > 0 || exhaustedAt != null) {
+          upsertHist.run(
+            acc.id,
+            wType,
+            startTs,
+            curResetMs,
+            tot.requests,
+            tot.inputTokens,
+            tot.outputTokens,
+            tot.cacheReadTokens,
+            tot.totalTokens,
+            usedPct,
+            exhaustedAt
+          );
+        }
+      }
+    }
+  }
+
+  listWindowHistory(accountId: string, limit = 40): UsageWindowHistoryRow[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT id, account_id, window_type, window_start_ts, window_end_ts,
+                  requests, input_tokens, output_tokens, cache_read_tokens, total_tokens,
+                  max_used_pct, exhausted_at
+           FROM usage_window_history
+           WHERE account_id = ?
+           ORDER BY window_end_ts DESC
+           LIMIT ?`
+        )
+        .all(accountId, limit) as Array<any>
+    ).map((r) => ({
+      id: Number(r.id),
+      accountId: String(r.account_id),
+      windowType: String(r.window_type),
+      windowStartTs: Number(r.window_start_ts),
+      windowEndTs: Number(r.window_end_ts),
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
+      totalTokens: Number(r.total_tokens) || 0,
+      maxUsedPct: r.max_used_pct != null ? Number(r.max_used_pct) : null,
+      exhaustedAt: r.exhausted_at != null ? Number(r.exhausted_at) : null,
+    }));
+  }
+
+  /** Aggregates raw usage into fixed-width time buckets (e.g. 5h or 7d) for allowance charts & trend history. */
+  usageBucketsByPeriod(
+    acc: ServerAccount,
+    bucketMs: number,
+    sinceMs: number,
+    untilMs: number = Date.now()
+  ): Array<{ bucketStartTs: number; bucketEndTs: number; requests: number; totalTokens: number }> {
+    const sql = acc.readOnly
+      ? `SELECT CAST(ts / ? AS INTEGER) AS bkt, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS total_tokens
+         FROM local_usage WHERE account_id = ? AND ts >= ? AND ts <= ? GROUP BY bkt ORDER BY bkt ASC`
+      : acc.email
+        ? `SELECT CAST(ts / ? AS INTEGER) AS bkt, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS total_tokens
+           FROM cpa_usage WHERE email = ? AND ts >= ? AND ts <= ? GROUP BY bkt ORDER BY bkt ASC`
+        : null;
+    if (!sql) return [];
+    const key = acc.readOnly ? acc.id : acc.email!.toLowerCase();
+    return (this.db.prepare(sql).all(bucketMs, key, sinceMs, untilMs) as Array<any>).map((r) => {
+      const start = Number(r.bkt) * bucketMs;
+      return {
+        bucketStartTs: start,
+        bucketEndTs: start + bucketMs,
+        requests: Number(r.requests) || 0,
+        totalTokens: Number(r.total_tokens) || 0,
+      };
+    });
   }
 
   close(): void {

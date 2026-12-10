@@ -34,7 +34,7 @@ If you route coding agents through a pool of subscription accounts (Google Antig
   | Cooldown | Out of the CLIProxy pool, taken out by FQD's policy or by an operator |
 
 - **Routing control for CLIProxy.** In `enforce` mode FQD drains accounts that are running low and disables exhausted ones, then brings them back after their quota resets. See [Routing policy and enforce mode](#routing-policy-and-enforce-mode).
-- **Usage and spend.** Requests, failures, tokens and spend per LiteLLM alias, broken down to the models and CLIProxy accounts that served them, plus live request counts per account from CLIProxy.
+- **Unified usage, allowances, and spend.** One deduplicated report across CLIProxy (`cpa_usage`), Local Linux CLI/AGY (`local_usage`), and LiteLLM (`litellm_daily_usage`), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
 - **Alerts** in Telegram when an account gets tight or exhausted, recovers, or needs signing in again.
 - **Machine-readable output.** `GET /api/quota` (JSON) and `GET /metrics` (Prometheus).
 
@@ -120,6 +120,8 @@ sudo bash scripts/setup-linux-reporter.sh \
   --users user1,user2
 ```
 
+**SQLite storage & pricing:** FQD persists raw per-request records (`cpa_usage` and `local_usage`) for **30 days**, and archives completed `5h`/`7d` reset cycles (`usage_window_history`) plus LiteLLM daily summaries (`litellm_daily_usage`) for **180 days** by default (configurable in **Settings**). Token pricing is fetched from OpenRouter's public `/api/v1/models` catalog and cached in SQLite (`model_rates`, 24h TTL); models without a published rate display `—`.
+
 ---
 
 ## How to use FQD
@@ -141,27 +143,38 @@ Every account in one list. Filter by status or provider, search by name, email o
 
 ### Account panel
 
-<img src="docs/screenshots/account-panel.png" width="92%" alt="Account panel with one bar per quota window, proxy traffic and the Cooldown action" />
+<img src="docs/screenshots/account-panel.png" width="92%" alt="Account panel with one bar per quota window, 5h/24h/7d/30d usage selector, current reset period burn and reset history" />
 
 Click any account to open it. The panel shows:
 
 - **Why it has its status**, in one sentence.
 - **One bar per quota window the provider reports**, in the provider's order and with its own labels.
-- **Proxy traffic** from CLIProxy: requests in the last hour and since the proxy started, tokens in the last 24 hours, and requests per model.
+- **Traffic & usage (`5h` / `24h` / `7d` / `30d`)** from SQLite (`cpa_usage` or `local_usage`): requests/turns, tokens, OpenRouter-priced API-equivalent value (`—` if unpriced), and per-model breakdown, plus live CLIProxy status and last-hour counters.
+- **Current reset period burn & Reset period history (5h / 7d):** Exact tokens and requests burned in the active 5-hour and 7-day windows, plus an archive of completed reset cycles (`usage_window_history`) to track subscription allowance consistency over time.
 - **Display name.** Click the pencil next to the name to rename the account in FQD.
-- **Actions that apply to this account.** For CLIProxy accounts, **Cooldown** takes the account out of the pool immediately (weight 0 and disabled, in any routing mode) for 24 hours, and **Return to rotation** brings it back early. For accounts added directly in FQD, **Reconnect** signs in again and **Delete** removes the account and its stored credentials. CLIProxy accounts are managed in CLIProxy, so FQD does not offer Delete for them.
+- **Actions that apply to this account.** For CLIProxy accounts, **Cooldown** takes the account out of the pool immediately (weight 0 and disabled, in any routing mode) for 24 hours, and **Return to rotation** brings it back early. For accounts added directly in FQD, **Reconnect** signs in again and **Delete** removes the account and its stored credentials. For `local_linux` accounts, **Pause** creates local cooldown markers on the Linux host.
 
 ### Usage
 
-<img src="docs/screenshots/usage.png" width="92%" alt="Usage page with tiles, usage by alias expanded to the accounts that served it, and account traffic" />
+<img src="docs/screenshots/usage.png" width="92%" alt="Unified Usage page with range, view, provider and source filters, summary tiles and deduplicated account table" />
 
-Requests, spend, failures and tokens per LiteLLM alias for today, 7 or 30 days. Click an alias to see the models behind it and how its requests were shared across CLIProxy accounts (CLIProxy keeps the last 24 hours). Below, **Account traffic** lists live CLIProxy request counts per account.
+One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** with top-level filters for **Range** (`5 hours`, `Today (24h)`, `7 days`, `30 days`), **View** (`By account`, `By model / alias`, `Quota allowances`), **Provider**, and **Source** (`All sources`, `CLIProxy`, `Local CLI / AGY`, `LiteLLM`).
+
+- **By account:** Lists all CLIProxy and Local Linux accounts alongside direct-only LiteLLM models (such as DeepSeek, GLM, Kimi, Qwen) without double-counting `LiteLLM → CLIProxy` traffic. Click any row to expand its per-model breakdown or jump to its Account panel.
+- **By model / alias:** Shows every model and direct alias across the fleet with expandable per-account shares.
+- **Quota allowances (charts):**
+
+<img src="docs/screenshots/usage-allowances.png" width="92%" alt="Quota allowances view showing Provider allowance comparison, Per-account quota allowance, and Cycle-over-cycle trend charts" />
+
+  1. **Provider allowance comparison (`5h` / `7d`):** Median projected/current vs. peak observed tokens per provider.
+  2. **Per-account quota allowance (`5h` / `7d`):** Solid burned tokens plus faded projected full-cycle allowance (`burned / % used`), clickable to open the Account panel.
+  3. **Cycle-over-cycle trend:** Tracks tokens and requests across successive `5h` or `7d` reset cycles to spot subscription allowance changes.
 
 ### Settings
 
-<img src="docs/screenshots/settings.png" width="92%" alt="Settings page with CLIProxy, LiteLLM and Telegram status, the refresh interval and the status levels from the policy" />
+<img src="docs/screenshots/settings.png" width="92%" alt="Settings page with CLIProxy, LiteLLM, Telegram, Local Linux Ingest and Reset-Period History cards" />
 
-Connection status and address of CLIProxy and LiteLLM, the routing mode and CLIProxy's routing strategy, Telegram alerts (with a test message), how often FQD polls providers, **Refresh now**, and the status levels your policy uses. Connections are configured through environment variables, not here. The green or red dots next to CLIProxy and LiteLLM at the top of every page link to this page.
+Connection status and address of CLIProxy and LiteLLM, **Local Linux Ingest** (active local accounts and reporting hosts), **Reset-Period History** retention (default **180 days**, configurable `30`–`730` days; raw per-request logs are retained for `30` days in SQLite), Telegram alerts, polling interval, **Refresh now**, and the status levels from your policy. The green/amber/red dots next to **CLIProxy**, **LiteLLM**, and **Local Push** at the top of every page link to this page.
 
 ---
 
@@ -240,17 +253,31 @@ Accounts discovered through CLIProxy are matched to these providers automaticall
 
 ## API
 
-Both endpoints accept `Authorization: Bearer <token>`. `/api/quota` also accepts a signed-in browser session.
+Read endpoints accept `Authorization: Bearer $API_TOKEN` (or a signed-in browser session, except `/api/metrics` which is Bearer-only). Local push endpoints accept `Authorization: Bearer $LOCAL_INGEST_TOKEN`.
 
 | Endpoint | Token | Notes |
 | :--- | :--- | :--- |
-| `GET /api/quota` | `API_TOKEN` | Filters: `provider=claude\|chatgpt\|antigravity` (repeatable), `source=cpa\|native\|all`. Supports `ETag` / `If-None-Match`. |
+| `GET /api/quota` | `API_TOKEN` | Filters: `provider`, `source`, `account`, `email`, `linuxUser`, `model`, `minRemainingPct`. Supports `ETag` / `If-None-Match`. |
+| `GET /api/quota/recommend` | `API_TOKEN` | Returns the single best eligible account (`recommended`) for `provider`, `model`, `source`, and `minRemainingPct`. |
+| `GET /api/usage` | `API_TOKEN` | Unified deduplicated usage across CLIProxy, Local CLI/AGY, and LiteLLM (`?range=5h\|24h\|7d\|30d`). |
+| `GET /api/usage/allowances` | `API_TOKEN` | Provider `5h`/`7d` medians & peaks, per-account burn vs. projected full-cycle allowance, and cycle-over-cycle trend. |
+| `GET /api/accounts/:id/usage` | `API_TOKEN` | Per-account `5h`/`24h`/`7d`/`30d` totals, current reset-period burn, and completed reset-period history. |
+| `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` | Event-driven push for local Linux quota buckets + optional `usageEvents` batch. |
+| `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` | Event-driven push for local Linux token/turn usage events (`local_usage`). |
 | `GET /metrics` | `METRICS_TOKEN`, or `API_TOKEN` if unset | Returns 404 when neither token is configured. Bearer only; cookies are rejected. |
 
-### `GET /api/quota`
+### `GET /api/quota` and `GET /api/quota/recommend`
+
+Agents can query FQD directly instead of polling upstream providers:
 
 ```bash
-curl -H "Authorization: Bearer $API_TOKEN" http://localhost:1455/api/quota
+# Check a specific account + model (maps model to its exact window, e.g. gemini_5h/gemini_weekly)
+curl -H "Authorization: Bearer $API_TOKEN" \
+  "http://localhost:1455/api/quota?email=alex.dev@example.com&model=gemini-2.5-pro"
+
+# Pick the best available account for a model with at least 25% remaining
+curl -H "Authorization: Bearer $API_TOKEN" \
+  "http://localhost:1455/api/quota/recommend?provider=antigravity&model=gemini-2.5-pro&minRemainingPct=25"
 ```
 
 Response (one account shown):

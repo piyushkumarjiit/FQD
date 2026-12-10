@@ -55,7 +55,7 @@ export class CpaUsageCollector {
       const rows = (await this.transport.getUsageQueue()).map(toUsageRow).filter((r): r is CpaUsageRow => r !== null);
       const added = rows.length ? this.store.addCpaUsage(rows) : 0;
       if (Date.now() - this.lastPrune > 3_600_000) {
-        this.store.pruneCpaUsage(Date.now() - KEEP_MS);
+        this.store.pruneAllUsageData(30);
         this.lastPrune = Date.now();
       }
       this.warned = false;

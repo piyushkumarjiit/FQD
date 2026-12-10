@@ -170,6 +170,44 @@ export const SettingsPage: React.FC<{
             );
           })()}
         </div>
+        <div className="card">
+          <div className="section-head">
+            <h2>Reset-Period History</h2>
+            {plainBadge('b-healthy', `${data.usageWindowRetentionDays ?? 180} days`)}
+          </div>
+          <div className="kv">
+            <span className="muted">Window &amp; daily retention</span>
+            <select
+              className="sel"
+              aria-label="Reset-period history retention"
+              value={data.usageWindowRetentionDays ?? 180}
+              disabled={busy}
+              onChange={async (e) => {
+                const days = Number(e.target.value);
+                setBusy(true);
+                try {
+                  await api.setUsageWindowRetentionDays(days);
+                  await reload();
+                  notify(`Reset-period history retention set to ${days} days.`);
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Failed to update retention');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <option value={30}>30 days</option>
+              <option value={90}>90 days</option>
+              <option value={180}>180 days (default)</option>
+              <option value={365}>365 days</option>
+              <option value={730}>730 days</option>
+            </select>
+          </div>
+          <div className="kv"><span className="muted">Raw request logs</span><span>30 days (SQLite)</span></div>
+          <p className="muted small" style={{ margin: '6px 0 0' }}>
+            Stores completed 5h &amp; 7d reset cycles and LiteLLM daily summaries for long-term quota tracking.
+          </p>
+        </div>
       </div>
 
       <div className="grid-auto n1">

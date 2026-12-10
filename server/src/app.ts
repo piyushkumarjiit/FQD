@@ -32,13 +32,24 @@ import {
   type FullWatermarkPolicy,
 } from './cpaWatermarkPolicy';
 import { validateRoutingConfig, type RoutingConfig } from '../../src/services/cpa/routingPlanner';
-import { QuotaCache, QuotaQuery, projectLocalAccount, computeLocalAdvisory } from './quotaCache';
+import { QuotaCache, QuotaQuery, projectLocalAccount, computeLocalAdvisory, recommendQuotaAccount } from './quotaCache';
 import { renderMetrics } from './metrics';
 import { TelemetryService } from './telemetry';
+import { ModelPricingService, computeEstimatedCostUsd } from './modelPricing';
+import { accountFamily, modelFamily, modelKey } from '../../src/services/liteLlmUsage';
 import { sendTelegram } from './notify';
 
 /** Shared so the telemetry TTL cache survives across requests. */
 let defaultTelemetry: TelemetryService | undefined;
+const pricingByStore = new WeakMap<Store, ModelPricingService>();
+function getPricingService(store: Store): ModelPricingService {
+  let svc = pricingByStore.get(store);
+  if (!svc) {
+    svc = new ModelPricingService(store);
+    pricingByStore.set(store, svc);
+  }
+  return svc;
+}
 import {
   type WatermarkFleetOverview,
   type WatermarkAccountView,
@@ -596,6 +607,7 @@ async function handleApi(
       intervalMin: tracker.intervalMin(),
       telegram: Boolean(config.telegram),
       localIngest: Boolean(config.localIngestToken),
+      usageWindowRetentionDays: store.getUsageWindowRetentionDays(),
       cpaRouting: store.getCpaRoutingConfig(),
       gateways: {
         cliproxyUrl: displayUrl(deps.gatewayUrls?.cliproxy),
@@ -604,14 +616,14 @@ async function handleApi(
     });
   }
 
-  if (path === '/api/quota' && method === 'GET') {
+  const parseQuotaQuery = (): { q?: QuotaQuery; error?: string } => {
     const q: QuotaQuery = {};
     const provs = url.searchParams.getAll('provider');
     if (provs.length > 0) {
       const allowed = new Set(['claude', 'chatgpt', 'gemini', 'antigravity']);
       for (const p of provs) {
         if (!allowed.has(p.toLowerCase())) {
-          return send(res, 400, { error: `Invalid provider: ${p}. Must be claude, chatgpt, gemini, or antigravity.` });
+          return { error: `Invalid provider: ${p}. Must be claude, chatgpt, gemini, or antigravity.` };
         }
       }
       q.provider = provs;
@@ -619,22 +631,82 @@ async function handleApi(
     const src = url.searchParams.get('source');
     if (src) {
       if (src !== 'cpa' && src !== 'native' && src !== 'local_linux' && src !== 'all') {
-        return send(res, 400, { error: `Invalid source: ${src}. Must be cpa, native, local_linux, or all.` });
+        return { error: `Invalid source: ${src}. Must be cpa, native, local_linux, or all.` };
       }
       q.source = src;
     }
+    const accountParam = url.searchParams.get('account');
+    if (accountParam) q.account = accountParam;
+    const emailParam = url.searchParams.get('email');
+    if (emailParam) q.email = emailParam;
+    const linuxUserParam = url.searchParams.get('linuxUser');
+    if (linuxUserParam) q.linuxUser = linuxUserParam;
+    const modelParam = url.searchParams.get('model');
+    if (modelParam) q.model = modelParam;
+    const minRemParam = url.searchParams.get('minRemainingPct');
+    if (minRemParam !== null && minRemParam !== '') {
+      const n = Number(minRemParam);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        return { error: 'Invalid minRemainingPct. Must be a number between 0 and 100.' };
+      }
+      q.minRemainingPct = n;
+    }
+    return { q };
+  };
+
+  const attachCurrentWindowUsage = <T extends import('./quotaCache').QuotaAccountItem>(item: T): T => {
+    const acc = store.getAccount(item.id);
+    if (!acc) return item;
+    const now = Date.now();
+    const relevant = item.modelWindows?.length ? item.modelWindows : item.windows;
+    const w5h = relevant.find((w) => w.type === 'session_5h' || w.id.endsWith('_5h') || w.id === 'five_hour');
+    const w7d = relevant.find((w) => w.type === 'weekly_7d' || w.id.endsWith('_weekly') || w.id.startsWith('seven_day'));
+    const fiveHourSince = w5h?.resetsAt ? Date.parse(w5h.resetsAt) - 5 * 3600_000 : now - 5 * 3600_000;
+    const sevenDaySince = w7d?.resetsAt ? Date.parse(w7d.resetsAt) - 7 * 86_400_000 : now - 7 * 86_400_000;
+    const t5h = store.accountUsageTotals(acc, Number.isFinite(fiveHourSince) ? fiveHourSince : now - 5 * 3600_000, now);
+    const t7d = store.accountUsageTotals(acc, Number.isFinite(sevenDaySince) ? sevenDaySince : now - 7 * 86_400_000, now);
+    return {
+      ...item,
+      currentWindowUsage: {
+        fiveHour: { requests: t5h.requests, totalTokens: t5h.totalTokens },
+        sevenDay: { requests: t7d.requests, totalTokens: t7d.totalTokens },
+      },
+    };
+  };
+
+  if (path === '/api/quota' && method === 'GET') {
+    const { q, error } = parseQuotaQuery();
+    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
 
     const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
     const { view, etag } = cache.get(q);
 
+    const hasTargetedFilter = Boolean(q.account || q.email || q.linuxUser || q.model || q.minRemainingPct !== undefined);
     const clientETag = req.headers['if-none-match'];
-    if (clientETag && clientETag === etag) {
+    if (!hasTargetedFilter && clientETag && clientETag === etag) {
       res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
       res.end();
       return;
     }
 
-    return send(res, 200, view, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+    const enrichedView = {
+      ...view,
+      accounts: view.accounts.map(attachCurrentWindowUsage),
+    };
+    return send(res, 200, enrichedView, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+  }
+
+  if (path === '/api/quota/recommend' && method === 'GET') {
+    const { q, error } = parseQuotaQuery();
+    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
+
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const { view } = cache.getView();
+    const { recommended, candidates } = recommendQuotaAccount(view, q);
+    return send(res, 200, {
+      recommended: recommended ? attachCurrentWindowUsage(recommended) : null,
+      candidatesCount: candidates.length,
+    });
   }
 
   if (path === '/api/refresh' && method === 'POST') {
@@ -951,22 +1023,421 @@ async function handleApi(
 
   if (path === '/api/usage' && method === 'GET') {
     const service = deps.telemetryService ?? (defaultTelemetry ??= new TelemetryService());
+    const allAccounts = store.listAccounts();
     const idByEmail = new Map<string, string>();
-    for (const a of store.listAccounts()) if (!a.readOnly && a.email) idByEmail.set(a.email.toLowerCase(), a.id);
-    const days = Number(url.searchParams.get('days')) || 1;
-    const sinceMs = Date.now() - Math.max(1, days) * 86400 * 1000;
+    const accountsByEmail = new Map<string, typeof allAccounts>();
+    for (const a of allAccounts) {
+      if (!a.readOnly && a.email) {
+        const em = a.email.toLowerCase();
+        if (!idByEmail.has(em)) idByEmail.set(em, a.id);
+        const list = accountsByEmail.get(em) ?? [];
+        list.push(a);
+        accountsByEmail.set(em, list);
+      }
+    }
+    const resolveCpaAccount = (email: string, model: string) => {
+      const list = accountsByEmail.get(email.toLowerCase());
+      if (!list?.length) return undefined;
+      if (list.length === 1) return list[0];
+      const fam = modelFamily(model);
+      return list.find((a) => accountFamily(a.providerType) === fam) ?? list[0];
+    };
+
+    const rangeParam = url.searchParams.get('range');
+    const daysParam = Number(url.searchParams.get('days')) || 1;
+    const rangeKey: '5h' | '24h' | '7d' | '30d' =
+      rangeParam === '5h' || rangeParam === '24h' || rangeParam === '7d' || rangeParam === '30d'
+        ? rangeParam
+        : daysParam >= 30
+          ? '30d'
+          : daysParam >= 7
+            ? '7d'
+            : '24h';
+    const rangeMs =
+      rangeKey === '5h'
+        ? 5 * 3600_000
+        : rangeKey === '24h'
+          ? 86_400_000
+          : rangeKey === '7d'
+            ? 7 * 86_400_000
+            : 30 * 86_400_000;
+    const days = rangeKey === '30d' ? 30 : rangeKey === '7d' ? 7 : 1;
+    const now = Date.now();
+    const sinceMs = now - rangeMs;
+
+    const rates = await getPricingService(store).ensureRates();
     const baseUsage = await service.usage(days, idByEmail);
-    const localUsage = await service.priceLocalUsage(store.localUsageSummary(sinceMs));
-    return send(res, 200, { ...baseUsage, localUsage });
+
+    // Persist LiteLLM daily alias snapshot to SQLite when connected (single source of truth)
+    if (baseUsage.connected && baseUsage.aliases.length > 0 && rangeKey === '24h') {
+      const syncRows = baseUsage.aliases.map((al) => ({
+        date: baseUsage.endDate,
+        kind: 'alias' as const,
+        name: al.alias,
+        model: al.models[0]?.model || '',
+        family: al.family,
+        requests: al.requests,
+        failed: al.failed,
+        tokens: al.tokens,
+        cacheReadTokens: 0,
+        spend: al.spend,
+        updatedAt: now,
+      }));
+      store.upsertLiteLlmDailyUsage(syncRows);
+    }
+
+    const rawLocal = store.localUsageSummary(sinceMs, now);
+    const localUsage = rawLocal.map((r) => {
+      const est = computeEstimatedCostUsd(r, rates);
+      return { ...r, estimatedCostUsd: est ?? 0, estimatedCostKnown: est !== null };
+    });
+
+    // Also include live telemetry for CLIProxy last-hour & since-proxy-start counters
+    const teleAccounts = allAccounts.map((a) => ({
+      id: a.id,
+      email: a.email,
+      readOnly: a.readOnly,
+      providerType: a.providerType,
+    }));
+    const telemetry = await service.getTelemetry(teleAccounts, rangeMs);
+
+    // Build unified per-account rows across CLIProxy (cpa_usage) + Local Linux (local_usage)
+    type UnifiedModelRow = {
+      model: string;
+      requests: number;
+      failed: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+    };
+    type UnifiedAccountRow = {
+      accountId: string;
+      name: string;
+      email: string | null;
+      provider: string;
+      family: string;
+      source: 'cliproxy' | 'local_linux';
+      requests: number;
+      failed: number;
+      requestsLastHour: number;
+      failedLastHour: number;
+      sinceStartOk: number | null;
+      sinceStartFailed: number | null;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+      models: UnifiedModelRow[];
+    };
+
+    const unifiedMap = new Map<string, UnifiedAccountRow>();
+    const servedModelKeys = new Set<string>();
+
+    const addAccountModel = (
+      accId: string,
+      meta: { name: string; email: string | null; provider: string; family: string; source: 'cliproxy' | 'local_linux' },
+      m: UnifiedModelRow
+    ) => {
+      servedModelKeys.add(modelKey(m.model));
+      let entry = unifiedMap.get(accId);
+      if (!entry) {
+        const t = telemetry.accounts[accId];
+        entry = {
+          accountId: accId,
+          name: meta.name,
+          email: meta.email,
+          provider: meta.provider,
+          family: meta.family,
+          source: meta.source,
+          requests: 0,
+          failed: 0,
+          requestsLastHour: t?.requestsLastHour ?? 0,
+          failedLastHour: t?.failedLastHour ?? 0,
+          sinceStartOk: meta.source === 'cliproxy' && t ? (t.successCount ?? 0) : null,
+          sinceStartFailed: meta.source === 'cliproxy' && t ? (t.failedCount ?? 0) : null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: null,
+          models: [],
+        };
+        unifiedMap.set(accId, entry);
+      }
+      entry.requests += m.requests;
+      entry.failed += m.failed;
+      entry.inputTokens += m.inputTokens;
+      entry.outputTokens += m.outputTokens;
+      entry.cacheReadTokens += m.cacheReadTokens;
+      entry.totalTokens += m.totalTokens;
+      if (m.estimatedCostUsd !== null) {
+        entry.estimatedCostUsd = (entry.estimatedCostUsd ?? 0) + m.estimatedCostUsd;
+      }
+      entry.models.push(m);
+    };
+
+    for (const c of store.cpaUsageSummary(sinceMs, now)) {
+      const acc = resolveCpaAccount(c.email, c.model);
+      const accId = acc?.id ?? `cpa-email:${c.email.toLowerCase()}`;
+      const prov = acc?.providerType ?? (modelFamily(c.model).toLowerCase() === 'anthropic' ? 'claude' : modelFamily(c.model).toLowerCase() === 'openai' ? 'chatgpt' : 'gemini');
+      const est = computeEstimatedCostUsd(
+        { model: c.model, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: 0 },
+        rates
+      );
+      addAccountModel(
+        accId,
+        {
+          name: acc?.name ?? c.email,
+          email: acc?.email ?? c.email,
+          provider: prov,
+          family: acc ? accountFamily(acc.providerType) : modelFamily(c.model),
+          source: 'cliproxy',
+        },
+        {
+          model: c.model,
+          requests: c.requests,
+          failed: c.failed,
+          inputTokens: c.inputTokens,
+          outputTokens: c.outputTokens,
+          cacheReadTokens: 0,
+          totalTokens: c.totalTokens,
+          estimatedCostUsd: est,
+        }
+      );
+    }
+
+    for (const r of rawLocal) {
+      const acc = allAccounts.find((a) => a.id === r.accountId);
+      const est = computeEstimatedCostUsd(r, rates);
+      addAccountModel(
+        r.accountId,
+        {
+          name: acc?.name ?? `${r.linuxUser}@${r.linuxHost}`,
+          email: acc?.email ?? null,
+          provider: r.provider,
+          family: accountFamily(r.provider),
+          source: 'local_linux',
+        },
+        {
+          model: r.model,
+          requests: r.requests,
+          failed: 0,
+          inputTokens: r.inputTokens,
+          outputTokens: r.outputTokens,
+          cacheReadTokens: r.cacheReadTokens,
+          totalTokens: r.totalTokens,
+          estimatedCostUsd: est,
+        }
+      );
+    }
+
+    // Include CLIProxy accounts that have proxy counters even if 0 requests in this range
+    for (const acc of allAccounts) {
+      if (acc.readOnly || unifiedMap.has(acc.id)) continue;
+      const t = telemetry.accounts[acc.id];
+      if (!t) continue;
+      unifiedMap.set(acc.id, {
+        accountId: acc.id,
+        name: acc.name,
+        email: acc.email ?? null,
+        provider: acc.providerType,
+        family: accountFamily(acc.providerType),
+        source: 'cliproxy',
+        requests: 0,
+        failed: 0,
+        requestsLastHour: t.requestsLastHour ?? 0,
+        failedLastHour: t.failedLastHour ?? 0,
+        sinceStartOk: t.successCount ?? 0,
+        sinceStartFailed: t.failedCount ?? 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: null,
+        models: [],
+      });
+    }
+
+    const unifiedAccounts = [...unifiedMap.values()].sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
+    for (const u of unifiedAccounts) {
+      u.models.sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
+    }
+
+    // Direct-only LiteLLM aliases (not routed through CLIProxy/local, so zero double-counting)
+    const directModels = baseUsage.aliases.filter((al) => {
+      if (al.models.length === 0) return !servedModelKeys.has(modelKey(al.alias));
+      return !al.models.some((m) => servedModelKeys.has(modelKey(m.model)));
+    });
+
+    const unifiedTotals = {
+      requests: unifiedAccounts.reduce((s, a) => s + a.requests, 0) + directModels.reduce((s, d) => s + d.requests, 0),
+      failed: unifiedAccounts.reduce((s, a) => s + a.failed, 0) + directModels.reduce((s, d) => s + d.failed, 0),
+      inputTokens: unifiedAccounts.reduce((s, a) => s + a.inputTokens, 0),
+      outputTokens: unifiedAccounts.reduce((s, a) => s + a.outputTokens, 0),
+      cacheReadTokens: unifiedAccounts.reduce((s, a) => s + a.cacheReadTokens, 0),
+      totalTokens: unifiedAccounts.reduce((s, a) => s + a.totalTokens, 0) + directModels.reduce((s, d) => s + d.tokens, 0),
+      spend:
+        unifiedAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) +
+        directModels.reduce((s, d) => s + d.spend, 0),
+    };
+
+    return send(res, 200, {
+      ...baseUsage,
+      localUsage,
+      unified: {
+        range: rangeKey,
+        sinceMs,
+        untilMs: now,
+        accounts: unifiedAccounts,
+        directModels,
+        totals: unifiedTotals,
+      },
+    });
+  }
+
+  if (path === '/api/usage/allowances' && method === 'GET') {
+    const now = Date.now();
+    const fiveH = 5 * 3600_000;
+    const sevenD = 7 * 86_400_000;
+    const hist30d = now - 30 * 86_400_000;
+    const allAccounts = store.listAccounts();
+
+    const accountRows = allAccounts
+      .map((acc) => {
+        const source: 'local_linux' | 'cliproxy' | 'native' = acc.readOnly
+          ? 'local_linux'
+          : store.getCpaLink(acc.id)?.state === 'linked'
+            ? 'cliproxy'
+            : 'native';
+
+        const buckets = acc.latestSnapshot?.buckets ?? [];
+        const b5 = buckets.find((b) => b.windowType === 'session_5h');
+        const b7 = buckets.find((b) => b.windowType === 'weekly_7d');
+
+        const reset5 = b5?.resetsAt ? Date.parse(b5.resetsAt) : NaN;
+        const since5 = Number.isFinite(reset5) && reset5 > now ? reset5 - fiveH : now - fiveH;
+        const t5 = store.accountUsageTotals(acc, since5, now);
+        const used5 = b5?.utilizationPercent ?? null;
+        const proj5 = used5 !== null && used5 >= 10 && t5.totalTokens > 0 ? Math.round(t5.totalTokens / (used5 / 100)) : null;
+
+        const reset7 = b7?.resetsAt ? Date.parse(b7.resetsAt) : NaN;
+        const since7 = Number.isFinite(reset7) && reset7 > now ? reset7 - sevenD : now - sevenD;
+        const t7 = store.accountUsageTotals(acc, since7, now);
+        const used7 = b7?.utilizationPercent ?? null;
+        const proj7 = used7 !== null && used7 >= 10 && t7.totalTokens > 0 ? Math.round(t7.totalTokens / (used7 / 100)) : null;
+
+        // Combine archived window history with raw 30d period buckets so charts have immediate data
+        const archived = store.listWindowHistory(acc.id, 60);
+        const mergeCycles = (wType: '5h' | '7d', dur: number, since: number, limit: number) => {
+          const byEnd = new Map<number, { startTs: number; endTs: number; requests: number; totalTokens: number; maxUsedPct: number | null }>();
+          for (const h of archived) {
+            if (h.windowType !== wType) continue;
+            byEnd.set(h.windowEndTs, {
+              startTs: h.windowStartTs,
+              endTs: h.windowEndTs,
+              requests: h.requests,
+              totalTokens: h.totalTokens,
+              maxUsedPct: h.maxUsedPct,
+            });
+          }
+          for (const b of store.usageBucketsByPeriod(acc, dur, since, now)) {
+            if (b.totalTokens <= 0 && b.requests <= 0) continue;
+            // Avoid duplicating an archived cycle whose endTs is within half a period
+            const hasNearby = [...byEnd.keys()].some((k) => Math.abs(k - b.bucketEndTs) < dur * 0.5);
+            if (!hasNearby) {
+              byEnd.set(b.bucketEndTs, {
+                startTs: b.bucketStartTs,
+                endTs: b.bucketEndTs,
+                requests: b.requests,
+                totalTokens: b.totalTokens,
+                maxUsedPct: null,
+              });
+            }
+          }
+          return [...byEnd.values()].sort((a, b) => a.endTs - b.endTs).slice(-limit);
+        };
+
+        const cycles5h = mergeCycles('5h', fiveH, now - 7 * 86_400_000, 14);
+        const cycles7d = mergeCycles('7d', sevenD, hist30d, 12);
+
+        return {
+          accountId: acc.id,
+          name: acc.name,
+          email: acc.email ?? null,
+          provider: acc.providerType,
+          family: accountFamily(acc.providerType),
+          source,
+          fiveHour: {
+            burnedTokens: t5.totalTokens,
+            requests: t5.requests,
+            usedPct: used5,
+            projectedTokens: proj5,
+            resetsAt: b5?.resetsAt ?? null,
+          },
+          sevenDay: {
+            burnedTokens: t7.totalTokens,
+            requests: t7.requests,
+            usedPct: used7,
+            projectedTokens: proj7,
+            resetsAt: b7?.resetsAt ?? null,
+          },
+          cycles5h,
+          cycles7d,
+        };
+      })
+      .filter((a) => a.fiveHour.burnedTokens > 0 || a.sevenDay.burnedTokens > 0 || a.cycles7d.length > 0 || a.cycles5h.length > 0);
+
+    // Provider-level aggregation
+    const provMap = new Map<string, typeof accountRows>();
+    for (const a of accountRows) {
+      const list = provMap.get(a.provider) ?? [];
+      list.push(a);
+      provMap.set(a.provider, list);
+    }
+    const median = (vals: number[]) => {
+      if (!vals.length) return 0;
+      const s = [...vals].sort((x, y) => x - y);
+      const mid = Math.floor(s.length / 2);
+      return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+    };
+    const providers = [...provMap.entries()].map(([provider, list]) => {
+      const vals5 = list.map((a) => a.fiveHour.projectedTokens ?? a.fiveHour.burnedTokens).filter((v) => v > 0);
+      const vals7 = list.map((a) => a.sevenDay.projectedTokens ?? a.sevenDay.burnedTokens).filter((v) => v > 0);
+      const peaks5 = list.flatMap((a) => [a.fiveHour.burnedTokens, ...a.cycles5h.map((c) => c.totalTokens)]).filter((v) => v > 0);
+      const peaks7 = list.flatMap((a) => [a.sevenDay.burnedTokens, ...a.cycles7d.map((c) => c.totalTokens)]).filter((v) => v > 0);
+      return {
+        provider,
+        family: accountFamily(provider),
+        accountCount: list.length,
+        median5hTokens: median(vals5),
+        peak5hTokens: peaks5.length ? Math.max(...peaks5) : 0,
+        median7dTokens: median(vals7),
+        peak7dTokens: peaks7.length ? Math.max(...peaks7) : 0,
+      };
+    });
+
+    return send(res, 200, { generatedAt: new Date(now).toISOString(), providers, accounts: accountRows });
   }
 
   if (path === '/api/telemetry' && method === 'GET') {
     const service = deps.telemetryService ?? (defaultTelemetry ??= new TelemetryService());
     const allAccounts = store.listAccounts();
-    const accounts = allAccounts.map((a) => ({ id: a.id, email: a.email, readOnly: a.readOnly }));
+    const accounts = allAccounts.map((a) => ({
+      id: a.id,
+      email: a.email,
+      readOnly: a.readOnly,
+      providerType: a.providerType,
+    }));
     const telemetry = await service.getTelemetry(accounts);
     const since24h = Date.now() - 86400 * 1000;
-    const localRows = await service.priceLocalUsage(store.localUsageSummary(since24h));
+    const rates = await getPricingService(store).ensureRates();
+    const localRows = store.localUsageSummary(since24h).map((r) => ({
+      ...r,
+      estimatedCostUsd: computeEstimatedCostUsd(r, rates) ?? 0,
+    }));
     if (localRows.length === 0) return send(res, 200, telemetry);
     const localMap: Record<string, any> = {};
     for (const r of localRows) {
@@ -996,9 +1467,74 @@ async function handleApi(
     });
   }
 
+  const accUsageMatch = /^\/api\/accounts\/([^/]+)\/usage$/.exec(path);
+  if (accUsageMatch && method === 'GET') {
+    const id = decodeURIComponent(accUsageMatch[1]);
+    const acc = store.getAccount(id);
+    if (!acc) return send(res, 404, { error: 'not found' });
+    const now = Date.now();
+    const rates = await getPricingService(store).ensureRates();
+    const priceModels = <T extends { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; estimatedCostUsd: number }>(
+      rows: T[]
+    ) =>
+      rows.map((m) => ({
+        ...m,
+        estimatedCostUsd: computeEstimatedCostUsd(m, rates),
+      }));
+
+    const buildSpan = (ms: number) => {
+      const t = store.accountUsageTotals(acc, now - ms, now);
+      const models = priceModels(t.models);
+      const pricedSum = models.reduce((s, m) => s + (m.estimatedCostUsd ?? 0), 0);
+      const hasAnyPriced = models.some((m) => m.estimatedCostUsd !== null);
+      return { ...t, estimatedCostUsd: hasAnyPriced ? pricedSum : null, models };
+    };
+
+    const currentResetWindows = (acc.latestSnapshot?.buckets ?? [])
+      .filter((b) => b.windowType === 'session_5h' || b.windowType === 'weekly_7d')
+      .map((b) => {
+        const durMs = b.windowType === 'session_5h' ? 5 * 3600_000 : 7 * 86_400_000;
+        const resetMs = b.resetsAt ? Date.parse(b.resetsAt) : NaN;
+        const sinceMs = Number.isFinite(resetMs) ? resetMs - durMs : now - durMs;
+        const t = store.accountUsageTotals(acc, sinceMs, now);
+        return {
+          bucketId: b.id,
+          label: b.label,
+          windowType: b.windowType === 'session_5h' ? '5h' : '7d',
+          resetsAt: b.resetsAt,
+          usedPct: b.utilizationPercent,
+          requests: t.requests,
+          inputTokens: t.inputTokens,
+          outputTokens: t.outputTokens,
+          cacheReadTokens: t.cacheReadTokens,
+          totalTokens: t.totalTokens,
+        };
+      });
+
+    return send(res, 200, {
+      accountId: acc.id,
+      windows: {
+        '5h': buildSpan(5 * 3600_000),
+        '24h': buildSpan(86_400_000),
+        '7d': buildSpan(7 * 86_400_000),
+        '30d': buildSpan(30 * 86_400_000),
+      },
+      currentResetWindows,
+      history: store.listWindowHistory(acc.id, 40),
+    });
+  }
+
   if (path === '/api/settings' && method === 'PUT') {
     const body = await readBody(req);
     let pollingChanged = false;
+    if (typeof body.usageWindowRetentionDays === 'number') {
+      const days = Number(body.usageWindowRetentionDays);
+      if (!Number.isFinite(days) || days < 7 || days > 3650) {
+        return send(res, 400, { error: 'usageWindowRetentionDays must be between 7 and 3650' });
+      }
+      store.setUsageWindowRetentionDays(days);
+      store.pruneAllUsageData(30);
+    }
     if (typeof body.pollingMode === 'string') {
       if (body.pollingMode === 'manual' || body.pollingMode === 'auto') {
         tracker.setPollingMode(body.pollingMode);

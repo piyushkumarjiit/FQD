@@ -33,6 +33,11 @@ export interface QuotaContext {
 export interface QuotaQuery {
   provider?: string[]; // repeatable: claude, chatgpt, gemini, antigravity
   source?: 'cpa' | 'native' | 'local_linux' | 'all';
+  account?: string;
+  email?: string;
+  linuxUser?: string;
+  model?: string;
+  minRemainingPct?: number;
 }
 
 export interface QuotaWindowItem {
@@ -81,6 +86,12 @@ export interface QuotaAccountItem {
   stale: boolean;
   headroom: number | null;
   effectiveRemainingPct: number | null;
+  modelRemainingPct?: number | null;
+  modelWindows?: QuotaWindowItem[];
+  currentWindowUsage?: {
+    fiveHour?: { requests: number; totalTokens: number };
+    sevenDay?: { requests: number; totalTokens: number };
+  };
   guidance?: LocalGuidance;
   guidanceReason?: string | null;
   windows: QuotaWindowItem[];
@@ -224,7 +235,10 @@ export interface QuotaView {
  */
 export function canonicalWindowName(bucket: QuotaBucket, provider: string): string {
   if (provider === 'antigravity') {
-    const family = (bucket.details?.family || 'gemini').toLowerCase();
+    const family = (
+      bucket.details?.family ||
+      (bucket.id.toLowerCase().startsWith('3p') ? '3p' : 'gemini')
+    ).toLowerCase();
     if (bucket.id.includes('5h') || bucket.windowType === 'session_5h') return `${family}_5h`;
     if (bucket.id.includes('weekly') || bucket.windowType === 'weekly_7d') return `${family}_weekly`;
     return `${family}_quota`;
@@ -457,6 +471,48 @@ export function buildQuotaView(
  * Filter QuotaView by repeatable provider and source.
  * Dynamically re-evaluates ageSeconds and stale at request time.
  */
+/** Maps a model name to the relevant quota windows for an account, or null if the account cannot serve that model. */
+export function matchModelWindows(account: QuotaAccountItem, model: string): QuotaWindowItem[] | null {
+  const m = model.trim().toLowerCase();
+  const short = m.includes('/') ? m.slice(m.indexOf('/') + 1) : m;
+  const prov = account.provider.toLowerCase();
+
+  const isGemini = /gemini|gemma|imagen|veo/.test(short);
+  const isClaude = /claude|opus|sonnet|haiku/.test(short);
+  const isOpenAi = /gpt|codex|\bo[1-9]\b/.test(short);
+
+  if (prov === 'antigravity') {
+    if (isGemini) {
+      const w = account.windows.filter((x) => x.id.startsWith('gemini_'));
+      return w.length ? w : null;
+    }
+    if (isClaude || isOpenAi || /3p/.test(short)) {
+      const w = account.windows.filter((x) => x.id.startsWith('3p_'));
+      return w.length ? w : null;
+    }
+    return account.windows;
+  }
+  if (prov === 'gemini') {
+    return isGemini ? account.windows : null;
+  }
+  if (prov === 'claude') {
+    if (!isClaude) return null;
+    if (short.includes('opus')) {
+      const w = account.windows.filter((x) => x.id === 'five_hour' || x.id === 'seven_day_opus' || x.id === 'seven_day');
+      return w.length ? w : account.windows;
+    }
+    if (short.includes('sonnet')) {
+      const w = account.windows.filter((x) => x.id === 'five_hour' || x.id === 'seven_day_sonnet' || x.id === 'seven_day');
+      return w.length ? w : account.windows;
+    }
+    return account.windows;
+  }
+  if (prov === 'chatgpt') {
+    return isOpenAi ? account.windows : null;
+  }
+  return account.windows;
+}
+
 export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: number): QuotaView {
   const t = now ?? Date.now();
   let accounts = view.accounts.map((a) => {
@@ -477,10 +533,77 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     accounts = accounts.filter((a) => a.source === query.source);
   }
 
+  if (query?.account) {
+    const target = query.account.trim().toLowerCase();
+    accounts = accounts.filter((a) => a.id.toLowerCase() === target || a.name.toLowerCase() === target);
+  }
+
+  if (query?.email) {
+    const target = query.email.trim().toLowerCase();
+    accounts = accounts.filter((a) => (a.email || '').toLowerCase() === target);
+  }
+
+  if (query?.linuxUser) {
+    const target = query.linuxUser.trim().toLowerCase();
+    accounts = accounts.filter((a) => (a.linuxUser || '').toLowerCase() === target);
+  }
+
+  if (query?.model) {
+    const m = query.model;
+    const matched: QuotaAccountItem[] = [];
+    for (const a of accounts) {
+      const mw = matchModelWindows(a, m);
+      if (mw === null) continue;
+      const remVals = mw.map((w) => w.remainingPct).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      const modelRemainingPct = remVals.length ? Math.min(...remVals) : a.effectiveRemainingPct;
+      matched.push({ ...a, modelRemainingPct, modelWindows: mw });
+    }
+    accounts = matched;
+  }
+
+  if (typeof query?.minRemainingPct === 'number' && Number.isFinite(query.minRemainingPct)) {
+    const minRem = query.minRemainingPct;
+    accounts = accounts.filter((a) => {
+      const rem = a.modelRemainingPct ?? a.effectiveRemainingPct;
+      return typeof rem === 'number' && rem >= minRem;
+    });
+  }
+
   return {
     ...view,
     accounts,
   };
+}
+
+/** Picks the best available account for an agent given optional provider/model/source/minRemainingPct filters. */
+export function recommendQuotaAccount(
+  view: QuotaView,
+  query?: QuotaQuery,
+  now?: number
+): { recommended: QuotaAccountItem | null; candidates: QuotaAccountItem[] } {
+  const filtered = filterQuotaView(view, query, now);
+  const blocked = new Set(['paused', 'quarantined', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out']);
+  const eligible = filtered.accounts.filter((a) => {
+    if (blocked.has(a.status) || a.guidance === 'cooldown') return false;
+    const rem = a.modelRemainingPct ?? a.effectiveRemainingPct;
+    if (typeof rem === 'number' && rem <= 0) return false;
+    const windows = a.modelWindows ?? a.windows;
+    if (windows.some((w) => w.exhausted)) return false;
+    return true;
+  });
+
+  const guidanceRank = (g?: LocalGuidance): number => (g === 'maximize' ? 0 : g === 'normal' ? 1 : g === 'conserve' ? 2 : 3);
+  eligible.sort((a, b) => {
+    const ga = guidanceRank(a.guidance);
+    const gb = guidanceRank(b.guidance);
+    if (ga !== gb) return ga - gb;
+    const ra = a.modelRemainingPct ?? a.effectiveRemainingPct ?? 0;
+    const rb = b.modelRemainingPct ?? b.effectiveRemainingPct ?? 0;
+    if (rb !== ra) return rb - ra;
+    return (b.headroom ?? 0) - (a.headroom ?? 0);
+  });
+
+  return { recommended: eligible[0] ?? null, candidates: eligible };
 }
 
 export class QuotaCache {

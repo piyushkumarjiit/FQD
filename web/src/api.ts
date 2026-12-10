@@ -12,6 +12,142 @@ import type {
 /** An account as the panel receives it; cpaLinked marks accounts that come from CLIProxy. */
 export type Account = AccountEntity & { cpaLinked?: boolean };
 
+export interface UnifiedModelRow {
+  model: string;
+  requests: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+}
+
+export interface UnifiedAccountRow {
+  accountId: string;
+  name: string;
+  email: string | null;
+  provider: string;
+  family: string;
+  source: 'cliproxy' | 'local_linux';
+  requests: number;
+  failed: number;
+  requestsLastHour: number;
+  failedLastHour: number;
+  sinceStartOk: number | null;
+  sinceStartFailed: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+  models: UnifiedModelRow[];
+}
+
+export interface UnifiedUsage {
+  range: '5h' | '24h' | '7d' | '30d';
+  sinceMs: number;
+  untilMs: number;
+  accounts: UnifiedAccountRow[];
+  directModels: UsageReport['aliases'];
+  totals: {
+    requests: number;
+    failed: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    spend: number;
+  };
+}
+
+export interface AccountUsageSpan {
+  requests: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+  models: UnifiedModelRow[];
+}
+
+export interface AccountUsageDetail {
+  accountId: string;
+  windows: Record<'5h' | '24h' | '7d' | '30d', AccountUsageSpan>;
+  currentResetWindows: Array<{
+    bucketId: string;
+    label: string;
+    windowType: '5h' | '7d';
+    resetsAt: string | null;
+    usedPct: number | null;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+  }>;
+  history: Array<{
+    id?: number;
+    accountId: string;
+    windowType: string;
+    windowStartTs: number;
+    windowEndTs: number;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    maxUsedPct: number | null;
+    exhaustedAt: number | null;
+  }>;
+}
+
+export interface AllowanceCyclePoint {
+  startTs: number;
+  endTs: number;
+  requests: number;
+  totalTokens: number;
+  maxUsedPct: number | null;
+}
+
+export interface AllowanceWindowMetric {
+  burnedTokens: number;
+  requests: number;
+  usedPct: number | null;
+  projectedTokens: number | null;
+  resetsAt: string | null;
+}
+
+export interface AllowanceAccountRow {
+  accountId: string;
+  name: string;
+  email: string | null;
+  provider: string;
+  family: string;
+  source: 'local_linux' | 'cliproxy' | 'native';
+  fiveHour: AllowanceWindowMetric;
+  sevenDay: AllowanceWindowMetric;
+  cycles5h: AllowanceCyclePoint[];
+  cycles7d: AllowanceCyclePoint[];
+}
+
+export interface AllowanceProviderRow {
+  provider: string;
+  family: string;
+  accountCount: number;
+  median5hTokens: number;
+  peak5hTokens: number;
+  median7dTokens: number;
+  peak7dTokens: number;
+}
+
+export interface AllowancesReport {
+  generatedAt: string;
+  providers: AllowanceProviderRow[];
+  accounts: AllowanceAccountRow[];
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -47,6 +183,7 @@ export const api = {
       intervalMin: number;
       telegram: boolean;
       localIngest?: boolean;
+      usageWindowRetentionDays?: number;
       gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
     }>('/api/state'),
   refreshAll: () => call('/api/refresh', { method: 'POST' }),
@@ -70,10 +207,17 @@ export const api = {
   alerts: () => call<{ alerts: AlertLogEntry[] }>('/api/alerts'),
   clearAlerts: () => call('/api/alerts', { method: 'DELETE' }),
   setInterval: (intervalMin: number) => call('/api/settings', { method: 'PUT', body: json({ intervalMin }) }),
+  setUsageWindowRetentionDays: (usageWindowRetentionDays: number) =>
+    call('/api/settings', { method: 'PUT', body: json({ usageWindowRetentionDays }) }),
   setRoutingMode: (routingMode: 'shadow' | 'enforce' | 'off') =>
     call<{ ok: true; routingMode: string }>('/api/settings', { method: 'PUT', body: json({ routingMode }) }),
   telemetry: () => call<TelemetryResponse>('/api/telemetry'),
-  usage: (days: number) => call<UsageReport>(`/api/usage?days=${days}`),
+  usage: (range: string | number) => {
+    const q = typeof range === 'number' ? `days=${range}` : `range=${encodeURIComponent(range)}`;
+    return call<UsageReport & { unified?: UnifiedUsage }>(`/api/usage?${q}`);
+  },
+  usageAllowances: () => call<AllowancesReport>('/api/usage/allowances'),
+  accountUsage: (id: string) => call<AccountUsageDetail>(`/api/accounts/${encodeURIComponent(id)}/usage`),
   cpaStatus: () => call<{ enabled: boolean; lastDiscoveryAt: number | string | null; lastDiscoveryOk: boolean; routingMode?: string }>('/api/cpa/status'),
   telegramTest: () => call<{ ok: true }>('/api/telegram/test', { method: 'POST' }),
   cpaOverview: () => call<WatermarkFleetOverview>('/api/cpa/overview'),

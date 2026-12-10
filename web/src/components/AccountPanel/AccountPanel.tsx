@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, type Account } from '../../api';
+import { api, type Account, type AccountUsageDetail } from '../../api';
 import { go, href } from '../../route';
 import { effectiveSnapshot } from '../common/cpaUiUtils';
 import {
@@ -34,6 +34,8 @@ export const AccountPanel: React.FC<{
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(a.name);
   const [busy, setBusy] = useState(false);
+  const [usageDetail, setUsageDetail] = useState<AccountUsageDetail | null>(null);
+  const [usageSpan, setUsageSpan] = useState<'5h' | '24h' | '7d' | '30d'>('7d');
   const nameRef = useRef<HTMLInputElement>(null);
   const st = statusOf(data, a);
   const view = viewOf(data, a.id);
@@ -45,6 +47,17 @@ export const AccountPanel: React.FC<{
     setName(a.name);
     setEditing(false);
   }, [a.id, a.name]);
+  useEffect(() => {
+    let live = true;
+    setUsageDetail(null);
+    api
+      .accountUsage(a.id)
+      .then((res) => live && setUsageDetail(res))
+      .catch(() => live && setUsageDetail(null));
+    return () => {
+      live = false;
+    };
+  }, [a.id]);
   useEffect(() => {
     if (editing) nameRef.current?.select();
   }, [editing]);
@@ -187,64 +200,128 @@ export const AccountPanel: React.FC<{
         </div>
 
         <div className="d-sec">
-          <h4>{a.readOnly ? 'Local activity (last 24 h)' : 'Proxy traffic'}</h4>
-          {a.readOnly && tele ? (
-            <>
-              <div className="kv"><span className="muted">Turns (24 h)</span><b>{fmtNum(tele.successCount ?? 0)}</b></div>
-              <div className="kv"><span className="muted">Tokens (24 h)</span><b>{fmtCompact(tele.totalTokens ?? 0)}</b></div>
-              {typeof (tele as any).estimatedCostUsd === 'number' && (tele as any).estimatedCostUsd > 0 && (
-                <div className="kv"><span className="muted">Est. API-equiv value</span><b>{fmtSpend((tele as any).estimatedCostUsd)}</b></div>
-              )}
-              {tele.models?.map((m: any) => (
-                <div className="kv" key={m.model} style={{ paddingLeft: 10 }}>
-                  <span className="muted">{m.model}</span>
-                  <span>{fmtNum(m.requests)} turns · {fmtCompact(m.totalTokens)} tokens{m.estimatedCostUsd > 0 ? ` · ${fmtSpend(m.estimatedCostUsd)}` : ''}</span>
-                </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <h4 style={{ margin: 0 }}>{a.readOnly ? 'Local activity' : fromCliproxy ? 'Proxy traffic & usage' : 'Account usage'}</h4>
+            <div className="seg-group" role="group" aria-label="Usage window">
+              {(['5h', '24h', '7d', '30d'] as const).map((sp) => (
+                <button
+                  key={sp}
+                  className={usageSpan === sp ? 'on' : ''}
+                  style={{ padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => setUsageSpan(sp)}
+                >
+                  {sp}
+                </button>
               ))}
-            </>
-          ) : fromCliproxy && tele ? (
-            <>
-              <div className="kv">
-                <span className="muted">CLIProxy status</span>
-                <b>
-                  {st === 'tos' ? (
-                    <span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span>
-                  ) : tele.disabled ? (
-                    'Disabled'
-                  ) : tele.proxyStatus ? (
-                    tele.proxyStatus[0].toUpperCase() + tele.proxyStatus.slice(1)
-                  ) : (
-                    'Active'
-                  )}
-                </b>
-              </div>
-              <div className="kv"><span className="muted">Requests (last hour)</span><b>{fmtNum(tele.requestsLastHour ?? 0)} ({fmtNum(tele.failedLastHour ?? 0)} failed)</b></div>
-              <div className="kv"><span className="muted">Requests (since proxy start)</span><b>{fmtNum(tele.successCount ?? 0)} ok / {fmtNum(tele.failedCount ?? 0)} failed</b></div>
-              {tele.totalTokens > 0 && <div className="kv"><span className="muted">Tokens (last 24 h)</span><b>{fmtCompact(tele.totalTokens)}</b></div>}
-              {tele.models?.map((m) => (
-                <div className="kv" key={m.model} style={{ paddingLeft: 10 }}>
-                  <span className="muted">{m.model}</span>
-                  <span>{fmtNum(m.requests)} req · {fmtCompact(m.totalTokens)} tokens</span>
-                </div>
-              ))}
-            </>
-          ) : st === 'tos' ? (
-            <div className="kv">
-              <span className="muted">CLIProxy status</span>
-              <b><span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span></b>
             </div>
-          ) : (
-            <p className="muted small" style={{ margin: 0 }}>
-              {a.readOnly
-                ? 'No proxy telemetry for this account. It is a read-only local CLI push and is not routed through CLIProxy.'
-                : fromCliproxy
-                  ? data.telemetry?.global.notes?.[0] ?? 'No proxy telemetry for this account yet.'
-                  : 'No proxy telemetry for this account. It was added directly in FQD and is not routed through CLIProxy.'}
-            </p>
+          </div>
+
+          {(() => {
+            const spanData = usageDetail?.windows?.[usageSpan];
+            const hasDbUsage = Boolean(spanData && (spanData.requests > 0 || spanData.totalTokens > 0));
+            return (
+              <>
+                {fromCliproxy && tele && (
+                  <>
+                    <div className="kv">
+                      <span className="muted">CLIProxy status</span>
+                      <b>
+                        {st === 'tos' ? (
+                          <span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span>
+                        ) : tele.disabled ? (
+                          'Disabled'
+                        ) : tele.proxyStatus ? (
+                          tele.proxyStatus[0].toUpperCase() + tele.proxyStatus.slice(1)
+                        ) : (
+                          'Active'
+                        )}
+                      </b>
+                    </div>
+                    <div className="kv"><span className="muted">Requests (last hour)</span><b>{fmtNum(tele.requestsLastHour ?? 0)} ({fmtNum(tele.failedLastHour ?? 0)} failed)</b></div>
+                    <div className="kv"><span className="muted">Requests (since proxy start)</span><b>{fmtNum(tele.successCount ?? 0)} ok / {fmtNum(tele.failedCount ?? 0)} failed</b></div>
+                  </>
+                )}
+
+                {hasDbUsage && spanData ? (
+                  <>
+                    <div className="kv">
+                      <span className="muted">{a.readOnly ? `Turns (${usageSpan})` : `Requests (${usageSpan})`}</span>
+                      <b>{fmtNum(spanData.requests)}{spanData.failed > 0 ? ` (${fmtNum(spanData.failed)} failed)` : ''}</b>
+                    </div>
+                    <div className="kv">
+                      <span className="muted">Tokens ({usageSpan})</span>
+                      <b>{fmtCompact(spanData.totalTokens)}</b>
+                    </div>
+                    <div className="kv">
+                      <span className="muted">Est. value ({usageSpan})</span>
+                      <b>{spanData.estimatedCostUsd !== null ? fmtSpend(spanData.estimatedCostUsd) : '—'}</b>
+                    </div>
+                    {spanData.models.map((m) => (
+                      <div className="kv" key={m.model} style={{ paddingLeft: 10 }}>
+                        <span className="muted">{m.model}</span>
+                        <span>
+                          {fmtNum(m.requests)} req · {fmtCompact(m.totalTokens)} tok
+                          {m.estimatedCostUsd !== null ? ` · ${fmtSpend(m.estimatedCostUsd)}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </>
+                ) : st === 'tos' && !fromCliproxy ? (
+                  <div className="kv">
+                    <span className="muted">CLIProxy status</span>
+                    <b><span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span></b>
+                  </div>
+                ) : !(fromCliproxy && tele) ? (
+                  <p className="muted small" style={{ margin: 0 }}>
+                    {a.readOnly
+                      ? `No local usage recorded in the last ${usageSpan}.`
+                      : fromCliproxy
+                        ? data.telemetry?.global.notes?.[0] ?? `No proxy traffic recorded in the last ${usageSpan}.`
+                        : `No usage recorded in the last ${usageSpan}.`}
+                  </p>
+                ) : (
+                  <div className="kv">
+                    <span className="muted">Tokens ({usageSpan})</span>
+                    <b>0</b>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
+          {usageDetail && usageDetail.currentResetWindows.length > 0 && (
+            <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+              <div className="muted small" style={{ marginBottom: 4, fontWeight: 600 }}>Current reset period burn</div>
+              {usageDetail.currentResetWindows.map((cw) => (
+                <div className="kv" key={cw.bucketId}>
+                  <span className="muted">{cw.label}</span>
+                  <span>{fmtNum(cw.requests)} req · <b>{fmtCompact(cw.totalTokens)} tok</b></span>
+                </div>
+              ))}
+            </div>
           )}
+
+          {usageDetail && usageDetail.history.length > 0 && (
+            <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+              <div className="muted small" style={{ marginBottom: 4, fontWeight: 600 }}>Reset period history (5h / 7d)</div>
+              {usageDetail.history.slice(0, 8).map((h) => {
+                const endStr = new Date(h.windowEndTs).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+                return (
+                  <div className="kv" key={`${h.windowType}-${h.windowEndTs}`}>
+                    <span className="muted">{h.windowType} · {endStr}</span>
+                    <span>
+                      {fmtNum(h.requests)} req · <b>{fmtCompact(h.totalTokens)} tok</b>
+                      {h.maxUsedPct != null ? ` (${Math.round(h.maxUsedPct)}%${h.exhaustedAt ? ' max' : ''})` : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <div style={{ marginTop: 10, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
             <a className="link" href={href('accounts', { provider: family, highlight: a.id })} onClick={onClose}>Compare with other {family} accounts</a>
-            <a className="link" href={href('usage', { family })} onClick={onClose}>{family} usage by alias</a>
+            <a className="link" href={href('usage', { family })} onClick={onClose}>View in Usage report</a>
           </div>
         </div>
 

@@ -1,20 +1,28 @@
 import { useEffect, useState } from 'react';
-import { api } from '../../api';
+import { api, type UnifiedUsage } from '../../api';
 import type { UsageReport } from '../../../../src/services/liteLlmUsage';
 
-export const USAGE_RANGE_LABEL: Record<number, string> = { 1: 'Today', 7: '7 days', 30: '30 days' };
+export type UsageRangeKey = '5h' | '24h' | '7d' | '30d';
+export const USAGE_RANGE_LABEL: Record<UsageRangeKey, string> = {
+  '5h': '5 hours',
+  '24h': 'Today (24h)',
+  '7d': '7 days',
+  '30d': '30 days',
+};
+
+export type UsageReportWithUnified = UsageReport & { unified?: UnifiedUsage };
 
 /**
- * LiteLLM usage for a range; null while loading or when the request fails.
- * Reloads every 5 minutes, as before, and whenever refreshKey changes (the Refresh button).
+ * Unified usage for a range; null while loading or when the request fails.
+ * Reloads every 5 minutes and whenever refreshKey changes.
  */
-export function useUsage(days: number, refreshKey = 0): UsageReport | null {
-  const [report, setReport] = useState<UsageReport | null>(null);
+export function useUsage(range: UsageRangeKey | number, refreshKey = 0): UsageReportWithUnified | null {
+  const [report, setReport] = useState<UsageReportWithUnified | null>(null);
   useEffect(() => {
     let live = true;
     const load = () =>
       api
-        .usage(days)
+        .usage(range)
         .then((r) => live && setReport(r))
         .catch(() => live && setReport(null));
     load();
@@ -23,6 +31,6 @@ export function useUsage(days: number, refreshKey = 0): UsageReport | null {
       live = false;
       clearInterval(t);
     };
-  }, [days, refreshKey]);
+  }, [range, refreshKey]);
   return report;
 }
