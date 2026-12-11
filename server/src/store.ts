@@ -13,6 +13,7 @@ import {
   type RoutingConfig,
   validateRoutingConfig,
 } from '../../src/services/cpa/routingPlanner';
+import { validateAllowlistEntry } from './auth';
 
 export interface ServerAccount extends AccountEntity {
   latestSnapshot?: UsageSnapshot;
@@ -24,6 +25,19 @@ export interface CpaManualHoldRecord {
   reason?: string;
   createdAt: number;
   expiresAt?: number | null;
+}
+
+export interface NodeTokenRecord {
+  id: string;
+  label: string;
+  createdAt: number;
+  revokedAt: number | null;
+  lastUsedAt: number | null;
+}
+
+export interface UnauthenticatedQuotaReadConfig {
+  mode: 'off' | 'allowlist';
+  allowlist: string[];
 }
 
 /**
@@ -275,6 +289,14 @@ export class Store {
         UNIQUE(account_id, window_type, window_end_ts)
       );
       CREATE INDEX IF NOT EXISTS idx_window_history ON usage_window_history (account_id, window_type, window_end_ts DESC);
+      CREATE TABLE IF NOT EXISTS node_tokens (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        last_used_at INTEGER
+      );
     `);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
@@ -674,6 +696,139 @@ export class Store {
       }
     }
     return active;
+  }
+
+  /** Read-only active manual holds query (safe to call from QuotaCache GET paths without SQLite writes). */
+  listActiveManualHolds(now: number = Date.now()): CpaManualHoldRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT account_id, hold_type, reason, created_at, expires_at FROM cpa_manual_holds WHERE expires_at IS NULL OR expires_at > ?'
+      )
+      .all(now) as Array<{ account_id: string; hold_type: string; reason: string | null; created_at: number; expires_at: number | null }>;
+    return rows.map((r) => ({
+      accountId: r.account_id,
+      holdType: r.hold_type as ManualHoldType,
+      reason: r.reason || undefined,
+      createdAt: Number(r.created_at),
+      expiresAt: r.expires_at != null ? Number(r.expires_at) : null,
+    }));
+  }
+
+  getCpaActiveOnlyPolling(): boolean {
+    const raw = this.getSetting('cpa_active_only_polling');
+    if (raw === null) return true;
+    return raw === '1' || raw === 'true';
+  }
+
+  setCpaActiveOnlyPolling(enabled: boolean): void {
+    this.setSetting('cpa_active_only_polling', enabled ? '1' : '0');
+  }
+
+  getCpaActiveWindowMin(): number {
+    const raw = Number(this.getSetting('cpa_active_window_min'));
+    return Number.isFinite(raw) ? Math.max(5, Math.min(1440, Math.round(raw))) : 60;
+  }
+
+  setCpaActiveWindowMin(minutes: number): number {
+    const clamped = Math.max(5, Math.min(1440, Math.round(Number(minutes) || 60)));
+    this.setSetting('cpa_active_window_min', String(clamped));
+    return clamped;
+  }
+
+  getUnauthenticatedQuotaRead(): UnauthenticatedQuotaReadConfig {
+    const raw = this.getSetting('unauthenticated_quota_read');
+    if (!raw) return { mode: 'off', allowlist: [] };
+    try {
+      const parsed = JSON.parse(raw) as Partial<UnauthenticatedQuotaReadConfig>;
+      const mode = parsed.mode === 'allowlist' ? 'allowlist' : 'off';
+      const allowlist = Array.isArray(parsed.allowlist)
+        ? parsed.allowlist
+            .map((e) => (typeof e === 'string' ? validateAllowlistEntry(e) : null))
+            .filter((e): e is string => e !== null)
+            .slice(0, 64)
+        : [];
+      return { mode, allowlist };
+    } catch {
+      return { mode: 'off', allowlist: [] };
+    }
+  }
+
+  setUnauthenticatedQuotaRead(cfg: UnauthenticatedQuotaReadConfig): UnauthenticatedQuotaReadConfig {
+    const mode = cfg.mode === 'allowlist' ? 'allowlist' : 'off';
+    const seen = new Set<string>();
+    const allowlist: string[] = [];
+    for (const rawEntry of cfg.allowlist || []) {
+      const norm = typeof rawEntry === 'string' ? validateAllowlistEntry(rawEntry) : null;
+      if (!norm) {
+        throw new Error(`Invalid IP/CIDR allowlist entry: ${String(rawEntry)}`);
+      }
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        allowlist.push(norm);
+      }
+      if (allowlist.length > 64) {
+        throw new Error('Allowlist cannot exceed 64 entries');
+      }
+    }
+    const clean: UnauthenticatedQuotaReadConfig = { mode, allowlist };
+    this.setSetting('unauthenticated_quota_read', JSON.stringify(clean));
+    return clean;
+  }
+
+  hasAnyCpaUsage(): boolean {
+    const row = this.db.prepare('SELECT 1 AS ok FROM cpa_usage LIMIT 1').get() as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  getRecentCpaActivity(sinceMs: number): Array<{ email: string; model: string; lastTs: number }> {
+    return this.db
+      .prepare('SELECT LOWER(email) AS email, model, MAX(ts) AS lastTs FROM cpa_usage WHERE ts >= ? GROUP BY LOWER(email), model')
+      .all(sinceMs) as Array<{ email: string; model: string; lastTs: number }>;
+  }
+
+  getRecentLocalUsageEmails(sinceMs: number): Set<string> {
+    const rows = this.db
+      .prepare("SELECT DISTINCT LOWER(email) AS email FROM local_usage WHERE ts >= ? AND email IS NOT NULL AND email != ''")
+      .all(sinceMs) as Array<{ email: string }>;
+    return new Set(rows.map((r) => r.email));
+  }
+
+  listNodeTokens(): NodeTokenRecord[] {
+    const rows = this.db
+      .prepare('SELECT id, label, created_at, revoked_at, last_used_at FROM node_tokens ORDER BY created_at DESC')
+      .all() as Array<{ id: string; label: string; created_at: number; revoked_at: number | null; last_used_at: number | null }>;
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      createdAt: Number(r.created_at),
+      revokedAt: r.revoked_at != null ? Number(r.revoked_at) : null,
+      lastUsedAt: r.last_used_at != null ? Number(r.last_used_at) : null,
+    }));
+  }
+
+  createNodeToken(id: string, label: string, tokenHash: string, now: number = Date.now()): NodeTokenRecord {
+    this.db
+      .prepare('INSERT INTO node_tokens (id, label, token_hash, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, label, tokenHash, now);
+    return { id, label, createdAt: now, revokedAt: null, lastUsedAt: null };
+  }
+
+  revokeNodeToken(id: string, now: number = Date.now()): boolean {
+    const res = this.db
+      .prepare('UPDATE node_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(now, id);
+    return Number(res.changes) > 0;
+  }
+
+  findActiveNodeTokenByHash(tokenHash: string): { id: string; label: string } | null {
+    const row = this.db
+      .prepare('SELECT id, label FROM node_tokens WHERE token_hash = ? AND revoked_at IS NULL')
+      .get(tokenHash) as { id: string; label: string } | undefined;
+    return row ?? null;
+  }
+
+  touchNodeToken(id: string, now: number = Date.now()): void {
+    this.db.prepare('UPDATE node_tokens SET last_used_at = ? WHERE id = ?').run(now, id);
   }
 
   transaction<T>(fn: () => T): T {

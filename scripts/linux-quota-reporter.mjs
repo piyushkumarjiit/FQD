@@ -280,6 +280,7 @@ function syncCooldownMarker(provider, info) {
     paused: Boolean(info.paused),
     reason: info.reason || null,
     resetsAt: info.resetsAt || null,
+    holdExpiresAt: info.holdExpiresAt || null,
     updatedAt: new Date().toISOString(),
   };
   const label = payload.paused ? 'PAUSED' : String(payload.status).toUpperCase();
@@ -756,7 +757,7 @@ function parseCodexWindow(id, fallbackLabel, w) {
   return { id, label: windowType === 'weekly_7d' ? 'Codex · Weekly' : fallbackLabel, windowType, usedPct, resetsAt };
 }
 
-async function extractCodex(idInfo, state, signal, force) {
+async function extractCodex(idInfo, state, signal, force, allowNetworkFallback = true) {
   const recent = findRecentFiles(join(HOME, '.codex', 'sessions'), (n) => n.startsWith('rollout-') && n.endsWith('.jsonl'), 30 * 86400 * 1000, 4);
   if (recent.length) {
     try {
@@ -788,12 +789,16 @@ async function extractCodex(idInfo, state, signal, force) {
       }
       // If a rollout file exists but last 256KB had no rate_limits, avoid unnecessary wham/usage probe
       return null;
-    } catch {}
+    } catch {
+      if (!allowNetworkFallback) return null;
+    }
   }
 
+  if (!allowNetworkFallback) return null;
   const accessClaims = decodeJwtPayload(idInfo.accessToken);
   if (accessClaims?.exp && isExpiryPassed(accessClaims.exp * 1000)) return null;
-  if (!force && state.lastNetAttemptAt && Date.now() < state.lastNetAttemptAt + jitteredMs(NET_DEBOUNCE_SEC)) return null;
+  const effectiveNetDebounce = state.remoteNetDebounceSec || NET_DEBOUNCE_SEC;
+  if (!force && state.lastNetAttemptAt && Date.now() < state.lastNetAttemptAt + jitteredMs(effectiveNetDebounce)) return null;
 
   state.lastNetAttemptAt = Date.now();
   const headers = {
@@ -1043,6 +1048,28 @@ function installHooks(providers = ['antigravity', 'gemini', 'codex']) {
 
 /* ---------------- Main Orchestration ---------------- */
 
+function applyRemoteSettings(state, json, now) {
+  if (!json || typeof json !== 'object') return;
+  state.paused = Boolean(json.paused);
+  const holdExpMs = json.holdExpiresAt ? Date.parse(json.holdExpiresAt) : NaN;
+  state.holdExpiresAtMs = Number.isFinite(holdExpMs) ? holdExpMs : null;
+  if (state.paused) {
+    state.pausedCheckAt = Math.min(now + PAUSED_CHECK_TTL_MS, state.holdExpiresAtMs || Infinity);
+  } else {
+    state.pausedCheckAt = 0;
+  }
+  if (json.pollingMode === 'manual' || json.pollingMode === 'auto') {
+    state.remotePollingMode = json.pollingMode;
+    state.remoteSettingsSyncedAt = now;
+  }
+  if (typeof json.netDebounceSec === 'number' && Number.isFinite(json.netDebounceSec) && json.netDebounceSec >= 60) {
+    state.remoteNetDebounceSec = json.netDebounceSec;
+    if (state.lastAttemptAt && state.nextAllowedAt) {
+      state.nextAllowedAt = Math.min(state.nextAllowedAt, state.lastAttemptAt + jitteredMs(json.netDebounceSec));
+    }
+  }
+}
+
 async function runProvider(provider, opts) {
   const cfg = loadConfig();
   if (!cfg.token) {
@@ -1060,12 +1087,23 @@ async function runProvider(provider, opts) {
     const apiProvider = provider === 'codex' ? 'chatgpt' : provider;
     const now = Date.now();
 
+    if (state.holdExpiresAtMs && now >= state.holdExpiresAtMs) {
+      state.paused = false;
+      state.holdExpiresAtMs = null;
+      state.pausedCheckAt = 0;
+      syncCooldownMarker(provider, null);
+    }
+
     // 1. Always collect & flush local Path B usage independently of upstream quota backoff/pause
     const usageDue = !state.lastUsageFlushAt || now - state.lastUsageFlushAt >= LOCAL_DEBOUNCE_SEC * 1000 || opts.force;
     const { events, pendingUpdates } = collectLocalUsage(provider, state, opts.hookCtx);
+    const needModeRefresh =
+      !state.remotePollingMode ||
+      (state.remotePollingMode === 'manual' && now - (state.remoteSettingsSyncedAt || 0) >= PAUSED_CHECK_TTL_MS) ||
+      opts.event === 'SessionStart';
     const needPausedCheck = Boolean(state.paused && (now >= (state.pausedCheckAt || 0) || opts.force || opts.event === 'auth_change'));
 
-    if ((events.length > 0 && usageDue) || needPausedCheck) {
+    if ((events.length > 0 && usageDue) || needPausedCheck || needModeRefresh) {
       if (!state.fqdBackoffUntil || now >= state.fqdBackoffUntil) {
         try {
           const uResp = await fqdPostJson(
@@ -1077,8 +1115,7 @@ async function runProvider(provider, opts) {
           if (uResp.ok && uResp.json) {
             state.fqdBackoffUntil = 0;
             state.lastUsageFlushAt = now;
-            state.paused = Boolean(uResp.json.paused);
-            if (state.paused) state.pausedCheckAt = now + PAUSED_CHECK_TTL_MS;
+            applyRemoteSettings(state, uResp.json, now);
             if (Object.keys(pendingUpdates).length) {
               state.fileCursors = pruneCursors({ ...(state.fileCursors || {}), ...pendingUpdates });
             }
@@ -1156,8 +1193,14 @@ async function runProvider(provider, opts) {
       return;
     }
 
+    const isManualMode = state.remotePollingMode === 'manual' && !opts.force;
+    if (isManualMode && provider !== 'codex') {
+      return;
+    }
+
     // Persist pre-fetch attempt window BEFORE calling upstream
-    const debounceSec = provider === 'codex' ? LOCAL_DEBOUNCE_SEC : NET_DEBOUNCE_SEC;
+    const netDebounceSec = state.remoteNetDebounceSec || NET_DEBOUNCE_SEC;
+    const debounceSec = provider === 'codex' ? LOCAL_DEBOUNCE_SEC : netDebounceSec;
     state.lastAttemptAt = now;
     state.nextAllowedAt = now + jitteredMs(debounceSec);
     state.lastSeenCredMtimeMs = idInfo.credMtime;
@@ -1167,7 +1210,7 @@ async function runProvider(provider, opts) {
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     let extracted = null;
     if (provider === 'claude') extracted = await extractClaude(idInfo, state, signal);
-    else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force);
+    else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force, !isManualMode);
     else if (provider === 'gemini' || provider === 'antigravity') extracted = await extractCloudCode(provider, idInfo, state, signal);
 
     if (!extracted) {
@@ -1207,8 +1250,7 @@ async function runProvider(provider, opts) {
     }
     state.fqdBackoffUntil = 0;
     if (qResp.json) {
-      state.paused = Boolean(qResp.json.paused);
-      if (state.paused) state.pausedCheckAt = Date.now() + PAUSED_CHECK_TTL_MS;
+      applyRemoteSettings(state, qResp.json, Date.now());
       syncCooldownMarker(provider, qResp.json);
       syncGuidanceMarker(provider, qResp.json);
     }

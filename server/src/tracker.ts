@@ -31,10 +31,13 @@ export class Tracker {
   private pending = new Map<string, PendingLogin>();
   private inFlight = new Map<string, Promise<void>>();
   private inFlightSyncAll: Promise<void> | null = null;
+  private queuedForcedSync: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private onSyncAllCallbacks: Array<() => void | Promise<void>> = [];
   private onSyncedCallbacks: Array<(accountId: string) => void | Promise<void>> = [];
   private reactive429Handler?: (accountId: string) => Promise<void> | void;
+  private cpaUsageCollector?: { isHealthy(): boolean };
+  private idleSkipConfirmedAt = new Map<string, number>();
 
   lastSyncAllAt: string | null = null;
   cpaJitterEnabled: boolean = true;
@@ -83,6 +86,14 @@ export class Tracker {
     return this.cpaProvider;
   }
 
+  setCpaUsageCollector(collector: { isHealthy(): boolean }): void {
+    this.cpaUsageCollector = collector;
+  }
+
+  getIdleSkipConfirmedAt(): Map<string, number> {
+    return this.idleSkipConfirmedAt;
+  }
+
   /* ---------------- Polling ---------------- */
 
   isPollingPaused(): boolean {
@@ -95,15 +106,17 @@ export class Tracker {
 
   intervalMin(): number {
     const raw = Number(this.store.getSetting('interval_min'));
-    if (raw === 0) return 0;
-    const fallback = Number(process.env.POLL_INTERVAL_MIN) || 5;
+    const fallback = Number(process.env.POLL_INTERVAL_MIN) || 15;
     const val = Number.isFinite(raw) && raw > 0 ? raw : fallback;
     return Math.max(5, Math.min(120, Math.round(val)));
   }
 
   setIntervalMin(min: number): void {
     if (typeof min === 'number' && Number.isFinite(min) && min === 0) {
-      this.store.setSetting('interval_min', '0');
+      // Preserve existing interval_min when switching to manual via interval 0
+      if (this.store.getSetting('interval_min') === '0' || !this.store.getSetting('interval_min')) {
+        this.store.setSetting('interval_min', String(this.intervalMin()));
+      }
       this.store.setSetting('polling_mode', 'manual');
     } else {
       const safeMin = typeof min === 'number' && Number.isFinite(min) ? min : 5;
@@ -116,12 +129,15 @@ export class Tracker {
 
   setPollingMode(mode: 'auto' | 'manual'): void {
     if (mode === 'manual') {
+      // Migrate legacy interval_min='0' without losing saved interval
+      if (this.store.getSetting('interval_min') === '0' || !this.store.getSetting('interval_min')) {
+        this.store.setSetting('interval_min', String(this.intervalMin()));
+      }
       this.store.setSetting('polling_mode', 'manual');
-      this.store.setSetting('interval_min', '0');
     } else {
       this.store.setSetting('polling_mode', 'auto');
-      if (this.store.getSetting('interval_min') === '0') {
-        this.store.setSetting('interval_min', '15');
+      if (this.store.getSetting('interval_min') === '0' || !this.store.getSetting('interval_min')) {
+        this.store.setSetting('interval_min', String(this.intervalMin()));
       }
     }
     this.start();
@@ -216,15 +232,59 @@ export class Tracker {
       return Promise.resolve();
     }
     if (this.inFlightSyncAll) {
-      return this.inFlightSyncAll;
+      if (!force) return this.inFlightSyncAll;
+      if (!this.queuedForcedSync) {
+        this.queuedForcedSync = this.inFlightSyncAll
+          .catch(() => {})
+          .then(() => {
+            this.queuedForcedSync = null;
+            return this.syncAll(true);
+          });
+      }
+      return this.queuedForcedSync;
     }
-    this.inFlightSyncAll = this.doSyncAll().finally(() => {
+    this.inFlightSyncAll = this.doSyncAll(force).finally(() => {
       this.inFlightSyncAll = null;
     });
     return this.inFlightSyncAll;
   }
 
-  private async doSyncAll(): Promise<void> {
+  private inferProviderFromModel(model: string): string | null {
+    const m = model.toLowerCase();
+    if (m.includes('claude') || m.includes('opus') || m.includes('sonnet') || m.includes('haiku')) return 'claude';
+    if (m.includes('gpt') || m.includes('codex') || /\bo[134]\b/.test(m)) return 'chatgpt';
+    if (m.includes('gemini')) return 'gemini';
+    if (m.includes('antigravity') || m.includes('agy')) return 'antigravity';
+    return null;
+  }
+
+  private async doSyncAll(force = false): Promise<void> {
+    const now = Date.now();
+    const useActiveOnly =
+      !force &&
+      this.store.getCpaActiveOnlyPolling() &&
+      Boolean(this.cpaUsageCollector?.isHealthy());
+
+    let recentCpaByEmailProvider: Map<string, Set<string>> | null = null;
+    let recentLocalEmails: Set<string> | null = null;
+    if (useActiveOnly) {
+      const windowMs = this.store.getCpaActiveWindowMin() * 60_000;
+      const sinceMs = now - windowMs;
+      recentCpaByEmailProvider = new Map();
+      for (const row of this.store.getRecentCpaActivity(sinceMs)) {
+        const email = row.email.toLowerCase();
+        let set = recentCpaByEmailProvider.get(email);
+        if (!set) {
+          set = new Set();
+          recentCpaByEmailProvider.set(email, set);
+        }
+        const inferred = this.inferProviderFromModel(row.model);
+        set.add(inferred ?? '*');
+      }
+      recentLocalEmails = this.store.getRecentLocalUsageEmails(sinceMs);
+    }
+
+    const MAX_IDLE_SKIP_MS = 6 * 3600_000;
     const accounts = this.store.listAccounts().filter((a) => a.isActive);
     const eligibleAccounts = accounts.filter((a) => {
       if (a.readOnly) return false;
@@ -245,7 +305,27 @@ export class Tracker {
           // Only FQD's automated reset-probe may poll disabled accounts, never external or operator holds
           if (owner !== 'fqd') return false;
         }
+        if (useActiveOnly && recentCpaByEmailProvider && a.email) {
+          const lastSyncMs = a.lastSyncAt ? Date.parse(a.lastSyncAt) : 0;
+          const withinMaxSkip = Number.isFinite(lastSyncMs) && lastSyncMs > 0 && now - lastSyncMs < MAX_IDLE_SKIP_MS;
+          const resetElapsed = (a.latestSnapshot?.buckets || []).some((b) => {
+            if (!b.resetsAt) return false;
+            const rMs = Date.parse(b.resetsAt);
+            return Number.isFinite(rMs) && rMs <= now && rMs > lastSyncMs;
+          });
+          if (withinMaxSkip && !resetElapsed) {
+            const emailLower = a.email.toLowerCase();
+            const activeProviders = recentCpaByEmailProvider.get(emailLower);
+            const isCpaActive = Boolean(activeProviders && (activeProviders.has('*') || activeProviders.has(a.providerType)));
+            const isLocalActive = Boolean(recentLocalEmails?.has(emailLower));
+            if (!isCpaActive && !isLocalActive) {
+              this.idleSkipConfirmedAt.set(a.id, now);
+              return false;
+            }
+          }
+        }
       }
+      this.idleSkipConfirmedAt.delete(a.id);
       return true;
     });
 

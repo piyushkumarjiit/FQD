@@ -103,13 +103,24 @@ async function run() {
     assert.equal(acc.linuxUser, 'alice');
     assert.equal(acc.linuxHost, 'dev-box-1');
 
-    // 4. Read-only guards on /api/cpa/hold and /api/accounts/:id/refresh
+    // 4. Timed holds work on local_linux accounts, while /api/accounts/:id/refresh stays blocked
     const holdResp = await fetch(`${base}/api/cpa/hold`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
-      body: JSON.stringify({ accountId: acc.id, hold: 'airgap' }),
+      body: JSON.stringify({ accountId: acc.id, hold: 'airgap', ttlSeconds: 300 }),
     });
-    assert.equal(holdResp.status, 400);
+    assert.equal(holdResp.status, 200);
+    const holdData = (await holdResp.json()) as any;
+    assert.equal(holdData.hold, 'airgap');
+    assert.ok(holdData.expiresAt);
+
+    // Release hold so subsequent projection assertions test the active account
+    const unholdResp = await fetch(`${base}/api/cpa/hold`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
+      body: JSON.stringify({ accountId: acc.id, hold: 'none' }),
+    });
+    assert.equal(unholdResp.status, 200);
 
     const refreshResp = await fetch(`${base}/api/accounts/${encodeURIComponent(acc.id)}/refresh`, {
       method: 'POST',

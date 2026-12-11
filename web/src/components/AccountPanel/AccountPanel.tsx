@@ -41,7 +41,8 @@ export const AccountPanel: React.FC<{
   const view = viewOf(data, a.id);
   const tele = data.telemetry?.accounts[a.id] ?? null;
   const fromCliproxy = Boolean(a.cpaLinked);
-  const onHold = Boolean(view && view.manualHold !== 'none');
+  const localHold = (a as Account & { manualHold?: { holdType: string; reason: string | null; expiresAt: string | null } | null }).manualHold ?? null;
+  const onHold = Boolean((view && view.manualHold !== 'none') || localHold);
 
   useEffect(() => {
     setName(a.name);
@@ -344,6 +345,25 @@ export const AccountPanel: React.FC<{
                 >
                   {a.isActive ? 'Pause' : 'Resume'}
                 </button>
+                {localHold ? (
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    title={`Active ${localHold.holdType} hold${localHold.expiresAt ? ` until ${new Date(localHold.expiresAt).toLocaleString()}` : ''}`}
+                    onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'none', reason: 'Released in UI' }), 'Hold released')}
+                  >
+                    Release Hold
+                  </button>
+                ) : (
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    title="Place this local account in a 1-hour cooldown (airgap) hold."
+                    onClick={() => run(() => api.cpaHold({ accountId: a.id, hold: 'airgap', ttlSeconds: 3600, reason: 'Manual 1h cooldown' }), 'Placed on 1h cooldown')}
+                  >
+                    Cooldown (1h)
+                  </button>
+                )}
                 <button
                   className="btn danger"
                   disabled={busy}

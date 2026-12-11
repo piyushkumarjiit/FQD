@@ -178,9 +178,14 @@ export const api = {
   logout: () => call('/api/logout', { method: 'POST' }),
   state: () =>
     call<{
-      accounts: Account[];
+      accounts: Array<Account & { manualHold?: { holdType: ManualHoldType; reason: string | null; expiresAt: string | null } | null }>;
       lastSyncAllAt: string | null;
       intervalMin: number;
+      pollingMode?: 'auto' | 'manual';
+      cpaActiveOnlyPolling?: boolean;
+      cpaActiveWindowMin?: number;
+      cpaUsageHealthy?: boolean;
+      unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
       telegram: boolean;
       localIngest?: boolean;
       usageWindowRetentionDays?: number;
@@ -207,6 +212,23 @@ export const api = {
   alerts: () => call<{ alerts: AlertLogEntry[] }>('/api/alerts'),
   clearAlerts: () => call('/api/alerts', { method: 'DELETE' }),
   setInterval: (intervalMin: number) => call('/api/settings', { method: 'PUT', body: json({ intervalMin }) }),
+  updateSettings: (patch: {
+    pollingMode?: 'auto' | 'manual';
+    intervalMin?: number;
+    cpaActiveOnlyPolling?: boolean;
+    cpaActiveWindowMin?: number;
+    unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
+  }) => call('/api/settings', { method: 'PUT', body: json(patch) }),
+  nodeTokens: () =>
+    call<{ tokens: Array<{ id: string; label: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null }> }>(
+      '/api/nodes/tokens'
+    ),
+  createNodeToken: (label: string) =>
+    call<{ token: string; record: { id: string; label: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null } }>(
+      '/api/nodes/tokens',
+      { method: 'POST', body: json({ label }) }
+    ),
+  revokeNodeToken: (id: string) => call<{ ok: true }>(`/api/nodes/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setUsageWindowRetentionDays: (usageWindowRetentionDays: number) =>
     call('/api/settings', { method: 'PUT', body: json({ usageWindowRetentionDays }) }),
   setRoutingMode: (routingMode: 'shadow' | 'enforce' | 'off') =>

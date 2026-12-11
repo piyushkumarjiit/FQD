@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { IncomingMessage } from 'node:http';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 /** Session lifetime: 30 days. */
 export const DEFAULT_SESSION_DAYS = 30;
@@ -123,6 +123,75 @@ export function clientIp(req: IncomingMessage, trustProxy: boolean): string {
   const last = hops[hops.length - 1];
   if (last && isIP(last)) return last;
   return socketAddress;
+}
+
+/** Strips IPv6 zone IDs and unwraps IPv4-mapped IPv6 addresses (::ffff:a.b.c.d). */
+export function canonicalizeIp(raw: string): string {
+  let s = raw.trim();
+  const zoneIdx = s.indexOf('%');
+  if (zoneIdx > 0) s = s.slice(0, zoneIdx);
+  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(s)) {
+    return s.slice(7);
+  }
+  return s;
+}
+
+/** Validates a single IP or CIDR entry; returns normalized form or null if invalid. */
+export function validateAllowlistEntry(raw: string): string | null {
+  const trimmed = canonicalizeIp(raw);
+  if (!trimmed) return null;
+  const slash = trimmed.indexOf('/');
+  if (slash === -1) {
+    const family = isIP(trimmed);
+    return family ? trimmed : null;
+  }
+  const addr = trimmed.slice(0, slash);
+  const prefixRaw = trimmed.slice(slash + 1);
+  const family = isIP(addr);
+  if (!family || !/^\d+$/.test(prefixRaw)) return null;
+  const prefix = Number(prefixRaw);
+  const maxBits = family === 4 ? 32 : 128;
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxBits) return null;
+  return `${addr}/${prefix}`;
+}
+
+/** Checks whether a client IP matches any valid IP/CIDR entry using Node's BlockList. */
+export function isIpInAllowlist(rawIp: string, allowlist: string[]): boolean {
+  if (!allowlist.length) return false;
+  const ip = canonicalizeIp(rawIp);
+  const family = isIP(ip);
+  if (!family) return false;
+  const bl = new BlockList();
+  for (const entry of allowlist) {
+    const normalized = validateAllowlistEntry(entry);
+    if (!normalized) continue;
+    const slash = normalized.indexOf('/');
+    if (slash === -1) {
+      const f = isIP(normalized);
+      if (f) bl.addAddress(normalized, f === 4 ? 'ipv4' : 'ipv6');
+    } else {
+      const addr = normalized.slice(0, slash);
+      const prefix = Number(normalized.slice(slash + 1));
+      const f = isIP(addr);
+      if (f) bl.addSubnet(addr, prefix, f === 4 ? 'ipv4' : 'ipv6');
+    }
+  }
+  return bl.check(ip, family === 4 ? 'ipv4' : 'ipv6');
+}
+
+/** Blocks browser no-cors CSRF on IP-allowlisted POSTs by requiring application/json and no cross-origin Origin. */
+export function isJsonSameOriginPost(req: IncomingMessage): boolean {
+  const ct = String(req.headers['content-type'] || '').toLowerCase().trim();
+  if (!ct.startsWith('application/json')) return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = req.headers.host;
+  if (!host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
 }
 
 export interface LoginLimiterOptions {

@@ -292,7 +292,16 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                             onKeyDown={(e) => (e.key === 'Enter' ? toggle() : undefined)}
                           >
                             <td>
-                              <strong>{a.name}</strong>
+                              <button
+                                className="link"
+                                style={{ textAlign: 'left', fontWeight: 600 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openAccount(a.accountId);
+                                }}
+                              >
+                                {a.name}
+                              </button>
                               {a.email && a.email !== a.name && (
                                 <div className="muted small">{a.email}</div>
                               )}

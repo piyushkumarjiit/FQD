@@ -21,7 +21,7 @@ import { CpaWatermarkService } from './cpaWatermarkService';
 import { ResetRecoveryWatcher, type ResetRecoveryConfig } from './resetRecoveryWatcher';
 import { CpaPolicyLoader, classifyAccount, canonicalProvider, resolveProviderTierConfig } from './cpaWatermarkPolicy';
 import { resolveCpaConfig } from './config';
-import { QuotaCache } from './quotaCache';
+import { QuotaCache, type AdvisoryCooldown } from './quotaCache';
 import { renderMetrics } from './metrics';
 
 // Server-only SSRF guard: resolve hostnames and cap outbound response bodies.
@@ -189,6 +189,11 @@ if (cpaConfig) {
   );
 }
 
+if (cpaUsage) {
+  tracker.setCpaUsageCollector(cpaUsage);
+}
+const advisoryCooldowns = new Map<string, AdvisoryCooldown>();
+
 const quotaCache = new QuotaCache(
   () => store.listAccounts(),
   () => ({
@@ -196,6 +201,9 @@ const quotaCache = new QuotaCache(
     policy: cpaPolicyLoader.getPolicy(),
     cpaStatus: cpaSync ? cpaSync.status() : null,
     cpaLinks: store.listCpaLinks(),
+    manualHolds: store.listActiveManualHolds(),
+    advisoryCooldowns,
+    idleSkipConfirmedAt: tracker.getIdleSkipConfirmedAt(),
     cpaRouting: cpaWatermarkService
       ? cpaWatermarkService.getRoutingContext()
       : {
@@ -244,6 +252,8 @@ const server = createApp(
     cpaRouting,
     cpaWatermarkService,
     quotaCache,
+    advisoryCooldowns,
+    cpaUsage,
     telemetryService: new TelemetryService({ usageSummary: (since) => store.cpaUsageSummary(since) }),
     policyLoader: cpaPolicyLoader,
     gatewayUrls: { cliproxy: cpaConfig?.baseUrl, litellm: process.env.LITELLM_URL },

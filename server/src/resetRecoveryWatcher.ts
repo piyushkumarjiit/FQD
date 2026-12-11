@@ -191,6 +191,10 @@ export class ResetRecoveryWatcher {
       return;
     }
 
+    if (this.tracker.isPollingPaused?.()) {
+      return;
+    }
+
     console.log(`[reset-probe] poll for ${dueAccounts.length} account(s)`);
     this.lastPollAt = currentNow;
     await this.tracker.syncAll();

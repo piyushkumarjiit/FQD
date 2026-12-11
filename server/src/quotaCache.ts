@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ServerAccount } from './store';
+import type { CpaManualHoldRecord, ServerAccount } from './store';
 import type { QuotaBucket } from '../../src/models/types';
 import type { RoutingConfig, WeightPlan } from '../../src/services/cpa/routingPlanner';
 import { headroom } from '../../src/services/cpa/routingPlanner';
@@ -15,11 +15,20 @@ import {
 
 export type LocalGuidance = 'maximize' | 'normal' | 'conserve' | 'cooldown';
 
+export interface AdvisoryCooldown {
+  untilMs: number;
+  statusCode: number;
+  reason?: string;
+}
+
 export interface QuotaContext {
   intervalSec?: number;
   policy?: FullWatermarkPolicy | null;
   cpaStatus?: CpaSyncStatus | null;
   cpaLinks?: CpaLink[];
+  manualHolds?: CpaManualHoldRecord[];
+  advisoryCooldowns?: Map<string, AdvisoryCooldown>;
+  idleSkipConfirmedAt?: Map<string, number>;
   cpaRouting?: {
     config?: RoutingConfig;
     activeWeights?: Record<string, number>;
@@ -36,6 +45,7 @@ export interface QuotaQuery {
   account?: string;
   email?: string;
   linuxUser?: string;
+  linuxHost?: string;
   model?: string;
   minRemainingPct?: number;
 }
@@ -72,10 +82,22 @@ export interface QuotaAccountItem {
   name: string;
   provider: string;
   source: 'cpa' | 'native' | 'local_linux';
+  isActive?: boolean;
   readOnly?: boolean;
   linuxUser?: string | null;
   linuxHost?: string | null;
   lastActiveAt?: string | null;
+  idleSkipConfirmedAt?: string | null;
+  hold?: {
+    holdType: string;
+    reason: string | null;
+    expiresAt: string | null;
+  } | null;
+  advisoryCooldown?: {
+    until: string;
+    statusCode: number;
+    reason: string | null;
+  } | null;
   cpa: QuotaCpaAccountInfo | null;
   email: string | null;
   plan: string;
@@ -301,8 +323,13 @@ export function buildQuotaView(
       : 0;
 
     const isStale = Boolean(snapshot?.isStale);
-    // local_linux accounts (event-driven) and manual-polling mode (intervalSec <= 0) do not go stale from age alone
-    const stale = isLocalLinux || intervalSec <= 0 ? isStale : isStale || ageSeconds > 3 * intervalSec;
+    const idleSkipMs = ctx?.idleSkipConfirmedAt?.get(acc.id);
+    const isIdleSkipped = Boolean(idleSkipMs && t - idleSkipMs <= 6 * 3600_000);
+    // local_linux accounts (event-driven), manual-polling mode (intervalSec <= 0), and idle-skipped CPA accounts do not go stale from age alone
+    const stale =
+      isLocalLinux || intervalSec <= 0 || isIdleSkipped
+        ? isStale
+        : isStale || ageSeconds > 3 * intervalSec;
 
     let status: string = snapshot?.status || acc.lastStatus || 'not_configured';
     let error = snapshot?.errorMessage || acc.lastError || null;
@@ -310,18 +337,46 @@ export function buildQuotaView(
     let guidance: LocalGuidance | undefined;
     let guidanceReason: string | null | undefined;
 
+    const rawHold = ctx?.manualHolds?.find((h) => h.accountId === acc.id && (h.expiresAt == null || h.expiresAt > t));
+    const holdInfo = rawHold
+      ? {
+          holdType: rawHold.holdType,
+          reason: rawHold.reason ?? null,
+          expiresAt: rawHold.expiresAt != null ? new Date(rawHold.expiresAt).toISOString() : null,
+        }
+      : null;
+
+    const rawAdvCooldown = ctx?.advisoryCooldowns?.get(acc.id);
+    const advisoryCooldown =
+      rawAdvCooldown && rawAdvCooldown.untilMs > t
+        ? {
+            until: new Date(rawAdvCooldown.untilMs).toISOString(),
+            statusCode: rawAdvCooldown.statusCode,
+            reason: rawAdvCooldown.reason ?? null,
+          }
+        : null;
+
     if (isLocalLinux) {
       const proj = projectLocalAccount(acc, t);
       status = proj.status;
       error = proj.error;
       projectedSnapshot = proj.snapshot;
+      if (holdInfo) {
+        status = holdInfo.holdType === 'quarantine' ? 'quarantined' : 'paused';
+        error = holdInfo.reason || `Manual ${holdInfo.holdType} in FQD`;
+      }
       const adv = computeLocalAdvisory(
-        { isActive: acc.isActive, providerType: acc.providerType, status, snapshot: projectedSnapshot },
+        { isActive: acc.isActive && !holdInfo, providerType: acc.providerType, status, snapshot: projectedSnapshot },
         ctx?.policy,
         t
       );
       guidance = adv.guidance;
       guidanceReason = adv.guidanceReason;
+    } else if (holdInfo && status !== 'quarantined') {
+      status = holdInfo.holdType === 'quarantine' ? 'quarantined' : 'paused';
+      if (!error) error = holdInfo.reason || `Manual ${holdInfo.holdType} in FQD`;
+    } else if (!acc.isActive && status === 'ok') {
+      status = 'paused';
     }
 
     // Headroom calculation using §4.2 headroom function
@@ -428,6 +483,7 @@ export function buildQuotaView(
       name: acc.name,
       provider,
       source,
+      isActive: acc.isActive,
       ...(isLocalLinux
         ? {
             readOnly: true,
@@ -436,6 +492,9 @@ export function buildQuotaView(
             lastActiveAt: acc.lastActiveAt ?? fetchedAt,
           }
         : {}),
+      ...(idleSkipMs ? { idleSkipConfirmedAt: new Date(idleSkipMs).toISOString() } : {}),
+      hold: holdInfo,
+      advisoryCooldown,
       cpa: cpaInfo,
       email: acc.email || null,
       plan: acc.plan || snapshot?.planName || '',
@@ -520,7 +579,12 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     const ageSeconds = !Number.isNaN(fetchedAtMs)
       ? Math.max(0, Math.round((t - fetchedAtMs) / 1000))
       : a.ageSeconds;
-    const stale = a.source === 'local_linux' || view.intervalSec <= 0 ? a.stale : a.stale || ageSeconds > 3 * view.intervalSec;
+    const idleSkipMs = a.idleSkipConfirmedAt ? Date.parse(a.idleSkipConfirmedAt) : NaN;
+    const isIdleSkipped = Number.isFinite(idleSkipMs) && t - idleSkipMs <= 6 * 3600_000;
+    const stale =
+      a.source === 'local_linux' || view.intervalSec <= 0 || isIdleSkipped
+        ? a.stale
+        : a.stale || ageSeconds > 3 * view.intervalSec;
     return { ...a, ageSeconds, stale };
   });
 
@@ -546,6 +610,11 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
   if (query?.linuxUser) {
     const target = query.linuxUser.trim().toLowerCase();
     accounts = accounts.filter((a) => (a.linuxUser || '').toLowerCase() === target);
+  }
+
+  if (query?.linuxHost) {
+    const target = query.linuxHost.trim().toLowerCase();
+    accounts = accounts.filter((a) => (a.linuxHost || '').toLowerCase() === target);
   }
 
   if (query?.model) {
@@ -583,7 +652,15 @@ export function recommendQuotaAccount(
 ): { recommended: QuotaAccountItem | null; candidates: QuotaAccountItem[] } {
   const filtered = filterQuotaView(view, query, now);
   const blocked = new Set(['paused', 'quarantined', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out']);
+  const allowLocalLinux = Boolean(query?.source === 'local_linux' || query?.linuxHost || query?.linuxUser);
+  const t = now ?? Date.now();
   const eligible = filtered.accounts.filter((a) => {
+    if (a.isActive === false) return false;
+    if (a.source === 'local_linux' && !allowLocalLinux) return false;
+    if (a.hold && (!a.hold.expiresAt || Date.parse(a.hold.expiresAt) > t)) return false;
+    if (a.advisoryCooldown && Date.parse(a.advisoryCooldown.until) > t) return false;
+    if (a.routing.cooldown || a.routing.applied === 0) return false;
+    if (a.stale) return false;
     if (blocked.has(a.status) || a.guidance === 'cooldown') return false;
     const rem = a.modelRemainingPct ?? a.effectiveRemainingPct;
     if (typeof rem === 'number' && rem <= 0) return false;
@@ -592,7 +669,7 @@ export function recommendQuotaAccount(
     return true;
   });
 
-  const guidanceRank = (g?: LocalGuidance): number => (g === 'maximize' ? 0 : g === 'normal' ? 1 : g === 'conserve' ? 2 : 3);
+  const guidanceRank = (g?: LocalGuidance): number => (g === 'maximize' ? 0 : g === 'normal' || !g ? 1 : g === 'conserve' ? 2 : 3);
   eligible.sort((a, b) => {
     const ga = guidanceRank(a.guidance);
     const gb = guidanceRank(b.guidance);
@@ -672,17 +749,19 @@ export class QuotaCache {
     if (!this.cachedView) return;
     const needsResetProjection = this.cachedView.accounts.some(
       (a) =>
-        a.source === 'local_linux' &&
-        (a.windows.some(
-          (w) =>
-            w.resetsAt &&
-            new Date(w.resetsAt).getTime() <= t &&
-            w.usedPct !== null &&
-            w.usedPct !== 0
-        ) ||
-          (a.status === 'rate_limited' &&
-            a.windows.length > 0 &&
-            a.windows.every((w) => w.resetsAt !== null && new Date(w.resetsAt).getTime() <= t)))
+        (a.hold?.expiresAt && Date.parse(a.hold.expiresAt) <= t) ||
+        (a.advisoryCooldown?.until && Date.parse(a.advisoryCooldown.until) <= t) ||
+        (a.source === 'local_linux' &&
+          (a.windows.some(
+            (w) =>
+              w.resetsAt &&
+              new Date(w.resetsAt).getTime() <= t &&
+              w.usedPct !== null &&
+              w.usedPct !== 0
+          ) ||
+            (a.status === 'rate_limited' &&
+              a.windows.length > 0 &&
+              a.windows.every((w) => w.resetsAt !== null && new Date(w.resetsAt).getTime() <= t))))
     );
     if (needsResetProjection) {
       this.doInvalidate();

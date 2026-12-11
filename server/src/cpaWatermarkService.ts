@@ -547,9 +547,10 @@ export class CpaWatermarkService {
         }
       }
 
-      // Compute staleness in seconds (do not penalize elapsed age when polling is manually paused)
+      // Compute staleness in seconds (do not penalize elapsed age when polling is manually paused or idle-skipped)
+      const isIdleSkipped = Boolean((this.tracker as { getIdleSkipConfirmedAt?: () => Map<string, number> } | undefined)?.getIdleSkipConfirmedAt?.()?.has(link.accountId));
       let stalenessSec = 0;
-      if (!pollingPaused || snapshot?.isStale) {
+      if ((!pollingPaused && !isIdleSkipped) || snapshot?.isStale) {
         if (snapshot?.fetchedAt) {
           const fetchedMs = new Date(snapshot.fetchedAt).getTime();
           if (!Number.isNaN(fetchedMs)) {

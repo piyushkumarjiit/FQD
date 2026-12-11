@@ -19,6 +19,11 @@ export interface PanelData {
   levels: TieredStatusLevels;
   gateways: { cliproxyUrl: string | null; litellmUrl: string | null };
   intervalMin: number;
+  pollingMode?: 'auto' | 'manual';
+  cpaActiveOnlyPolling?: boolean;
+  cpaActiveWindowMin?: number;
+  cpaUsageHealthy?: boolean;
+  unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
   telegram: boolean;
   localIngest?: boolean;
   usageWindowRetentionDays?: number;

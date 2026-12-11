@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import { NATIVE_PROVIDERS, type ProviderType, type QuotaBucket, type QuotaWindowType, RECIPE_PROVIDERS } from '../../src/models/types';
 import { makeBucket } from '../../src/services/providers/common';
@@ -11,6 +12,8 @@ import {
   DEFAULT_SESSION_DAYS,
   isAuthed,
   isBrowserAuthed,
+  isIpInAllowlist,
+  isJsonSameOriginPost,
   parseSessionEpoch,
   safeEqual,
   SESSION_EPOCH_KEY,
@@ -20,7 +23,9 @@ import { serveStatic } from './static';
 import { Store } from './store';
 import { Tracker } from './tracker';
 import type { CpaSyncEngine } from './cpaSync';
+import type { CpaUsageCollector } from './cpaUsageCollector';
 import type { CpaWatermarkService } from './cpaWatermarkService';
+import { circuitBreakers } from './cpaTripwireEngine';
 import {
   CpaPolicyLoader,
   classifyAccount,
@@ -32,7 +37,15 @@ import {
   type FullWatermarkPolicy,
 } from './cpaWatermarkPolicy';
 import { validateRoutingConfig, type RoutingConfig } from '../../src/services/cpa/routingPlanner';
-import { QuotaCache, QuotaQuery, projectLocalAccount, computeLocalAdvisory, recommendQuotaAccount } from './quotaCache';
+import {
+  QuotaCache,
+  QuotaQuery,
+  type AdvisoryCooldown,
+  type QuotaAccountItem,
+  projectLocalAccount,
+  computeLocalAdvisory,
+  recommendQuotaAccount,
+} from './quotaCache';
 import { renderMetrics } from './metrics';
 import { TelemetryService } from './telemetry';
 import { ModelPricingService, computeEstimatedCostUsd } from './modelPricing';
@@ -87,6 +100,8 @@ export interface AppDeps {
   cpaRouting?: CpaWatermarkService;
   cpaWatermarkService?: CpaWatermarkService;
   quotaCache?: QuotaCache;
+  advisoryCooldowns?: Map<string, AdvisoryCooldown>;
+  cpaUsage?: CpaUsageCollector;
   telemetryService?: TelemetryService;
   /** Active watermark policy (thresholds, tiers, routing mode). Built-in defaults when absent. */
   policyLoader?: CpaPolicyLoader;
@@ -263,7 +278,10 @@ async function handleApi(
   deps: AppDeps,
   limiter: ReturnType<typeof createLoginLimiter>,
   bearerLimiter: ReturnType<typeof createLoginLimiter>,
-  localIngestLimiter: ReturnType<typeof createLoginLimiter>
+  localIngestLimiter: ReturnType<typeof createLoginLimiter>,
+  nodeAuthLimiter: ReturnType<typeof createLoginLimiter>,
+  advisoryCooldowns: Map<string, AdvisoryCooldown>,
+  reportErrorAlertDedup: Map<string, number>
 ) {
   const { store, tracker, cpaSync, cpaRouting, quotaCache } = deps;
   const cpaWatermarkService: CpaWatermarkService | undefined =
@@ -326,31 +344,63 @@ async function handleApi(
     return send(res, 200, { ok: true }, { 'Set-Cookie': cookie });
   }
 
-  if ((path === '/api/local/quota' || path === '/api/local/usage') && method === 'POST') {
+  const hashNodeToken = (token: string): string => createHash('sha256').update(token, 'utf8').digest('hex');
+
+  const authorizeNodeOrReadRequest = async (opts: {
+    allowIpAllowlist: boolean;
+    requireJsonSameOriginOnAllowlist?: boolean;
+  }): Promise<boolean> => {
+    const ip = clientIp(req, config.trustProxy);
     const authHeader = req.headers.authorization || '';
     const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
-    let authorized = false;
     if (bearerMatch) {
-      const ip = clientIp(req, config.trustProxy);
-      if (localIngestLimiter.tooManyAttempts(ip) || localIngestLimiter.globalExceeded()) {
-        return send(res, 429, { error: 'Too many attempts, please wait 15 minutes' });
+      if (nodeAuthLimiter.tooManyAttempts(ip)) {
+        send(res, 429, { error: 'Too many attempts, please wait 15 minutes' });
+        return false;
       }
       const token = bearerMatch[1];
       if (config.localIngestToken && safeEqual(token, config.localIngestToken)) {
-        authorized = true;
-      } else if (isAuthed(req, auth)) {
-        authorized = true;
-      } else {
-        const failures = localIngestLimiter.recordFailure(ip);
-        await sleep(localIngestLimiter.delayMs(failures));
-        return send(res, 401, { error: 'unauthorized' });
+        nodeAuthLimiter.reset(ip);
+        return true;
       }
-    } else if (isAuthed(req, auth)) {
-      authorized = true;
+      const nodeTok = store.findActiveNodeTokenByHash(hashNodeToken(token));
+      if (nodeTok) {
+        nodeAuthLimiter.reset(ip);
+        store.touchNodeToken(nodeTok.id);
+        return true;
+      }
+      if (isAuthed(req, auth)) {
+        nodeAuthLimiter.reset(ip);
+        return true;
+      }
+      const failures = nodeAuthLimiter.recordFailure(ip);
+      await sleep(nodeAuthLimiter.delayMs(failures));
+      send(res, 401, { error: 'unauthorized' });
+      return false;
     }
-    if (!authorized) {
-      return send(res, 401, { error: 'unauthorized' });
+
+    if (isAuthed(req, auth)) {
+      return true;
     }
+
+    if (opts.allowIpAllowlist) {
+      const allowCfg = store.getUnauthenticatedQuotaRead();
+      if (allowCfg.mode === 'allowlist' && isIpInAllowlist(ip, allowCfg.allowlist)) {
+        if (opts.requireJsonSameOriginOnAllowlist && !isJsonSameOriginPost(req)) {
+          send(res, 403, { error: 'Content-Type application/json and same-origin required' });
+          return false;
+        }
+        return true;
+      }
+    }
+
+    send(res, 401, { error: 'unauthorized' });
+    return false;
+  };
+
+  if ((path === '/api/local/quota' || path === '/api/local/usage') && method === 'POST') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
+    if (!ok) return;
 
     const body = await readBody(req);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -428,14 +478,21 @@ async function handleApi(
     };
 
     const summarizeLocalState = (acc: ReturnType<Store['getAccount']>) => {
+      const pollingMode = tracker.isPollingPaused?.() ? ('manual' as const) : ('auto' as const);
+      const netDebounceSec = Math.max(300, Math.min(3600, tracker.intervalMin() * 60));
+      const localDebounceSec = 60;
       if (!acc) {
         return {
           paused: false,
+          holdExpiresAt: null as string | null,
           status: 'not_configured',
           reason: null as string | null,
           resetsAt: null as string | null,
           guidance: 'normal' as const,
           guidanceReason: null as string | null,
+          pollingMode,
+          netDebounceSec,
+          localDebounceSec,
         };
       }
       const now = Date.now();
@@ -446,24 +503,37 @@ async function handleApi(
         .filter((ms) => !Number.isNaN(ms) && ms > now);
       const earliestResetMs = futureResets.length ? Math.min(...futureResets) : null;
       const resetsAt = earliestResetMs ? new Date(earliestResetMs).toISOString() : null;
-      const status = proj.status;
-      const reason = !acc.isActive
-        ? 'Paused in FQD'
-        : status === 'ok'
-          ? null
-          : proj.error;
+      const activeHold = store.getManualHold(acc.id, now);
+      const holdExpiresAt = activeHold?.expiresAt ? new Date(activeHold.expiresAt).toISOString() : null;
+      const status = activeHold
+        ? activeHold.holdType === 'quarantine'
+          ? 'quarantined'
+          : 'paused'
+        : proj.status;
+      const paused = !acc.isActive || Boolean(activeHold);
+      const reason = activeHold
+        ? activeHold.reason || `Manual ${activeHold.holdType} in FQD`
+        : !acc.isActive
+          ? 'Paused in FQD'
+          : status === 'ok'
+            ? null
+            : proj.error;
       const adv = computeLocalAdvisory(
-        { isActive: acc.isActive, providerType: acc.providerType, status, snapshot: proj.snapshot },
+        { isActive: !paused, providerType: acc.providerType, status, snapshot: proj.snapshot },
         activePolicy(),
         now
       );
       return {
-        paused: !acc.isActive,
+        paused,
+        holdExpiresAt,
         status,
         reason,
         resetsAt,
         guidance: adv.guidance,
         guidanceReason: adv.guidanceReason,
+        pollingMode,
+        netDebounceSec,
+        localDebounceSec,
       };
     };
 
@@ -570,6 +640,195 @@ async function handleApi(
     });
   }
 
+  const parseQuotaQuery = (): { q?: QuotaQuery; error?: string } => {
+    const q: QuotaQuery = {};
+    const provs = url.searchParams.getAll('provider');
+    if (provs.length > 0) {
+      const normalizedProvs: string[] = [];
+      const allowed = new Set(['claude', 'chatgpt', 'gemini', 'antigravity']);
+      for (const rawP of provs) {
+        const lower = rawP.toLowerCase();
+        const mapped = lower === 'codex' ? 'chatgpt' : lower === 'agy' ? 'antigravity' : lower;
+        if (!allowed.has(mapped)) {
+          return { error: `Invalid provider: ${rawP}. Must be claude, chatgpt/codex, gemini, or antigravity/agy.` };
+        }
+        normalizedProvs.push(mapped);
+      }
+      q.provider = normalizedProvs;
+    }
+    const src = url.searchParams.get('source');
+    if (src) {
+      if (src !== 'cpa' && src !== 'native' && src !== 'local_linux' && src !== 'all') {
+        return { error: `Invalid source: ${src}. Must be cpa, native, local_linux, or all.` };
+      }
+      q.source = src;
+    }
+    const accountParam = url.searchParams.get('account');
+    if (accountParam) q.account = accountParam;
+    const emailParam = url.searchParams.get('email');
+    if (emailParam) q.email = emailParam;
+    const linuxUserParam = url.searchParams.get('linuxUser');
+    if (linuxUserParam) q.linuxUser = linuxUserParam;
+    const linuxHostParam = url.searchParams.get('linuxHost');
+    if (linuxHostParam) q.linuxHost = linuxHostParam;
+    const modelParam = url.searchParams.get('model');
+    if (modelParam) q.model = modelParam;
+    const minRemParam = url.searchParams.get('minRemainingPct');
+    if (minRemParam !== null && minRemParam !== '') {
+      const n = Number(minRemParam);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        return { error: 'Invalid minRemainingPct. Must be a number between 0 and 100.' };
+      }
+      q.minRemainingPct = n;
+    }
+    return { q };
+  };
+
+  const attachCurrentWindowUsage = <T extends QuotaAccountItem>(item: T): T => {
+    const acc = store.getAccount(item.id);
+    if (!acc) return item;
+    const now = Date.now();
+    const relevant = item.modelWindows?.length ? item.modelWindows : item.windows;
+    const w5h = relevant.find((w) => w.type === 'session_5h' || w.id.endsWith('_5h') || w.id === 'five_hour');
+    const w7d = relevant.find((w) => w.type === 'weekly_7d' || w.id.endsWith('_weekly') || w.id.startsWith('seven_day'));
+    const fiveHourSince = w5h?.resetsAt ? Date.parse(w5h.resetsAt) - 5 * 3600_000 : now - 5 * 3600_000;
+    const sevenDaySince = w7d?.resetsAt ? Date.parse(w7d.resetsAt) - 7 * 86_400_000 : now - 7 * 86_400_000;
+    const t5h = store.accountUsageTotals(acc, Number.isFinite(fiveHourSince) ? fiveHourSince : now - 5 * 3600_000, now);
+    const t7d = store.accountUsageTotals(acc, Number.isFinite(sevenDaySince) ? sevenDaySince : now - 7 * 86_400_000, now);
+    return {
+      ...item,
+      currentWindowUsage: {
+        fiveHour: { requests: t5h.requests, totalTokens: t5h.totalTokens },
+        sevenDay: { requests: t7d.requests, totalTokens: t7d.totalTokens },
+      },
+    };
+  };
+
+  const attachTargetMeta = <T extends QuotaAccountItem>(item: T) => ({
+    ...attachCurrentWindowUsage(item),
+    target: {
+      accountId: item.id,
+      source: item.source,
+      provider: item.provider,
+      email: item.email,
+      linuxUser: item.linuxUser ?? null,
+      linuxHost: item.linuxHost ?? null,
+      ...(item.source === 'cpa' && deps.gatewayUrls?.cliproxy
+        ? { cpaGatewayUrl: displayUrl(deps.gatewayUrls.cliproxy) }
+        : {}),
+    },
+  });
+
+  if (path === '/api/quota' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
+    if (!ok) return;
+    const { q, error } = parseQuotaQuery();
+    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
+
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const { view, etag } = cache.get(q);
+
+    const hasTargetedFilter = Boolean(q.account || q.email || q.linuxUser || q.linuxHost || q.model || q.minRemainingPct !== undefined);
+    const clientETag = req.headers['if-none-match'];
+    if (!hasTargetedFilter && clientETag && clientETag === etag) {
+      res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+      res.end();
+      return;
+    }
+
+    const enrichedView = {
+      ...view,
+      accounts: view.accounts.map(attachCurrentWindowUsage),
+    };
+    return send(res, 200, enrichedView, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+  }
+
+  if (path === '/api/quota/recommend' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
+    if (!ok) return;
+    const { q, error } = parseQuotaQuery();
+    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
+
+    const limitRaw = url.searchParams.get('limit');
+    let limit = 1;
+    if (limitRaw !== null && limitRaw !== '') {
+      const parsed = Number(limitRaw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 20) {
+        return send(res, 400, { error: 'Invalid limit. Must be an integer between 1 and 20.' });
+      }
+      limit = parsed;
+    }
+
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const { view } = cache.getView();
+    const { recommended, candidates } = recommendQuotaAccount(view, q);
+    const topCandidates = candidates.slice(0, limit).map(attachTargetMeta);
+    return send(res, 200, {
+      recommended: recommended ? topCandidates[0] ?? attachTargetMeta(recommended) : null,
+      candidates: topCandidates,
+      candidatesCount: candidates.length,
+    });
+  }
+
+  if (path === '/api/quota/report-error' && method === 'POST') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true, requireJsonSameOriginOnAllowlist: true });
+    if (!ok) return;
+
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return send(res, 400, { error: 'Request body must be a JSON object' });
+    }
+    const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+    if (!accountId) return send(res, 400, { error: 'accountId is required' });
+    const account = store.getAccount(accountId);
+    if (!account) return send(res, 404, { error: 'Account not found' });
+
+    const statusCode = Number(body.statusCode);
+    if (![401, 403, 429, 500, 502, 503].includes(statusCode)) {
+      return send(res, 400, { error: 'statusCode must be one of 401, 403, 429, 500, 502, 503' });
+    }
+    const defaultTtl = statusCode === 403 ? 600 : statusCode >= 500 ? 120 : 300;
+    const rawTtl = body.ttlSeconds !== undefined ? Number(body.ttlSeconds) : defaultTtl;
+    const ttlSeconds = Number.isFinite(rawTtl) ? Math.max(30, Math.min(900, Math.round(rawTtl))) : defaultTtl;
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 200) : `Reported HTTP ${statusCode}`;
+
+    const now = Date.now();
+    const untilMs = now + ttlSeconds * 1000;
+    const existing = advisoryCooldowns.get(accountId);
+    if (!existing || untilMs > existing.untilMs) {
+      advisoryCooldowns.set(accountId, { untilMs, statusCode, reason });
+    }
+
+    if (statusCode === 429 || statusCode >= 500) {
+      circuitBreakers.recordError(accountId, statusCode === 429 ? '429' : '5xx', reason);
+    }
+
+    const dedupKey = `${accountId}:${statusCode}`;
+    const lastAlertAt = reportErrorAlertDedup.get(dedupKey) || 0;
+    if (now - lastAlertAt > 15 * 60_000) {
+      reportErrorAlertDedup.set(dedupKey, now);
+      if (reportErrorAlertDedup.size > 500) {
+        const firstKey = reportErrorAlertDedup.keys().next().value;
+        if (firstKey) reportErrorAlertDedup.delete(firstKey);
+      }
+      store.logAlert(
+        accountId,
+        statusCode === 401 || statusCode === 403 ? 'reauth' : 'exhausted',
+        `Node reported HTTP ${statusCode}`,
+        reason
+      );
+    }
+
+    quotaCache?.invalidateImmediate();
+    return send(res, 200, {
+      ok: true,
+      advisory: true,
+      accountId,
+      statusCode,
+      until: new Date(advisoryCooldowns.get(accountId)!.untilMs).toISOString(),
+    });
+  }
+
   if (/^Bearer\s+/i.test(req.headers.authorization || '')) {
     // Bearer attempts are throttled per address and by the global ceiling, both
     // checked before the token is compared so a tripped limiter never verifies a guess.
@@ -598,13 +857,33 @@ async function handleApi(
   }
 
   if (path === '/api/state' && method === 'GET') {
+    const activeHolds = store.listActiveManualHolds();
+    const holdsByAcc = new Map(
+      activeHolds.map((h) => [
+        h.accountId,
+        {
+          holdType: h.holdType,
+          reason: h.reason ?? null,
+          expiresAt: h.expiresAt != null ? new Date(h.expiresAt).toISOString() : null,
+        },
+      ])
+    );
     return send(res, 200, {
       // Credentials are never part of the account object. cpaLinked tells the panel which
       // accounts come from CLIProxy (cooldown applies) and which were added directly
       // (reconnect and delete apply).
-      accounts: store.listAccounts().map((a) => ({ ...a, cpaLinked: store.getCpaLink(a.id)?.state === 'linked' })),
+      accounts: store.listAccounts().map((a) => ({
+        ...a,
+        cpaLinked: store.getCpaLink(a.id)?.state === 'linked',
+        manualHold: holdsByAcc.get(a.id) ?? null,
+      })),
       lastSyncAllAt: tracker.lastSyncAllAt,
       intervalMin: tracker.intervalMin(),
+      pollingMode: tracker.isPollingPaused?.() ? 'manual' : 'auto',
+      cpaActiveOnlyPolling: store.getCpaActiveOnlyPolling(),
+      cpaActiveWindowMin: store.getCpaActiveWindowMin(),
+      cpaUsageHealthy: deps.cpaUsage ? deps.cpaUsage.isHealthy() : false,
+      unauthenticatedQuotaRead: store.getUnauthenticatedQuotaRead(),
       telegram: Boolean(config.telegram),
       localIngest: Boolean(config.localIngestToken),
       usageWindowRetentionDays: store.getUsageWindowRetentionDays(),
@@ -616,97 +895,29 @@ async function handleApi(
     });
   }
 
-  const parseQuotaQuery = (): { q?: QuotaQuery; error?: string } => {
-    const q: QuotaQuery = {};
-    const provs = url.searchParams.getAll('provider');
-    if (provs.length > 0) {
-      const allowed = new Set(['claude', 'chatgpt', 'gemini', 'antigravity']);
-      for (const p of provs) {
-        if (!allowed.has(p.toLowerCase())) {
-          return { error: `Invalid provider: ${p}. Must be claude, chatgpt, gemini, or antigravity.` };
-        }
-      }
-      q.provider = provs;
-    }
-    const src = url.searchParams.get('source');
-    if (src) {
-      if (src !== 'cpa' && src !== 'native' && src !== 'local_linux' && src !== 'all') {
-        return { error: `Invalid source: ${src}. Must be cpa, native, local_linux, or all.` };
-      }
-      q.source = src;
-    }
-    const accountParam = url.searchParams.get('account');
-    if (accountParam) q.account = accountParam;
-    const emailParam = url.searchParams.get('email');
-    if (emailParam) q.email = emailParam;
-    const linuxUserParam = url.searchParams.get('linuxUser');
-    if (linuxUserParam) q.linuxUser = linuxUserParam;
-    const modelParam = url.searchParams.get('model');
-    if (modelParam) q.model = modelParam;
-    const minRemParam = url.searchParams.get('minRemainingPct');
-    if (minRemParam !== null && minRemParam !== '') {
-      const n = Number(minRemParam);
-      if (!Number.isFinite(n) || n < 0 || n > 100) {
-        return { error: 'Invalid minRemainingPct. Must be a number between 0 and 100.' };
-      }
-      q.minRemainingPct = n;
-    }
-    return { q };
-  };
-
-  const attachCurrentWindowUsage = <T extends import('./quotaCache').QuotaAccountItem>(item: T): T => {
-    const acc = store.getAccount(item.id);
-    if (!acc) return item;
-    const now = Date.now();
-    const relevant = item.modelWindows?.length ? item.modelWindows : item.windows;
-    const w5h = relevant.find((w) => w.type === 'session_5h' || w.id.endsWith('_5h') || w.id === 'five_hour');
-    const w7d = relevant.find((w) => w.type === 'weekly_7d' || w.id.endsWith('_weekly') || w.id.startsWith('seven_day'));
-    const fiveHourSince = w5h?.resetsAt ? Date.parse(w5h.resetsAt) - 5 * 3600_000 : now - 5 * 3600_000;
-    const sevenDaySince = w7d?.resetsAt ? Date.parse(w7d.resetsAt) - 7 * 86_400_000 : now - 7 * 86_400_000;
-    const t5h = store.accountUsageTotals(acc, Number.isFinite(fiveHourSince) ? fiveHourSince : now - 5 * 3600_000, now);
-    const t7d = store.accountUsageTotals(acc, Number.isFinite(sevenDaySince) ? sevenDaySince : now - 7 * 86_400_000, now);
-    return {
-      ...item,
-      currentWindowUsage: {
-        fiveHour: { requests: t5h.requests, totalTokens: t5h.totalTokens },
-        sevenDay: { requests: t7d.requests, totalTokens: t7d.totalTokens },
-      },
-    };
-  };
-
-  if (path === '/api/quota' && method === 'GET') {
-    const { q, error } = parseQuotaQuery();
-    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
-
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
-    const { view, etag } = cache.get(q);
-
-    const hasTargetedFilter = Boolean(q.account || q.email || q.linuxUser || q.model || q.minRemainingPct !== undefined);
-    const clientETag = req.headers['if-none-match'];
-    if (!hasTargetedFilter && clientETag && clientETag === etag) {
-      res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
-      res.end();
-      return;
-    }
-
-    const enrichedView = {
-      ...view,
-      accounts: view.accounts.map(attachCurrentWindowUsage),
-    };
-    return send(res, 200, enrichedView, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+  if (path === '/api/nodes/tokens' && method === 'GET') {
+    return send(res, 200, { tokens: store.listNodeTokens() });
   }
 
-  if (path === '/api/quota/recommend' && method === 'GET') {
-    const { q, error } = parseQuotaQuery();
-    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
+  if (path === '/api/nodes/tokens' && method === 'POST') {
+    const body = await readBody(req);
+    const label = typeof body?.label === 'string' ? body.label.trim().slice(0, 64) : '';
+    if (!label) {
+      return send(res, 400, { error: 'label is required (1-64 chars)' });
+    }
+    const id = randomBytes(8).toString('hex');
+    const plainToken = `fqd_node_${randomBytes(24).toString('base64url')}`;
+    const tokenHash = hashNodeToken(plainToken);
+    const record = store.createNodeToken(id, label, tokenHash);
+    return send(res, 201, { token: plainToken, record });
+  }
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
-    const { view } = cache.getView();
-    const { recommended, candidates } = recommendQuotaAccount(view, q);
-    return send(res, 200, {
-      recommended: recommended ? attachCurrentWindowUsage(recommended) : null,
-      candidatesCount: candidates.length,
-    });
+  const nodeTokenMatch = /^\/api\/nodes\/tokens\/([^/]+)$/.exec(path);
+  if (nodeTokenMatch && method === 'DELETE') {
+    const id = decodeURIComponent(nodeTokenMatch[1]);
+    const revoked = store.revokeNodeToken(id);
+    if (!revoked) return send(res, 404, { error: 'Token not found or already revoked' });
+    return send(res, 200, { ok: true });
   }
 
   if (path === '/api/refresh' && method === 'POST') {
@@ -751,9 +962,22 @@ async function handleApi(
     });
   }
 
-  if (path === '/api/cpa/hold' && method === 'POST') {
+  const accHoldMatch = /^\/api\/accounts\/([^/]+)\/hold$/.exec(path);
+  if ((path === '/api/cpa/hold' || accHoldMatch) && method === 'POST') {
     const body = await readBody(req);
-    const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+    let accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+    if (accHoldMatch) {
+      let pathId = accHoldMatch[1];
+      try {
+        pathId = decodeURIComponent(pathId);
+      } catch {
+        return send(res, 400, { error: 'bad account id' });
+      }
+      if (accountId && accountId !== pathId) {
+        return send(res, 400, { error: 'body.accountId does not match path id' });
+      }
+      accountId = pathId;
+    }
     if (!accountId) {
       return send(res, 400, { error: 'accountId is required' });
     }
@@ -762,33 +986,34 @@ async function handleApi(
     if (!account) {
       return send(res, 404, { error: 'Account not found' });
     }
-    if (account.readOnly) {
-      return send(res, 400, { error: 'Read-only local account cannot be placed on hold or throttled' });
-    }
 
     const hold = body.hold as ManualHoldType;
     if (hold !== 'none' && hold !== 'quarantine' && hold !== 'airgap') {
       return send(res, 400, { error: 'hold must be one of "none", "quarantine", "airgap"' });
     }
 
-    const reason = typeof body.reason === 'string' ? body.reason : undefined;
+    const reason = typeof body.reason === 'string' ? body.reason.slice(0, 200) : undefined;
     const actor = typeof body.actor === 'string' ? body.actor : 'operator';
-    const ttlSeconds = typeof body.ttlSeconds === 'number' && body.ttlSeconds > 0
+    const rawTtl = typeof body.ttlSeconds === 'number'
       ? body.ttlSeconds
-      : typeof body.ttl === 'number' && body.ttl > 0
+      : typeof body.ttl === 'number'
       ? body.ttl
       : 86400;
+    if (!Number.isFinite(rawTtl)) {
+      return send(res, 400, { error: 'ttlSeconds must be a finite number' });
+    }
+    const ttlSeconds = Math.max(60, Math.min(30 * 86400, Math.round(rawTtl)));
 
     let result: { hold: any; effectiveState: string };
-    if (cpaWatermarkService) {
+    const isCpa = Boolean(store.getCpaLink(accountId));
+    if (cpaWatermarkService && isCpa) {
       result = await cpaWatermarkService.setManualHold(accountId, hold, reason, ttlSeconds);
     } else {
       const now = Date.now();
       const expiresAt = hold === 'none' ? null : now + ttlSeconds * 1000;
       store.setManualHold(accountId, hold, reason, expiresAt, now);
 
-      // If hold is airgap or quarantine, immediately zero routing weight in store if cpa_link exists
-      if (hold === 'airgap' || hold === 'quarantine') {
+      if ((hold === 'airgap' || hold === 'quarantine') && isCpa) {
         const link = store.getCpaLink(accountId);
         if (link && link.routingJson) {
           try {
@@ -801,7 +1026,6 @@ async function handleApi(
         }
       }
 
-      // Determine autoState to compute effectiveState
       let autoState: WatermarkAccountState = 'healthy';
       const buckets = account.latestSnapshot?.buckets || [];
       const lowestRem = buckets.length > 0
@@ -820,6 +1044,8 @@ async function handleApi(
       };
     }
 
+    quotaCache?.invalidateImmediate();
+
     return send(res, 200, {
       ok: true,
       accountId,
@@ -827,7 +1053,7 @@ async function handleApi(
       reason: result.hold.reason ?? reason,
       actor,
       ttlSeconds,
-      expiresAt: result.hold.expiresAt,
+      expiresAt: result.hold.expiresAt != null ? new Date(result.hold.expiresAt).toISOString() : null,
       effectiveState: result.effectiveState,
     });
   }
@@ -1584,10 +1810,35 @@ async function handleApi(
         });
       }
     }
+    if (typeof body.cpaActiveOnlyPolling === 'boolean') {
+      store.setCpaActiveOnlyPolling(body.cpaActiveOnlyPolling);
+    }
+    if (typeof body.cpaActiveWindowMin === 'number' && Number.isFinite(body.cpaActiveWindowMin)) {
+      store.setCpaActiveWindowMin(body.cpaActiveWindowMin);
+    }
+    if (body.unauthenticatedQuotaRead !== undefined) {
+      try {
+        const rawU = body.unauthenticatedQuotaRead;
+        if (!rawU || typeof rawU !== 'object' || Array.isArray(rawU)) {
+          return send(res, 400, { error: 'unauthenticatedQuotaRead must be an object' });
+        }
+        const mode = rawU.mode === 'allowlist' ? 'allowlist' : rawU.mode === 'off' ? 'off' : null;
+        if (!mode) {
+          return send(res, 400, { error: 'unauthenticatedQuotaRead.mode must be "off" or "allowlist"' });
+        }
+        const allowlist = Array.isArray(rawU.allowlist) ? rawU.allowlist : [];
+        store.setUnauthenticatedQuotaRead({ mode, allowlist });
+      } catch (err) {
+        return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
     return send(res, 200, {
       ok: true,
       intervalMin: tracker.intervalMin(),
       pollingMode: tracker.isPollingPaused?.() ? 'manual' : 'auto',
+      cpaActiveOnlyPolling: store.getCpaActiveOnlyPolling(),
+      cpaActiveWindowMin: store.getCpaActiveWindowMin(),
+      unauthenticatedQuotaRead: store.getUnauthenticatedQuotaRead(),
       routingMode: activePolicy().mode,
       ...(routingConfig ? { cpaRouting: routingConfig } : {}),
     });
@@ -1767,6 +2018,9 @@ export function createApp(config: AppConfig, deps: AppDeps) {
   const limiter = createLoginLimiter();
   const bearerLimiter = createLoginLimiter();
   const localIngestLimiter = createLoginLimiter();
+  const nodeAuthLimiter = createLoginLimiter({ maxGlobal: Number.MAX_SAFE_INTEGER });
+  const advisoryCooldowns = deps.advisoryCooldowns ?? new Map<string, AdvisoryCooldown>();
+  const reportErrorAlertDedup = new Map<string, number>();
   const allowedHosts = (config.allowedHosts || []).map((entry) => {
     const hostname = hostnameOf(entry);
     if (!hostname) throw new Error(`Invalid ALLOWED_HOSTS entry: ${JSON.stringify(entry)}`);
@@ -1838,7 +2092,20 @@ export function createApp(config: AppConfig, deps: AppDeps) {
         return;
       }
       if (url.pathname.startsWith('/api/')) {
-        await handleApi(req, res, url, config, auth, deps, limiter, bearerLimiter, localIngestLimiter);
+        await handleApi(
+          req,
+          res,
+          url,
+          config,
+          auth,
+          deps,
+          limiter,
+          bearerLimiter,
+          localIngestLimiter,
+          nodeAuthLimiter,
+          advisoryCooldowns,
+          reportErrorAlertDedup
+        );
       } else {
         serveStatic(req, res, url.pathname, config.webDir);
       }

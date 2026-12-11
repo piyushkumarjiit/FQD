@@ -31,12 +31,19 @@ export class CpaUsageCollector {
   private timer: NodeJS.Timeout | null = null;
   private lastPrune = 0;
   private warned = false;
+  private lastPollOkAt = 0;
 
   constructor(
     private readonly store: Store,
     private readonly transport: CpaTransport,
     private readonly pollMs = Number(process.env.CPA_USAGE_POLL_SEC) * 1000 || DEFAULT_POLL_MS
   ) {}
+
+  /** True only when CLIProxy returned a valid usage array recently AND at least one usage row has been recorded. */
+  isHealthy(maxAgeMs: number = 300_000): boolean {
+    if (!this.lastPollOkAt || Date.now() - this.lastPollOkAt > maxAgeMs) return false;
+    return this.store.hasAnyCpaUsage();
+  }
 
   start(): void {
     if (this.timer) return;
@@ -52,7 +59,12 @@ export class CpaUsageCollector {
 
   async pollOnce(): Promise<number> {
     try {
-      const rows = (await this.transport.getUsageQueue()).map(toUsageRow).filter((r): r is CpaUsageRow => r !== null);
+      const raw = await this.transport.getUsageQueue();
+      if (!Array.isArray(raw)) {
+        return 0;
+      }
+      this.lastPollOkAt = Date.now();
+      const rows = raw.map(toUsageRow).filter((r): r is CpaUsageRow => r !== null);
       const added = rows.length ? this.store.addCpaUsage(rows) : 0;
       if (Date.now() - this.lastPrune > 3_600_000) {
         this.store.pruneAllUsageData(30);

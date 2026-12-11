@@ -20,9 +20,20 @@ export const SettingsPage: React.FC<{
   const focus = route.params.get('focus');
   const [cpa, setCpa] = useState<CpaStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [allowMode, setAllowMode] = useState<'off' | 'allowlist'>(data.unauthenticatedQuotaRead?.mode ?? 'off');
+  const [allowText, setAllowText] = useState((data.unauthenticatedQuotaRead?.allowlist ?? []).join('\n'));
+  const [nodeTokens, setNodeTokens] = useState<Array<{ id: string; label: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null }>>([]);
+  const [newTokenLabel, setNewTokenLabel] = useState('');
+  const [createdToken, setCreatedToken] = useState<string | null>(null);
+
   useEffect(() => {
     api.cpaStatus().then(setCpa).catch(() => setCpa(null));
+    api.nodeTokens().then((r) => setNodeTokens(r.tokens)).catch(() => {});
   }, []);
+  useEffect(() => {
+    setAllowMode(data.unauthenticatedQuotaRead?.mode ?? 'off');
+    setAllowText((data.unauthenticatedQuotaRead?.allowlist ?? []).join('\n'));
+  }, [data.unauthenticatedQuotaRead?.mode, data.unauthenticatedQuotaRead?.allowlist]);
 
   const ring = (k: string): React.CSSProperties => (focus === k ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 3px var(--accent-soft)' } : {});
   const litellm = data.telemetry ? data.telemetry.global.providers.litellm : null;
@@ -141,15 +152,7 @@ export const SettingsPage: React.FC<{
             <p className="muted small" style={{ margin: '6px 0 0' }}>Set <code>LITELLM_URL</code> and <code>LITELLM_KEY</code> in the server environment.</p>
           )}
         </div>
-        <div className="card">
-          <div className="section-head"><h2>Telegram alerts</h2>{plainBadge(data.telegram ? 'b-healthy' : 'b-cooldown', data.telegram ? 'Configured' : 'Not configured')}</div>
-          <p className="muted small" style={{ margin: '0 0 10px' }}>
-            Low-quota, reset and re-login alerts.
-            {!data.telegram && <> Set <code>TELEGRAM_BOT_TOKEN</code> and <code>TELEGRAM_CHAT_ID</code> in the server environment.</>}
-          </p>
-          {data.telegram && <button className="btn" onClick={sendTest}>Send test message</button>}
-        </div>
-        <div className="card">
+        <div className="card" style={ring('local_push')}>
           <div className="section-head">
             <h2>Local Linux Ingest</h2>
             {plainBadge(data.localIngest ? 'b-healthy' : 'b-cooldown', data.localIngest ? 'Enabled' : 'Not configured')}
@@ -169,6 +172,200 @@ export const SettingsPage: React.FC<{
               </>
             );
           })()}
+        </div>
+      </div>
+
+      <div className="grid-auto n2">
+        <div className="card">
+          <div className="section-head"><h2>Preferences</h2></div>
+          <div className="pref" style={{ paddingTop: 0 }}>
+            <strong style={{ flex: 1 }}>Auto-refresh interval</strong>
+            <select
+              className="sel"
+              aria-label="Auto-refresh interval"
+              value={data.pollingMode === 'manual' ? 0 : (data.intervalMin ?? 15)}
+              disabled={busy}
+              onChange={(e) => changeInterval(Number(e.target.value))}
+            >
+              <option value={0}>Manual only (saved: {data.intervalMin ?? 15}m)</option>
+              <option value={5}>Every 5 minutes</option>
+              <option value={15}>Every 15 minutes</option>
+              <option value={30}>Every 30 minutes</option>
+              <option value={60}>Every hour</option>
+            </select>
+            <button className="btn" onClick={refresh} disabled={syncing}>{syncing ? 'Refreshing…' : 'Refresh now'}</button>
+          </div>
+          <p className="muted small" style={{ margin: '6px 0 10px' }}>
+            Manual only pauses upstream quota checks for CPA, native, and local Linux hooks; local <code>.jsonl</code> token/request usage and CLIProxy logs continue recording. Auto intervals also set the local Linux reporter debounce.
+          </p>
+
+          <div className="pref" style={{ paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+            <div style={{ flex: 1 }}>
+              <strong>Active-only CPA polling</strong>
+              <div className="muted small">
+                Skip idle CPA accounts with no recent CLIProxy usage ({data.cpaActiveWindowMin ?? 60}m window).
+                {data.cpaUsageHealthy === false && ' Usage queue inactive — failing open to normal polling.'}
+              </div>
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={data.cpaActiveOnlyPolling ?? true}
+                disabled={busy}
+                onChange={async (e) => {
+                  setBusy(true);
+                  try {
+                    await api.updateSettings({ cpaActiveOnlyPolling: e.target.checked });
+                    await reload();
+                    notify(`Active-only CPA polling ${e.target.checked ? 'enabled' : 'disabled'}.`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+              <span>{data.cpaActiveOnlyPolling ?? true ? 'Enabled' : 'Disabled'}</span>
+            </label>
+          </div>
+
+          <div style={{ paddingTop: 12 }}>
+            <div style={{ marginBottom: 4 }}>
+              <strong>Status levels</strong> <span className="muted small">(from policy.yaml, read-only)</span>
+            </div>
+            <div className="lvl head"><span /><span>Pro tier</span><span>Non-Pro tier</span></div>
+            <div className="lvl"><span><Badge status="healthy" /></span><span>above {lv.pro.tightPct}%</span><span>above {lv.nonPro.tightPct}%</span></div>
+            <div className="lvl"><span><Badge status="tight" /></span><span>{lv.pro.tightPct}% or less (drain)</span><span>{lv.nonPro.tightPct}% or less (drain)</span></div>
+            <div className="lvl"><span><Badge status="exhausted" /></span><span>{lv.pro.exhaustedPct}% or less (hard stop)</span><span>{lv.nonPro.exhaustedPct}% or less (hard stop)</span></div>
+            <p className="muted small" style={{ margin: '8px 0 0' }}>
+              Tiers come from the policy's classification rules. Change these in the file set by <code>CPA_WATERMARK_POLICY_FILE</code>.
+            </p>
+          </div>
+        </div>
+        <div className="card">
+          <div className="section-head"><h2>Node Access &amp; IP Allowlist</h2></div>
+          <div className="pref" style={{ paddingTop: 0 }}>
+            <div style={{ flex: 1 }}>
+              <strong>Read-only quota access without token</strong>
+              <div className="muted small">Allows listed LAN/Tailscale IPs or CIDRs (e.g. <code>192.168.2.162</code>) to call <code>/api/quota</code>, <code>/api/quota/recommend</code>, and advisory <code>/api/quota/report-error</code>.</div>
+            </div>
+            <select
+              className="sel"
+              aria-label="Unauthenticated quota read mode"
+              value={allowMode}
+              disabled={busy}
+              onChange={(e) => setAllowMode(e.target.value as 'off' | 'allowlist')}
+            >
+              <option value="off">Off (Token required)</option>
+              <option value="allowlist">IP Allowlist</option>
+            </select>
+          </div>
+          {allowMode === 'allowlist' && (
+            <div style={{ marginTop: 8 }}>
+              <textarea
+                rows={2}
+                style={{ width: '100%', fontFamily: 'monospace', padding: 8 }}
+                placeholder="One IP or CIDR per line (e.g. 192.168.2.162)"
+                value={allowText}
+                onChange={(e) => setAllowText(e.target.value)}
+              />
+            </div>
+          )}
+          <div style={{ marginTop: 8 }}>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const allowlist = allowText
+                    .split(/[\n,]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  await api.updateSettings({ unauthenticatedQuotaRead: { mode: allowMode, allowlist } });
+                  await reload();
+                  notify('Node allowlist settings saved.');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Invalid IP/CIDR entry');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Save Node Access
+            </button>
+          </div>
+
+          <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+            <strong>Node Tokens</strong>
+            <div className="muted small" style={{ marginBottom: 8 }}>
+              Issue scoped tokens for non-allowlisted nodes (works for quota reads, local usage/quota push, and advisory error reporting).
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+              <input
+                className="inp"
+                placeholder="Node label (e.g. dev-162)"
+                value={newTokenLabel}
+                onChange={(e) => setNewTokenLabel(e.target.value)}
+              />
+              <button
+                className="btn"
+                disabled={busy || !newTokenLabel.trim()}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await api.createNodeToken(newTokenLabel.trim());
+                    setCreatedToken(res.token);
+                    setNewTokenLabel('');
+                    const list = await api.nodeTokens();
+                    setNodeTokens(list.tokens);
+                    notify(`Created token for ${res.record.label}`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Create Token
+              </button>
+            </div>
+            {createdToken && (
+              <div style={{ padding: 8, marginBottom: 8, background: 'var(--bg-soft, #111)', border: '1px solid var(--border)', borderRadius: 6 }}>
+                <div className="muted small">Copy this token now — it will not be shown again:</div>
+                <code style={{ wordBreak: 'break-all' }}>{createdToken}</code>
+              </div>
+            )}
+            {nodeTokens.filter((t) => !t.revokedAt).map((t) => (
+              <div key={t.id} className="kv" style={{ alignItems: 'center' }}>
+                <span><strong>{t.label}</strong></span>
+                <button
+                  className="btn danger"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      await api.revokeNodeToken(t.id);
+                      const list = await api.nodeTokens();
+                      setNodeTokens(list.tokens);
+                      notify(`Revoked token ${t.label}`);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid-auto n2">
+        <div className="card">
+          <div className="section-head"><h2>Telegram alerts</h2>{plainBadge(data.telegram ? 'b-healthy' : 'b-cooldown', data.telegram ? 'Configured' : 'Not configured')}</div>
+          <p className="muted small" style={{ margin: '0 0 10px' }}>
+            Low-quota, reset and re-login alerts.
+            {!data.telegram && <> Set <code>TELEGRAM_BOT_TOKEN</code> and <code>TELEGRAM_CHAT_ID</code> in the server environment.</>}
+          </p>
+          {data.telegram && <button className="btn" onClick={sendTest}>Send test message</button>}
         </div>
         <div className="card">
           <div className="section-head">
@@ -207,35 +404,6 @@ export const SettingsPage: React.FC<{
           <p className="muted small" style={{ margin: '6px 0 0' }}>
             Stores completed 5h &amp; 7d reset cycles and LiteLLM daily summaries for long-term quota tracking.
           </p>
-        </div>
-      </div>
-
-      <div className="grid-auto n1">
-        <div className="card">
-          <div className="section-head"><h2>Preferences</h2></div>
-          <div className="pref" style={{ paddingTop: 0 }}>
-            <strong style={{ flex: 1 }}>Auto-refresh interval</strong>
-            <select className="sel" aria-label="Auto-refresh interval" value={data.intervalMin ?? 15} disabled={busy} onChange={(e) => changeInterval(Number(e.target.value))}>
-              <option value={0}>Manual only (never auto-refresh)</option>
-              <option value={5}>Every 5 minutes</option>
-              <option value={15}>Every 15 minutes</option>
-              <option value={30}>Every 30 minutes</option>
-              <option value={60}>Every hour</option>
-            </select>
-            <button className="btn" onClick={refresh} disabled={syncing}>{syncing ? 'Refreshing…' : 'Refresh now'}</button>
-          </div>
-          <div style={{ paddingTop: 12 }}>
-            <div style={{ marginBottom: 4 }}>
-              <strong>Status levels</strong> <span className="muted small">(from policy.yaml, read-only)</span>
-            </div>
-            <div className="lvl head"><span /><span>Pro tier</span><span>Non-Pro tier</span></div>
-            <div className="lvl"><span><Badge status="healthy" /></span><span>above {lv.pro.tightPct}%</span><span>above {lv.nonPro.tightPct}%</span></div>
-            <div className="lvl"><span><Badge status="tight" /></span><span>{lv.pro.tightPct}% or less (drain)</span><span>{lv.nonPro.tightPct}% or less (drain)</span></div>
-            <div className="lvl"><span><Badge status="exhausted" /></span><span>{lv.pro.exhaustedPct}% or less (hard stop)</span><span>{lv.nonPro.exhaustedPct}% or less (hard stop)</span></div>
-            <p className="muted small" style={{ margin: '8px 0 0' }}>
-              Tiers come from the policy's classification rules. Change these in the file set by <code>CPA_WATERMARK_POLICY_FILE</code>.
-            </p>
-          </div>
         </div>
       </div>
     </>

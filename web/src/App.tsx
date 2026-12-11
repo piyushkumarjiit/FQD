@@ -23,6 +23,11 @@ const TABS: Array<[string, string]> = [
 interface StateResponse {
   accounts: Account[];
   intervalMin: number;
+  pollingMode?: 'auto' | 'manual';
+  cpaActiveOnlyPolling?: boolean;
+  cpaActiveWindowMin?: number;
+  cpaUsageHealthy?: boolean;
+  unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
   telegram: boolean;
   localIngest?: boolean;
   gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
@@ -104,6 +109,11 @@ export function App() {
     levels: overview?.statusLevels ?? DEFAULT_STATUS_LEVELS,
     gateways: state.gateways ?? { cliproxyUrl: null, litellmUrl: null },
     intervalMin: state.intervalMin,
+    pollingMode: state.pollingMode,
+    cpaActiveOnlyPolling: state.cpaActiveOnlyPolling,
+    cpaActiveWindowMin: state.cpaActiveWindowMin,
+    cpaUsageHealthy: state.cpaUsageHealthy,
+    unauthenticatedQuotaRead: state.unauthenticatedQuotaRead,
     telegram: state.telegram,
     localIngest: state.localIngest,
   };
@@ -171,7 +181,7 @@ export function App() {
           <div className="nav-right">
             {gatewayPill('cliproxy', 'CLIProxy', cliproxyOk)}
             {gatewayPill('litellm', 'LiteLLM', litellmOk)}
-            <a className="pill" href={href('settings')} title={localPushTitle} aria-label={localPushTitle}>
+            <a className="pill" href={href('settings', { focus: 'local_push' })} title={localPushTitle} aria-label={localPushTitle}>
               <span className="dot" style={{ background: localPushDot }} />
               Local Push
             </a>
