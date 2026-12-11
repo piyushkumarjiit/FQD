@@ -877,6 +877,40 @@ function normalizeAgyBuckets(data) {
   return buckets;
 }
 
+function extractAgyGeminiFromAvailableModels(data) {
+  const rawModels = data?.models && typeof data.models === 'object' ? Object.entries(data.models) : [];
+  let minRemFrac = null;
+  let minResetTime = null;
+  for (const [modelId, info] of rawModels) {
+    if (!/gemini/i.test(modelId)) continue;
+    const qi = info?.quotaInfo;
+    if (!qi || typeof qi !== 'object') continue;
+    const resetTime = qi.resetTime || qi.reset_time || null;
+    let remFrac =
+      typeof qi.remainingFraction === 'number'
+        ? qi.remainingFraction
+        : typeof qi.remaining_fraction === 'number'
+          ? qi.remaining_fraction
+          : null;
+    if (remFrac === null && resetTime) remFrac = 0;
+    if (remFrac === null) continue;
+    if (minRemFrac === null || remFrac < minRemFrac) {
+      minRemFrac = remFrac;
+      minResetTime = resetTime;
+    }
+  }
+  if (minRemFrac === null) return null;
+  const usedPct = Math.max(0, Math.min(100, Math.round((1 - minRemFrac) * 10000) / 100));
+  return {
+    id: 'gemini_quota',
+    label: 'gemini quota',
+    family: 'gemini',
+    windowType: 'sliding_window',
+    usedPct,
+    resetsAt: minResetTime,
+  };
+}
+
 async function extractCloudCode(provider, idInfo, state, signal) {
   if (isExpiryPassed(idInfo.expiry)) return null;
   const isAgy = provider === 'antigravity';
@@ -941,13 +975,29 @@ async function extractCloudCode(provider, idInfo, state, signal) {
   }
   clearUpstreamErrors(state);
   const quotaData = await quotaResp.json();
+  const buckets = isAgy ? normalizeAgyBuckets(quotaData) : [];
+  let availableModelsData = null;
+  if (isAgy && !buckets.some((b) => b.family === 'gemini')) {
+    try {
+      const modelsResp = await fetch(`${host}/v1internal:fetchAvailableModels`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(project ? { project } : {}),
+        signal,
+      });
+      if (modelsResp.ok) {
+        availableModelsData = await modelsResp.json();
+        const gemBucket = extractAgyGeminiFromAvailableModels(availableModelsData);
+        if (gemBucket) buckets.push(gemBucket);
+      }
+    } catch {}
+  }
   try {
     writeAtomic(
       join(CACHE_DIR, `fqd-last-quota-raw-${provider}.json`),
-      JSON.stringify({ fetchedAt: new Date().toISOString(), data: quotaData }, null, 2)
+      JSON.stringify({ fetchedAt: new Date().toISOString(), data: quotaData, ...(availableModelsData ? { availableModels: availableModelsData } : {}) }, null, 2)
     );
   } catch {}
-  const buckets = isAgy ? normalizeAgyBuckets(quotaData) : [];
   if (!isAgy) {
     const seen = new Set();
     for (const b of Array.isArray(quotaData?.buckets) ? quotaData.buckets : []) {
