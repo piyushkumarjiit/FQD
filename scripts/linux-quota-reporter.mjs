@@ -1285,18 +1285,16 @@ async function getAgyModels(linuxUser, opts = {}) {
   return Array.isArray(cached?.models) ? cached.models : [];
 }
 
-function carriedForwardBuckets(cacheDir, email, poolBuckets, nowMs) {
+function carriedForwardBuckets(cacheDir, email, poolBuckets) {
   const cached = readJsonSafe(join(cacheDir, 'fqd-last-quota-raw-antigravity.json'));
   if (!cached || typeof cached.rawUsage !== 'string') return [];
   if (cached.email && email && String(cached.email).toLowerCase() !== String(email).toLowerCase()) return [];
-  const fetchedMs = Date.parse(cached.fetchedAt);
-  const older5h = !Number.isFinite(fetchedMs) || nowMs - fetchedMs > 18_000_000;
   const poolIds = new Set(poolBuckets.map((b) => b.id));
   return parseAgyUsageOutput(cached.rawUsage)
     .filter((b) => b.family !== 'gemini' && !poolIds.has(b.id))
     .map((b) =>
-      b.windowType === 'session_5h' && !b.resetsAt && older5h
-        ? { ...b, usedPct: null, remainingPct: null, reason: 'cached 5h reading older than 5h' }
+      b.windowType === 'session_5h' && !b.resetsAt
+        ? { ...b, usedPct: null, remainingPct: null, reason: 'cached 5h reading without reset time' }
         : b
     );
 }
@@ -1315,7 +1313,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       status: 'ok',
       email: idInfo.email,
       plan: '',
-      buckets: [...poolFresh.buckets, ...carriedForwardBuckets(cacheDir, idInfo.email, poolFresh.buckets, opts.nowMs ?? Date.now())],
+      buckets: [...poolFresh.buckets, ...carriedForwardBuckets(cacheDir, idInfo.email, poolFresh.buckets)],
       availableModels,
       activeAt: new Date(poolFresh.checkedAt * 1000).toISOString(),
     };

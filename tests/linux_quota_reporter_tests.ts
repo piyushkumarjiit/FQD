@@ -248,7 +248,8 @@ async function run() {
         ]
       );
 
-      // A cached 5h reading older than 5h with no reset time is reported as unknown, not as the old percentage
+      // A carried 5h reading with no reset time is reported as unknown even when recent: it is pushed under the
+      // pool's newer checked_at, so the server could not age it out from its own reading time
       const rawCacheFile = join(cacheDir, 'fqd-last-quota-raw-antigravity.json');
       const cachedRaw = JSON.parse(readFileSync(rawCacheFile, 'utf8'));
       writeFileSync(
@@ -260,6 +261,16 @@ async function run() {
         })
       );
       const staleCarry = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      writeFileSync(
+        rawCacheFile,
+        JSON.stringify({
+          ...cachedRaw,
+          fetchedAt: new Date(Date.now() - 4 * 3600_000).toISOString(),
+          rawUsage: 'Claude and GPT models\t5h\t40%\t\n',
+        })
+      );
+      const recentCarry = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      assert.equal(recentCarry.buckets.find((b: any) => b.id === '3p_5h').remainingPct, null);
       const stale3p5h = staleCarry.buckets.find((b: any) => b.id === '3p_5h');
       assert.equal(stale3p5h.remainingPct, null);
       assert.equal(stale3p5h.usedPct, null);
