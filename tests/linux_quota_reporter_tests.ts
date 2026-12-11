@@ -223,10 +223,153 @@ async function run() {
     assert.equal(classifyAgyCliError('401 invalid_grant').status, 'reauth_required');
     assert.equal(classifyAgyCliError('ETIMEDOUT').status, 'error');
 
-    // 12. Static check: no googleapis.com in antigravity functions
-    const reporterSrc = readFileSync(join(process.cwd(), 'scripts', 'linux-quota-reporter.mjs'), 'utf8');
-    const agySection = reporterSrc.slice(reporterSrc.indexOf('function parseAgyUsageOutput'), reporterSrc.indexOf('async function extractCloudCode'));
-    assert.ok(!agySection.includes('googleapis.com'), 'Antigravity CLI path must not reference googleapis.com');
+    // 11b. Status codes only match as whole tokens (e.g. a language-server port must not look like an HTTP status)
+    assert.equal(classifyAgyCliError('language server listening on 127.0.0.1:42913').status, 'error');
+    assert.equal(classifyAgyCliError('connect ECONNREFUSED 127.0.0.1:40312').status, 'error');
+    assert.equal(classifyAgyCliError('rpc error: code = PermissionDenied desc = PERMISSION_DENIED').status, 'quarantined');
+
+    // 11c. Local lock failures (EACCES on live-query.lock, flock timeout) are not account errors:
+    // nothing is pushed (null) and no upstream backoff/reauth halt is recorded.
+    const lockStateDir = join(tmpHome, 'lock-state');
+    mkdirSync(lockStateDir, { recursive: true });
+    const lockFile = join(lockStateDir, 'live-query.lock');
+    writeFileSync(lockFile, '');
+    chmodSync(lockFile, 0o000);
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) {
+      const eaccesState: any = {};
+      let eaccesAgyCalls = 0;
+      const eaccesRes = await extractAntigravityCli(idInfo, eaccesState, 'piyushk', 900, {
+        stateDir: lockStateDir,
+        cacheDir,
+        waitSec: 1,
+        pacingSec: 0,
+        execAgy: async () => {
+          eaccesAgyCalls++;
+          return { stdout: tsvFull, stderr: '' };
+        },
+      });
+      assert.equal(eaccesRes, null, 'EACCES on the shared lock must not be reported as an account status');
+      assert.equal(eaccesAgyCalls, 0);
+      assert.ok(!eaccesState.haltedCredMtimeMs, 'EACCES must not set a reauth halt');
+      assert.ok(!eaccesState.backoffUntil, 'EACCES must not record an upstream backoff');
+    }
+    chmodSync(lockFile, 0o666);
+
+    const lockHolder = execFileSync('sh', ['-c', `flock -x "${lockFile}" sleep 4 >/dev/null 2>&1 & echo $!`], { encoding: 'utf8' }).trim();
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      const timeoutState: any = {};
+      const timeoutRes = await extractAntigravityCli(idInfo, timeoutState, 'piyushk', 900, {
+        stateDir: lockStateDir,
+        cacheDir,
+        waitSec: 1,
+        pacingSec: 0,
+        execAgy: async () => ({ stdout: tsvFull, stderr: '' }),
+      });
+      assert.equal(timeoutRes, null, 'flock wait timeout must not be reported as an account error');
+      assert.ok(!timeoutState.backoffUntil, 'flock wait timeout must not record an upstream backoff');
+    } finally {
+      try {
+        process.kill(Number(lockHolder));
+      } catch {}
+    }
+
+    // 12. End-to-end: running the reporter for antigravity (fake agy binary, local FQD stub) opens no
+    // connection to googleapis.com and pushes the agy-reported buckets to FQD.
+    {
+      const e2eHome = join(tmpHome, 'e2e-home');
+      const e2eState = join(tmpHome, 'e2e-pool-state');
+      mkdirSync(join(e2eHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      mkdirSync(e2eState, { recursive: true });
+      writeFileSync(
+        join(e2eHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        JSON.stringify({ id_token_email: 'pool@example.com', token: { refresh_token: 'rt-secret', expiry: '2020-01-01T00:00:00Z' } })
+      );
+      const fakeAgy = join(tmpHome, 'e2e-agy');
+      writeFileSync(
+        fakeAgy,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "models" ]; then printf "gemini-4-neon-high\\n"; exit 0; fi',
+          'printf "Gemini Models\\tWeekly\\t9%%\\t2026-12-13T05:42:15Z\\n"',
+          'printf "Claude and GPT models\\t5h\\t85\\t2026-12-11T11:00:00Z\\n"',
+          '',
+        ].join('\n')
+      );
+      chmodSync(fakeAgy, 0o755);
+      const netLog = join(tmpHome, 'e2e-net.log');
+      writeFileSync(netLog, '');
+      const preload = join(tmpHome, 'e2e-net-preload.mjs');
+      writeFileSync(
+        preload,
+        [
+          "import net from 'node:net';",
+          "import { appendFileSync } from 'node:fs';",
+          'const orig = net.Socket.prototype.connect;',
+          'net.Socket.prototype.connect = function (...args) {',
+          "  const o = Array.isArray(args[0]) ? args[0][0] : args[0];",
+          "  const host = o && typeof o === 'object' ? String(o.host || o.path || '') : String(args[1] ?? '');",
+          '  appendFileSync(process.env.E2E_NET_LOG, host + "\\n");',
+          "  if (host.includes('googleapis.com')) throw new Error('Forbidden googleapis.com connection: ' + host);",
+          '  return orig.apply(this, args);',
+          '};',
+          '',
+        ].join('\n')
+      );
+
+      const http = await import('node:http');
+      const pushes: any[] = [];
+      const fqd = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          if (req.url === '/api/local/quota') pushes.push(JSON.parse(body));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+        });
+      });
+      await new Promise<void>((r) => fqd.listen(0, '127.0.0.1', () => r()));
+      const port = (fqd.address() as any).port;
+      try {
+        const { execFile } = await import('node:child_process');
+        await new Promise<void>((resolveRun, rejectRun) => {
+          execFile(
+            process.execPath,
+            ['--import', preload, join(process.cwd(), 'scripts', 'linux-quota-reporter.mjs'), '--provider', 'antigravity', '--force'],
+            {
+              env: {
+                PATH: process.env.PATH,
+                HOME: e2eHome,
+                FM_AGY_STATE_DIR: e2eState,
+                FM_AGY_PACING_SEC: '0',
+                FQD_AGY_BIN: fakeAgy,
+                FQD_URL: `http://127.0.0.1:${port}`,
+                LOCAL_INGEST_TOKEN: 'test-token',
+                E2E_NET_LOG: netLog,
+              },
+              timeout: 30_000,
+            },
+            (err) => (err ? rejectRun(err) : resolveRun())
+          );
+        });
+      } finally {
+        await new Promise<void>((r) => fqd.close(() => r()));
+      }
+      const hosts = readFileSync(netLog, 'utf8').split('\n').filter(Boolean);
+      assert.ok(hosts.includes('127.0.0.1'), `Expected the FQD push connection to be observed, got ${JSON.stringify(hosts)}`);
+      assert.ok(!hosts.some((h) => h.includes('googleapis.com')), `No googleapis.com connection allowed, got ${JSON.stringify(hosts)}`);
+      assert.equal(pushes.length, 1);
+      assert.equal(pushes[0].provider, 'antigravity');
+      assert.equal(pushes[0].status, 'ok');
+      assert.deepEqual(
+        pushes[0].buckets.map((b: any) => [b.id, b.remainingPct]),
+        [
+          ['gemini_weekly', 9],
+          ['3p_5h', 85],
+        ]
+      );
+    }
 
     // 13. Subprocess recursion guard check
     const out = execFileSync(process.execPath, [join(process.cwd(), 'scripts', 'linux-quota-reporter.mjs'), '--provider', 'antigravity'], {

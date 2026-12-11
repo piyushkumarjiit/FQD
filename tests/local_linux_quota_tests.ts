@@ -460,6 +460,25 @@ async function run() {
     const recIdle = recommendQuotaAccount(qv, { source: 'local_linux' }, nowMs);
     assert.equal(recIdle.candidates.length, 1, 'Idle account with stale 5h window remains recommendable');
 
+    // A stale (unknown) 5h window neither excludes the account as exhausted nor drives its effective remaining
+    const staleExhaustedAcc = {
+      ...stale5hAcc,
+      latestSnapshot: {
+        ...stale5hAcc.latestSnapshot,
+        buckets: [
+          stale5hAcc.latestSnapshot.buckets[0],
+          { ...stale5hAcc.latestSnapshot.buckets[1], utilizationPercent: 100, remainingPercent: 0, isExhausted: true, severity: 'critical' as const },
+        ],
+      },
+    };
+    const qvStaleEx = buildQuotaView([staleExhaustedAcc], undefined, nowMs);
+    const w5hEx = qvStaleEx.accounts[0].windows.find((w) => w.id === 'gemini_5h')!;
+    assert.equal(w5hEx.stale, true);
+    assert.equal(w5hEx.exhausted, false);
+    assert.equal(qvStaleEx.accounts[0].effectiveRemainingPct, 80);
+    const recStaleEx = recommendQuotaAccount(qvStaleEx, { source: 'local_linux' }, nowMs);
+    assert.equal(recStaleEx.candidates.length, 1, 'Unknown 5h reading must not exclude the account as exhausted');
+
     // Reset-elapsed projection wins over >5h age rule
     const resetElapsedAcc = {
       ...stale5hAcc,

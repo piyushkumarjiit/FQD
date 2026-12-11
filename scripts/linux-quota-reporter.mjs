@@ -297,6 +297,12 @@ function openLockFileNoCreateFirst(lockFile) {
   }
 }
 
+function markLocalFailure(err) {
+  const e = err instanceof Error ? err : new Error(String(err));
+  e.localFailure = true;
+  return e;
+}
+
 async function withAgyLiveLock(linuxUser, fn, opts = {}) {
   const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
   const pacingSec = opts.pacingSec ?? AGY_PACING_SEC;
@@ -310,7 +316,12 @@ async function withAgyLiveLock(linuxUser, fn, opts = {}) {
 
   const lockFile = join(stateDir, 'live-query.lock');
   const lastFile = join(stateDir, 'last-live-query');
-  const lockFd = openLockFileNoCreateFirst(lockFile);
+  let lockFd;
+  try {
+    lockFd = openLockFileNoCreateFirst(lockFile);
+  } catch (err) {
+    throw markLocalFailure(err);
+  }
 
   const holder = spawn(
     'flock',
@@ -363,6 +374,8 @@ async function withAgyLiveLock(linuxUser, fn, opts = {}) {
       holder.stdout?.on('data', onData);
       holder.once('exit', onExit);
       holder.once('error', onErr);
+    }).catch((err) => {
+      throw markLocalFailure(err);
     });
 
     let lastTs = '';
@@ -1135,13 +1148,16 @@ function parseAgyModelsOutput(rawOutput) {
 
 function classifyAgyCliError(msg) {
   const text = String(msg || '').trim();
-  if (/429|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
+  if (/\b429\b|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
     return { status: 'rate_limited', httpCode: 429 };
   }
-  if (/403|permission|forbidden|terms of service|suspended|disabled/i.test(text)) {
+  if (
+    /PERMISSION_DENIED/.test(text) ||
+    /\b403\b|forbidden|terms of service|suspended|account (?:has been |is |was )?disabled/i.test(text)
+  ) {
     return { status: 'quarantined', httpCode: 403 };
   }
-  if (/401|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
+  if (/\b401\b|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
     return { status: 'reauth_required', httpCode: 401 };
   }
   return { status: 'error', httpCode: 500 };
@@ -1212,6 +1228,7 @@ function execAgyCli(args, opts = {}) {
           const wrapped = new Error(detail || `agy ${args.join(' ')} failed`);
           wrapped.code = err.code;
           wrapped.killed = err.killed;
+          if (typeof err.code === 'string') wrapped.localFailure = true;
           return rejectPromise(wrapped);
         }
         resolvePromise({ stdout: stdout || '', stderr: stderr || '' });
@@ -1293,6 +1310,10 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
     rawUsage = stdout;
   } catch (err) {
     const msg = err?.message || String(err);
+    if (err?.localFailure) {
+      logError(`antigravity: agy -p /usage skipped (local failure): ${msg}`);
+      return null;
+    }
     const { status, httpCode } = classifyAgyCliError(msg);
     const mapped = recordUpstreamError(state, httpCode, msg, null, idInfo.credMtime, idInfo.idKey);
     logError(`antigravity: agy -p /usage failed (${mapped}): ${msg}`);

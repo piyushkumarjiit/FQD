@@ -385,23 +385,33 @@ export function buildQuotaView(
       status = 'paused';
     }
 
+    const resetProjectedAt = (idx: number): boolean => {
+      const origBucket = snapshot?.buckets?.[idx];
+      const origResetMs = origBucket?.resetsAt ? new Date(origBucket.resetsAt).getTime() : NaN;
+      return !Number.isNaN(origResetMs) && origResetMs <= t;
+    };
+    const isStale5h = (b: QuotaBucket, idx: number): boolean =>
+      b.windowType === 'session_5h' && ageSeconds > 18000 && !b.resetsAt && !resetProjectedAt(idx);
+    const ringSnapshot =
+      projectedSnapshot && projectedSnapshot.buckets?.some(isStale5h)
+        ? { ...projectedSnapshot, buckets: projectedSnapshot.buckets.filter((b, idx) => !isStale5h(b, idx)) }
+        : projectedSnapshot;
+
     // Headroom calculation using §4.2 headroom function
     const history = ctx?.getHistory ? ctx.getHistory(acc.id) : [];
     let headroomScore: number | null = null;
-    if (projectedSnapshot && status === 'ok' && !stale) {
-      headroomScore = headroom(projectedSnapshot, history, t);
+    if (ringSnapshot && status === 'ok' && !stale) {
+      headroomScore = headroom(ringSnapshot, history, t);
     }
 
     // Effective remaining from dualRingData
-    const dualRing = dualRingData(projectedSnapshot);
+    const dualRing = dualRingData(ringSnapshot);
     const effectiveRemainingPct = dualRing.effectiveRemaining;
 
     // Windows
     const seenWindowIds = new Set<string>();
     const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b, idx) => {
-      const origBucket = snapshot?.buckets?.[idx];
-      const origResetMs = origBucket?.resetsAt ? new Date(origBucket.resetsAt).getTime() : NaN;
-      const resetProjected = !Number.isNaN(origResetMs) && origResetMs <= t;
+      const resetProjected = resetProjectedAt(idx);
 
       let remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
       let usedPct =
@@ -411,13 +421,14 @@ export function buildQuotaView(
           ? 100 - remainingPct
           : null;
       let severity: string = b.severity;
-      let windowStale = false;
+      let exhausted = b.isExhausted;
+      const windowStale = isStale5h(b, idx);
 
-      if (b.windowType === 'session_5h' && ageSeconds > 18000 && !b.resetsAt && !resetProjected) {
+      if (windowStale) {
         usedPct = null;
         remainingPct = null;
         severity = 'unavailable';
-        windowStale = true;
+        exhausted = false;
       }
 
       let resetInSec: number | null = resetProjected ? 0 : null;
@@ -474,7 +485,7 @@ export function buildQuotaView(
         resetInSec,
         burnPctPerHour,
         exhaustAt,
-        exhausted: b.isExhausted,
+        exhausted,
         severity,
         ...(windowStale ? { stale: true } : {}),
         ...(reason ? { reason } : {}),
@@ -615,13 +626,7 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
       a.source === 'local_linux' || view.intervalSec <= 0 || isIdleSkipped
         ? a.stale
         : a.stale || ageSeconds > 3 * view.intervalSec;
-    const windows = a.windows.map((w) => {
-      if (w.type === 'session_5h' && ageSeconds > 18000 && !w.resetsAt && w.resetInSec !== 0 && !w.stale) {
-        return { ...w, usedPct: null, remainingPct: null, severity: 'unavailable', stale: true };
-      }
-      return w;
-    });
-    return { ...a, ageSeconds, stale, windows };
+    return { ...a, ageSeconds, stale };
   });
 
   if (query?.provider && query.provider.length > 0) {
@@ -787,6 +792,9 @@ export class QuotaCache {
       (a) =>
         (a.hold?.expiresAt && Date.parse(a.hold.expiresAt) <= t) ||
         (a.advisoryCooldown?.until && Date.parse(a.advisoryCooldown.until) <= t) ||
+        (a.fetchedAt &&
+          Math.round((t - Date.parse(a.fetchedAt)) / 1000) > 18000 &&
+          a.windows.some((w) => w.type === 'session_5h' && !w.stale && !w.resetsAt && w.resetInSec !== 0)) ||
         (a.source === 'local_linux' &&
           (a.windows.some(
             (w) =>
