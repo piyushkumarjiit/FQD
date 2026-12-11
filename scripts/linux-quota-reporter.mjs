@@ -264,10 +264,14 @@ function acquireLock(provider) {
 function writeInPlace(filePath, content) {
   let fd;
   try {
-    fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_TRUNC);
+    fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o666);
+      fd = openSync(
+        filePath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
+        0o666
+      );
       try {
         fchmodSync(fd, 0o666);
       } catch {}
@@ -284,10 +288,10 @@ function writeInPlace(filePath, content) {
 
 function openLockFileNoCreateFirst(lockFile) {
   try {
-    return openSync(lockFile, fsConstants.O_RDWR);
+    return openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_NOFOLLOW);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      const fd = openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o666);
+      const fd = openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o666);
       try {
         fchmodSync(fd, 0o666);
       } catch {}

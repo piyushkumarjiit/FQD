@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -135,6 +135,19 @@ async function run() {
     assert.ok(sleptMs >= 45_000 && sleptMs <= 60_000, `Expected ~50s pacing sleep, got ${sleptMs}`);
     const lastLine = readFileSync(join(stateDir, 'last-live-query'), 'utf8').trim();
     assert.ok(lastLine.endsWith('\tpiyushk'));
+
+    // 9b. Shared (world-writable) state dir: a planted symlink at the lock path
+    // must not be followed, so another local user cannot redirect our writes.
+    const symDir = join(tmpHome, 'pool-state-symlink');
+    mkdirSync(symDir, { recursive: true });
+    const victim = join(tmpHome, 'victim.txt');
+    writeFileSync(victim, 'untouched');
+    symlinkSync(victim, join(symDir, 'live-query.lock'));
+    await assert.rejects(
+      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: symDir, pacingSec: 0, waitSec: 1 }),
+      (err: any) => err?.localFailure === true && err?.code === 'ELOOP'
+    );
+    assert.equal(readFileSync(victim, 'utf8'), 'untouched');
 
     // 10. No googleapis.com fetch + pool state.json / models.json dedupe + agy CLI fixture execution
     const origFetch = globalThis.fetch;
