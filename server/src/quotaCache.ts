@@ -61,6 +61,8 @@ export interface QuotaWindowItem {
   exhaustAt: string | null;
   exhausted: boolean;
   severity: string;
+  stale?: boolean;
+  reason?: string;
 }
 
 export interface QuotaCpaAccountInfo {
@@ -262,6 +264,9 @@ export function canonicalWindowName(bucket: QuotaBucket, provider: string): stri
       bucket.details?.family ||
       (bucket.id.toLowerCase().startsWith('3p') ? '3p' : 'gemini')
     ).toLowerCase();
+    if (family === 'other' && bucket.id.toLowerCase().startsWith('other_')) {
+      return bucket.id;
+    }
     if (bucket.id.includes('5h') || bucket.windowType === 'session_5h') return `${family}_5h`;
     if (bucket.id.includes('weekly') || bucket.windowType === 'weekly_7d') return `${family}_weekly`;
     return `${family}_quota`;
@@ -380,29 +385,53 @@ export function buildQuotaView(
       status = 'paused';
     }
 
+    const resetProjectedAt = (idx: number): boolean => {
+      const origBucket = snapshot?.buckets?.[idx];
+      const origResetMs = origBucket?.resetsAt ? new Date(origBucket.resetsAt).getTime() : NaN;
+      return !Number.isNaN(origResetMs) && origResetMs <= t;
+    };
+    const isStale5h = (b: QuotaBucket, idx: number): boolean =>
+      b.windowType === 'session_5h' && ageSeconds > 18000 && !b.resetsAt && !resetProjectedAt(idx);
+    const ringSnapshot =
+      projectedSnapshot && projectedSnapshot.buckets?.some(isStale5h)
+        ? { ...projectedSnapshot, buckets: projectedSnapshot.buckets.filter((b, idx) => !isStale5h(b, idx)) }
+        : projectedSnapshot;
+
     // Headroom calculation using §4.2 headroom function
     const history = ctx?.getHistory ? ctx.getHistory(acc.id) : [];
     let headroomScore: number | null = null;
-    if (projectedSnapshot && status === 'ok' && !stale) {
-      headroomScore = headroom(projectedSnapshot, history, t);
+    if (ringSnapshot && status === 'ok' && !stale) {
+      headroomScore = headroom(ringSnapshot, history, t);
     }
 
     // Effective remaining from dualRingData
-    const dualRing = dualRingData(projectedSnapshot);
+    const dualRing = dualRingData(ringSnapshot);
     const effectiveRemainingPct = dualRing.effectiveRemaining;
 
     // Windows
     const seenWindowIds = new Set<string>();
-    const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b) => {
-      const remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
-      const usedPct =
+    const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b, idx) => {
+      const resetProjected = resetProjectedAt(idx);
+
+      let remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
+      let usedPct =
         b.utilizationPercent !== undefined && b.utilizationPercent !== null
           ? b.utilizationPercent
           : remainingPct !== null
           ? 100 - remainingPct
           : null;
+      let severity: string = b.severity;
+      let exhausted = b.isExhausted;
+      const windowStale = isStale5h(b, idx);
 
-      let resetInSec: number | null = null;
+      if (windowStale) {
+        usedPct = null;
+        remainingPct = null;
+        severity = 'unavailable';
+        exhausted = false;
+      }
+
+      let resetInSec: number | null = resetProjected ? 0 : null;
       if (b.resetsAt) {
         const resetMs = new Date(b.resetsAt).getTime();
         if (!Number.isNaN(resetMs)) {
@@ -446,6 +475,7 @@ export function buildQuotaView(
       }
       seenWindowIds.add(winId);
 
+      const reason = typeof b.details?.reason === 'string' && b.details.reason ? b.details.reason : undefined;
       return {
         id: winId,
         type: b.windowType,
@@ -455,8 +485,10 @@ export function buildQuotaView(
         resetInSec,
         burnPctPerHour,
         exhaustAt,
-        exhausted: b.isExhausted,
-        severity: b.severity,
+        exhausted,
+        severity,
+        ...(windowStale ? { stale: true } : {}),
+        ...(reason ? { reason } : {}),
       };
     });
 
@@ -543,6 +575,13 @@ export function matchModelWindows(account: QuotaAccountItem, model: string): Quo
   const isOpenAi = /gpt|codex|\bo[1-9]\b/.test(short);
 
   if (prov === 'antigravity') {
+    if (account.availableModels && account.availableModels.length > 0) {
+      const hasModel = account.availableModels.some((am) => {
+        const id = am.id.toLowerCase();
+        return id === m || id === short;
+      });
+      if (!hasModel) return null;
+    }
     if (isGemini) {
       const w = account.windows.filter((x) => x.id.startsWith('gemini_'));
       return w.length ? w : null;
@@ -753,6 +792,9 @@ export class QuotaCache {
       (a) =>
         (a.hold?.expiresAt && Date.parse(a.hold.expiresAt) <= t) ||
         (a.advisoryCooldown?.until && Date.parse(a.advisoryCooldown.until) <= t) ||
+        (a.fetchedAt &&
+          Math.round((t - Date.parse(a.fetchedAt)) / 1000) > 18000 &&
+          a.windows.some((w) => w.type === 'session_5h' && !w.stale && !w.resetsAt && w.resetInSec !== 0)) ||
         (a.source === 'local_linux' &&
           (a.windows.some(
             (w) =>

@@ -35,6 +35,7 @@ The reporter is **fail-open** and **ban-safe**:
 - Runs detached from CLI hooks so terminals never block.
 - Uses an atomic lock + pre-fetch state file (`~/.cache/fqd-state-<provider>.json`) with 300s ±20% network debounce (60s for local Codex JSONL).
 - Caches Gemini `loadCodeAssist` metadata for 12h, reads only the last 256 KB of Codex `rollout-*.jsonl`, skips expired local tokens, and halts on `401`/`403` until credential `mtime` changes.
+- Reads Antigravity quota only through the `agy` CLI (`agy -p /usage`, plus `agy models` cached for 24h), never by calling Google APIs directly. Each live `agy` call holds the shared `live-query.lock` in `$FM_AGY_STATE_DIR` (default `/tmp/fm-agy-pool`) and is paced `$FM_AGY_PACING_SEC` (default 60s) after another Linux user's query. If `fm-agy-pool.sh` already checked the user within the debounce window, the reporter reuses that state and does not run `agy -p /usage` again.
 
 ## 3. Optional Credential & Older-Gemini Watchers (`systemd --user`)
 

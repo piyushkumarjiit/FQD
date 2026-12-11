@@ -66,7 +66,7 @@ export interface AvailableModelInfo {
   id: string;
   displayName: string;
   family: string;
-  remainingPct: number;
+  remainingPct: number | null;
   resetsAt: string | null;
 }
 
