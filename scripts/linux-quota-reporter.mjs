@@ -853,7 +853,6 @@ function normalizeAgyBuckets(data) {
     const suffix = is5h ? '5h' : isWeekly ? 'weekly' : 'quota';
     const id = `${family}_${suffix}`;
     if (seen.has(id)) return;
-    seen.add(id);
 
     const resetTime = raw.resetTime || raw.reset_time || null;
     let remFrac =
@@ -865,6 +864,7 @@ function normalizeAgyBuckets(data) {
     // Proto3 zero-omission: absent remainingFraction with resetTime present => 0% remaining (100% used)
     if (remFrac === null && resetTime) remFrac = 0;
     if (remFrac === null) return;
+    seen.add(id);
     const usedPct = Math.max(0, Math.min(100, Math.round((1 - remFrac) * 10000) / 100));
     buckets.push({ id, label: `${family} ${suffix}`, family, windowType, usedPct, resetsAt: resetTime });
   };
@@ -941,6 +941,12 @@ async function extractCloudCode(provider, idInfo, state, signal) {
   }
   clearUpstreamErrors(state);
   const quotaData = await quotaResp.json();
+  try {
+    writeAtomic(
+      join(CACHE_DIR, `fqd-last-quota-raw-${provider}.json`),
+      JSON.stringify({ fetchedAt: new Date().toISOString(), data: quotaData }, null, 2)
+    );
+  } catch {}
   const buckets = isAgy ? normalizeAgyBuckets(quotaData) : [];
   if (!isAgy) {
     const seen = new Set();
@@ -948,10 +954,10 @@ async function extractCloudCode(provider, idInfo, state, signal) {
       const modelId = String(b?.modelId || b?.bucketId || 'gemini').trim();
       const id = modelId.replace(/[^a-zA-Z0-9_.-]/g, '_');
       if (seen.has(id)) continue;
-      seen.add(id);
       let remFrac = typeof b?.remainingFraction === 'number' ? b.remainingFraction : null;
       if (remFrac === null && b?.resetTime) remFrac = 0;
       if (remFrac === null) continue;
+      seen.add(id);
       buckets.push({
         id,
         label: modelId,
