@@ -61,6 +61,8 @@ export interface QuotaWindowItem {
   exhaustAt: string | null;
   exhausted: boolean;
   severity: string;
+  stale?: boolean;
+  reason?: string;
 }
 
 export interface QuotaCpaAccountInfo {
@@ -262,6 +264,9 @@ export function canonicalWindowName(bucket: QuotaBucket, provider: string): stri
       bucket.details?.family ||
       (bucket.id.toLowerCase().startsWith('3p') ? '3p' : 'gemini')
     ).toLowerCase();
+    if (family === 'other' && bucket.id.toLowerCase().startsWith('other_')) {
+      return bucket.id;
+    }
     if (bucket.id.includes('5h') || bucket.windowType === 'session_5h') return `${family}_5h`;
     if (bucket.id.includes('weekly') || bucket.windowType === 'weekly_7d') return `${family}_weekly`;
     return `${family}_quota`;
@@ -393,16 +398,29 @@ export function buildQuotaView(
 
     // Windows
     const seenWindowIds = new Set<string>();
-    const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b) => {
-      const remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
-      const usedPct =
+    const windows: QuotaWindowItem[] = (projectedSnapshot?.buckets || []).map((b, idx) => {
+      const origBucket = snapshot?.buckets?.[idx];
+      const origResetMs = origBucket?.resetsAt ? new Date(origBucket.resetsAt).getTime() : NaN;
+      const resetProjected = !Number.isNaN(origResetMs) && origResetMs <= t;
+
+      let remainingPct = b.remainingPercent !== undefined ? b.remainingPercent : null;
+      let usedPct =
         b.utilizationPercent !== undefined && b.utilizationPercent !== null
           ? b.utilizationPercent
           : remainingPct !== null
           ? 100 - remainingPct
           : null;
+      let severity: string = b.severity;
+      let windowStale = false;
 
-      let resetInSec: number | null = null;
+      if (b.windowType === 'session_5h' && ageSeconds > 18000 && !b.resetsAt && !resetProjected) {
+        usedPct = null;
+        remainingPct = null;
+        severity = 'unavailable';
+        windowStale = true;
+      }
+
+      let resetInSec: number | null = resetProjected ? 0 : null;
       if (b.resetsAt) {
         const resetMs = new Date(b.resetsAt).getTime();
         if (!Number.isNaN(resetMs)) {
@@ -446,6 +464,7 @@ export function buildQuotaView(
       }
       seenWindowIds.add(winId);
 
+      const reason = typeof b.details?.reason === 'string' && b.details.reason ? b.details.reason : undefined;
       return {
         id: winId,
         type: b.windowType,
@@ -456,7 +475,9 @@ export function buildQuotaView(
         burnPctPerHour,
         exhaustAt,
         exhausted: b.isExhausted,
-        severity: b.severity,
+        severity,
+        ...(windowStale ? { stale: true } : {}),
+        ...(reason ? { reason } : {}),
       };
     });
 
@@ -543,6 +564,13 @@ export function matchModelWindows(account: QuotaAccountItem, model: string): Quo
   const isOpenAi = /gpt|codex|\bo[1-9]\b/.test(short);
 
   if (prov === 'antigravity') {
+    if (account.availableModels && account.availableModels.length > 0) {
+      const hasModel = account.availableModels.some((am) => {
+        const id = am.id.toLowerCase();
+        return id === m || id === short;
+      });
+      if (!hasModel) return null;
+    }
     if (isGemini) {
       const w = account.windows.filter((x) => x.id.startsWith('gemini_'));
       return w.length ? w : null;
@@ -587,7 +615,13 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
       a.source === 'local_linux' || view.intervalSec <= 0 || isIdleSkipped
         ? a.stale
         : a.stale || ageSeconds > 3 * view.intervalSec;
-    return { ...a, ageSeconds, stale };
+    const windows = a.windows.map((w) => {
+      if (w.type === 'session_5h' && ageSeconds > 18000 && !w.resetsAt && w.resetInSec !== 0 && !w.stale) {
+        return { ...w, usedPct: null, remainingPct: null, severity: 'unavailable', stale: true };
+      }
+      return w;
+    });
+    return { ...a, ageSeconds, stale, windows };
   });
 
   if (query?.provider && query.provider.length > 0) {

@@ -6,12 +6,14 @@
  * Supports: claude, codex, gemini, antigravity (agy)
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
+  fchmodSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -22,12 +24,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { spawn } from 'node:child_process';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { homedir, hostname, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as tls from 'node:tls';
+import { pathToFileURL } from 'node:url';
 
 const HOME = homedir();
 const CACHE_DIR = join(HOME, '.cache');
@@ -37,6 +39,14 @@ const NET_DEBOUNCE_SEC = Number(process.env.FQD_NET_DEBOUNCE_SEC ?? 300);
 const LOCAL_DEBOUNCE_SEC = Number(process.env.FQD_LOCAL_DEBOUNCE_SEC ?? 60);
 const PAUSED_CHECK_TTL_MS = 15 * 60 * 1000;
 const PROFILE_TTL_MS = 12 * 3600 * 1000;
+const AGY_BIN = process.env.FQD_AGY_BIN || 'agy';
+const FM_AGY_STATE_DIR = process.env.FM_AGY_STATE_DIR || '/tmp/fm-agy-pool';
+const AGY_LIVE_TIMEOUT_MS =
+  Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) ||
+  (Number(process.env.FM_AGY_LIVE_TIMEOUT) > 0 ? Number(process.env.FM_AGY_LIVE_TIMEOUT) * 1000 : 30_000);
+const AGY_PACING_SEC = Number(process.env.FM_AGY_PACING_SEC ?? 60);
+const AGY_LOCK_WAIT_SEC = Number(process.env.FQD_AGY_LOCK_WAIT_SEC ?? 75);
+const AGY_MODELS_TTL_MS = 24 * 3600 * 1000;
 
 const MODEL_PRICING_PER_1M = [
   [/opus/i, { input: 15, output: 75, cacheRead: 1.5 }],
@@ -222,6 +232,7 @@ function acquireLock(provider) {
   mkdirSync(CACHE_DIR, { recursive: true });
   const lp = lockPath(provider);
   const pidStr = String(process.pid);
+  const staleMs = provider === 'antigravity' ? 180_000 : 30_000;
   try {
     const fd = openSync(lp, 'wx');
     writeFileSync(fd, pidStr, 'utf8');
@@ -234,7 +245,7 @@ function acquireLock(provider) {
   } catch {
     try {
       const st = statSync(lp);
-      if (Date.now() - st.mtimeMs > 30_000) {
+      if (Date.now() - st.mtimeMs > staleMs) {
         unlinkSync(lp);
         const fd = openSync(lp, 'wx');
         writeFileSync(fd, pidStr, 'utf8');
@@ -247,6 +258,159 @@ function acquireLock(provider) {
       }
     } catch {}
     return null;
+  }
+}
+
+function writeInPlace(filePath, content) {
+  let fd;
+  try {
+    fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_TRUNC);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o666);
+      try {
+        fchmodSync(fd, 0o666);
+      } catch {}
+    } else {
+      throw err;
+    }
+  }
+  try {
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function openLockFileNoCreateFirst(lockFile) {
+  try {
+    return openSync(lockFile, fsConstants.O_RDWR);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      const fd = openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o666);
+      try {
+        fchmodSync(fd, 0o666);
+      } catch {}
+      return fd;
+    }
+    throw err;
+  }
+}
+
+async function withAgyLiveLock(linuxUser, fn, opts = {}) {
+  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  const pacingSec = opts.pacingSec ?? AGY_PACING_SEC;
+  const waitSec = opts.waitSec ?? AGY_LOCK_WAIT_SEC;
+  const nowSecFn = opts.nowSecFn || (() => Math.floor(Date.now() / 1000));
+  const sleepFn = opts.sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+  try {
+    mkdirSync(stateDir, { recursive: true });
+  } catch {}
+
+  const lockFile = join(stateDir, 'live-query.lock');
+  const lastFile = join(stateDir, 'last-live-query');
+  const lockFd = openLockFileNoCreateFirst(lockFile);
+
+  const holder = spawn(
+    'flock',
+    [
+      '-x',
+      '-w',
+      String(waitSec),
+      '/dev/fd/3',
+      process.execPath,
+      '-e',
+      'process.stdout.write("1\\n"); process.stdin.resume(); process.stdin.on("end", () => process.exit(0));',
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe', lockFd] }
+  );
+
+  let stderrBuf = '';
+  holder.stderr?.on('data', (chunk) => {
+    if (stderrBuf.length < 1024) stderrBuf += chunk.toString('utf8');
+  });
+
+  try {
+    await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const onData = (chunk) => {
+        if (!settled && chunk.toString('utf8').includes('1')) {
+          settled = true;
+          cleanup();
+          resolvePromise();
+        }
+      };
+      const onExit = (code) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          rejectPromise(new Error(`flock failed (exit ${code}): ${stderrBuf.trim() || 'lock timeout'}`));
+        }
+      };
+      const onErr = (err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          rejectPromise(err);
+        }
+      };
+      const cleanup = () => {
+        holder.stdout?.off('data', onData);
+        holder.off('exit', onExit);
+        holder.off('error', onErr);
+      };
+      holder.stdout?.on('data', onData);
+      holder.once('exit', onExit);
+      holder.once('error', onErr);
+    });
+
+    let lastTs = '';
+    let lastUser = '';
+    try {
+      const raw = readFileSync(lastFile, 'utf8').trim();
+      const tabIdx = raw.indexOf('\t');
+      if (tabIdx >= 0) {
+        lastTs = raw.slice(0, tabIdx).trim();
+        lastUser = raw.slice(tabIdx + 1).trim();
+      }
+    } catch {}
+
+    if (lastUser && lastUser !== linuxUser && pacingSec > 0 && /^\d+$/.test(lastTs)) {
+      const elapsed = nowSecFn() - Number(lastTs);
+      if (elapsed >= 0 && elapsed < pacingSec) {
+        await sleepFn((pacingSec - elapsed) * 1000);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        writeInPlace(lastFile, `${nowSecFn()}\t${linuxUser}\n`);
+      } catch (err) {
+        logError(`Failed to update ${lastFile}: ${err?.message || err}`);
+      }
+    }
+  } finally {
+    try {
+      holder.stdin?.end();
+    } catch {}
+    await new Promise((resolvePromise) => {
+      const timer = setTimeout(() => {
+        try {
+          holder.kill('SIGKILL');
+        } catch {}
+        resolvePromise();
+      }, 1000);
+      holder.once('exit', () => {
+        clearTimeout(timer);
+        resolvePromise();
+      });
+    });
+    try {
+      closeSync(lockFd);
+    } catch {}
   }
 }
 
@@ -644,32 +808,75 @@ function collectLocalUsage(provider, state, hookCtx) {
 
 /* ---------------- Credential Inspection & Provider Quota Extractors ---------------- */
 
-function getAgyVersion() {
-  const cacheFile = join(CACHE_DIR, 'fqd-agy-version.json');
+function agyChildEnv(homeDir = HOME) {
+  return {
+    HOME: homeDir,
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    LANG: process.env.LANG || 'C.UTF-8',
+    FQD_REPORTER_NO_RECURSE: '1',
+  };
+}
+
+function resolveAgyBinary(bin = AGY_BIN) {
+  if (bin.includes('/')) return bin;
+  for (const dir of (process.env.PATH || '/usr/local/bin:/usr/bin:/bin').split(':')) {
+    if (!dir) continue;
+    const candidate = join(dir, bin);
+    if (existsSync(candidate)) return candidate;
+  }
+  return bin;
+}
+
+function getAgyVersion(opts = {}) {
+  const cacheDir = opts.cacheDir || CACHE_DIR;
+  const agyBin = opts.agyBin || AGY_BIN;
+  const cacheFile = join(cacheDir, 'fqd-agy-version.json');
+  const resolvedBin = resolveAgyBinary(agyBin);
+  let binStat = null;
+  try {
+    const st = statSync(resolvedBin);
+    binStat = { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {}
+
   const cached = readJsonSafe(cacheFile);
-  if (cached?.version && Date.now() - (cached.fetchedAt || 0) < 24 * 3600 * 1000) {
+  const statMatches = !binStat || (cached?.mtimeMs === binStat.mtimeMs && cached?.size === binStat.size);
+  if (cached?.version && statMatches && Date.now() - (cached.fetchedAt || 0) < 24 * 3600 * 1000) {
     return cached.version;
   }
   try {
-    const out = execFileSync('agy', ['--version'], { timeout: 1500, encoding: 'utf8' }).trim();
+    const out = execFileSync(agyBin, ['--version'], {
+      timeout: 1500,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: agyChildEnv(opts.homeDir || HOME),
+      cwd: opts.homeDir || HOME,
+    }).trim();
     const ver = out.split(/\s+/)[0] || '1.5.14';
-    writeAtomic(cacheFile, JSON.stringify({ version: ver, fetchedAt: Date.now() }));
+    writeAtomic(
+      cacheFile,
+      JSON.stringify({
+        version: ver,
+        ...(binStat ? { mtimeMs: binStat.mtimeMs, size: binStat.size } : {}),
+        fetchedAt: Date.now(),
+      })
+    );
     return ver;
   } catch {
-    return '1.5.14';
+    return cached?.version || '1.5.14';
   }
 }
 
-function inspectLocalIdentity(provider) {
+function inspectLocalIdentity(provider, opts = {}) {
+  const homeDir = opts.homeDir || HOME;
   if (provider === 'antigravity') {
-    const file = join(HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    const file = join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
     const mtime = fileMtimeMs(file);
     const data = mtime ? readJsonSafe(file) : null;
     const tok = data?.token;
-    const accessToken = tok?.access_token;
+    const hasAuth = Boolean(tok?.access_token || tok?.refresh_token);
     const email = data?.id_token_email || undefined;
     const idKey = identityHash(email, tok?.refresh_token);
-    return { credFile: file, credMtime: mtime, loggedOut: !accessToken, accessToken, expiry: tok?.expiry, authMethod: data?.auth_method || 'consumer', email, idKey };
+    return { credFile: file, credMtime: mtime, loggedOut: !hasAuth, email, idKey };
   }
   if (provider === 'claude') {
     const file = join(HOME, '.claude', '.credentials.json');
@@ -826,136 +1033,315 @@ async function extractCodex(idInfo, state, signal, force, allowNetworkFallback =
   return { status: 'ok', email: idInfo.email, plan: body?.plan_type || idInfo.plan, buckets };
 }
 
-function normalizeAgyBuckets(data) {
+function parseAgyUsageOutput(rawOutput) {
   const buckets = [];
   const seen = new Set();
-  const groups = Array.isArray(data?.groups)
-    ? data.groups
-    : Array.isArray(data?.response?.groups)
-      ? data.response.groups
-      : [];
+  const lines = String(rawOutput || '').replace(/\r/g, '').split('\n');
 
-  const pushBucket = (raw, groupName) => {
-    if (!raw || typeof raw !== 'object' || raw.disabled === true) return;
-    const rawId = String(raw.bucketId || raw.bucket_id || raw.modelId || raw.displayName || 'gemini').trim();
-    const label = String(raw.displayName || raw.display_name || raw.modelId || rawId).trim();
-    const text = `${groupName || ''} ${rawId} ${label}`.toLowerCase();
-    const family = text.includes('argon')
-      ? 'argon'
-      : text.includes('gemini')
-        ? 'gemini'
-        : text.includes('3p') || text.includes('claude') || text.includes('gpt') || text.includes('third')
-          ? '3p'
-          : 'other';
-    const is5h = /(^|[-_ ])(5h|5-hour|five[ _-]hour)/i.test(text) || /5h/i.test(String(raw.window || ''));
-    const isWeekly = /weekly|7d|7-day|week/i.test(text);
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+
+    const group = parts[0].trim();
+    const label = parts[1].trim();
+    const pctRaw = parts[2].trim();
+    const resetRaw = (parts[3] || '').trim();
+    if (!group || !label) continue;
+
+    const groupLower = group.toLowerCase();
+    let family = 'other';
+    let slug = '';
+    if (groupLower.includes('argon')) {
+      family = 'argon';
+    } else if (groupLower.includes('gemini')) {
+      family = 'gemini';
+    } else if (
+      groupLower.includes('3p') ||
+      groupLower.includes('claude') ||
+      groupLower.includes('gpt') ||
+      groupLower.includes('third')
+    ) {
+      family = '3p';
+    } else {
+      slug = groupLower.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'unknown';
+    }
+
+    const labelLower = label.toLowerCase();
+    const is5h = /(^|[-_ ])(5h|5-hour|five[ _-]*hour)/.test(labelLower);
+    const isWeekly = !is5h && /weekly|7d|7-day|week/.test(labelLower);
     const windowType = is5h ? 'session_5h' : isWeekly ? 'weekly_7d' : 'sliding_window';
     const suffix = is5h ? '5h' : isWeekly ? 'weekly' : 'quota';
-    const id = `${family}_${suffix}`;
-    if (seen.has(id)) return;
-
-    const resetTime = raw.resetTime || raw.reset_time || null;
-    let remFrac =
-      typeof raw.remainingFraction === 'number'
-        ? raw.remainingFraction
-        : typeof raw.remaining_fraction === 'number'
-          ? raw.remaining_fraction
-          : null;
-    // Proto3 zero-omission: absent remainingFraction with resetTime present => 0% remaining (100% used)
-    if (remFrac === null && resetTime) remFrac = 0;
-    if (remFrac === null) return;
+    const id = family === 'other' ? `other_${slug}_${suffix}` : `${family}_${suffix}`;
+    if (seen.has(id)) continue;
     seen.add(id);
-    const usedPct = Math.max(0, Math.min(100, Math.round((1 - remFrac) * 10000) / 100));
-    buckets.push({ id, label: `${family} ${suffix}`, family, windowType, usedPct, resetsAt: resetTime });
-  };
 
-  for (const g of groups) {
-    const gName = g?.displayName || g?.groupName || g?.name || '';
-    for (const b of Array.isArray(g?.buckets) ? g.buckets : []) pushBucket(b, gName);
+    let remainingPct = null;
+    let usedPct = null;
+    let reason;
+    const m = pctRaw.match(/^\s*(\d+(?:\.\d+)?)\s*%?\s*$/);
+    if (m) {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val >= 0 && val <= 100) {
+        remainingPct = Math.round(val * 100) / 100;
+        usedPct = Math.max(0, Math.min(100, Math.round((100 - val) * 100) / 100));
+      } else {
+        reason = pctRaw || 'quota info unavailable';
+      }
+    } else {
+      reason = pctRaw || 'quota info unavailable';
+    }
+
+    if (remainingPct === null) {
+      logError(`antigravity: unknown pct for ${id}: ${reason}`);
+    }
+
+    let resetsAt = null;
+    if (resetRaw) {
+      const parsed = Date.parse(resetRaw);
+      if (Number.isFinite(parsed)) resetsAt = new Date(parsed).toISOString();
+    }
+
+    buckets.push({
+      id,
+      label: `${family === 'other' ? slug : family} ${suffix}`,
+      family,
+      windowType,
+      usedPct,
+      remainingPct,
+      resetsAt,
+      ...(reason ? { reason } : {}),
+    });
   }
-  for (const b of Array.isArray(data?.buckets) ? data.buckets : []) pushBucket(b, '');
   return buckets;
 }
 
-function extractAgyModelsFromAvailableModels(data) {
-  const rawModels = data?.models && typeof data.models === 'object' ? Object.entries(data.models) : [];
-  const grouped = data?.groupedModels && typeof data.groupedModels === 'object' ? data.groupedModels : {};
-  const availableModels = [];
-  const seenNames = new Set();
-  let minGeminiRemFrac = null;
-  let minGeminiResetTime = null;
+function parseAgyModelsOutput(rawOutput) {
+  const models = [];
+  const seen = new Set();
+  const lines = String(rawOutput || '').replace(/\r/g, '').split('\n');
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const cols = line.split('\t');
+    const id = (cols.length >= 2 ? cols[0] : line).trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]+$/.test(id)) continue;
+    if (/^(error|warning|notice|fetching)$/i.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push(id);
+  }
+  return models;
+}
 
-  for (const [modelId, info] of rawModels) {
-    if (!info || typeof info !== 'object') continue;
-    const qi = info.quotaInfo;
-    if (!qi || typeof qi !== 'object') continue;
-    const resetTime = qi.resetTime || qi.reset_time || null;
-    let remFrac =
-      typeof qi.remainingFraction === 'number'
-        ? qi.remainingFraction
-        : typeof qi.remaining_fraction === 'number'
-          ? qi.remaining_fraction
-          : null;
-    if (remFrac === null && resetTime) remFrac = 0;
-    if (remFrac === null) continue;
+function classifyAgyCliError(msg) {
+  const text = String(msg || '').trim();
+  if (/429|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
+    return { status: 'rate_limited', httpCode: 429 };
+  }
+  if (/403|permission|forbidden|terms of service|suspended|disabled/i.test(text)) {
+    return { status: 'quarantined', httpCode: 403 };
+  }
+  if (/401|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
+    return { status: 'reauth_required', httpCode: 401 };
+  }
+  return { status: 'error', httpCode: 500 };
+}
 
-    if (/gemini/i.test(modelId)) {
-      if (minGeminiRemFrac === null || remFrac < minGeminiRemFrac) {
-        minGeminiRemFrac = remFrac;
-        minGeminiResetTime = resetTime;
-      }
-    }
+function readFreshPoolState(linuxUser, debounceSec, stateDir = FM_AGY_STATE_DIR, nowSec = Math.floor(Date.now() / 1000)) {
+  const stateFile = join(stateDir, `${linuxUser}.state.json`);
+  const data = readJsonSafe(stateFile);
+  const gem = data?.quota?.['Gemini Models'];
+  if (!gem || typeof gem.checked_at !== 'number') return null;
+  if (nowSec - gem.checked_at >= debounceSec) return null;
 
-    const rawDisplay = typeof info.displayName === 'string' ? info.displayName.trim() : '';
-    if (!rawDisplay) continue;
-    // Collapse thinking-level variants like "Claude Opus 5.5 (Low)" into base displayName if grouped
-    const baseName = rawDisplay.replace(/\s+\((Low|Medium|High)\)$/i, '').trim();
-    const baseId = modelId.replace(/-(low|medium|high)$/i, '');
-    const dedupKey = (grouped[baseId]?.displayName || baseName || modelId).toLowerCase();
-    if (seenNames.has(dedupKey)) continue;
-    seenNames.add(dedupKey);
-
-    const lower = `${modelId} ${rawDisplay}`.toLowerCase();
-    const family = lower.includes('argon')
-      ? 'argon'
-      : lower.includes('claude') || lower.includes('gpt') || lower.includes('3p')
-        ? '3p'
-        : lower.includes('gemini') || lower.includes('banana')
-          ? 'gemini'
-          : 'other';
-
-    availableModels.push({
-      id: grouped[baseId] ? baseId : modelId,
-      displayName: grouped[baseId]?.displayName || baseName || rawDisplay,
-      family,
-      remainingPct: Math.max(0, Math.min(100, Math.round(remFrac * 10000) / 100)),
-      resetsAt: resetTime,
+  const buckets = [];
+  const toIso = (raw) => {
+    if (!raw || typeof raw !== 'string') return null;
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  };
+  if (typeof gem.weekly_pct === 'number' && Number.isFinite(gem.weekly_pct) && gem.weekly_pct >= 0 && gem.weekly_pct <= 100) {
+    const remainingPct = Math.round(gem.weekly_pct * 100) / 100;
+    buckets.push({
+      id: 'gemini_weekly',
+      label: 'gemini weekly',
+      family: 'gemini',
+      windowType: 'weekly_7d',
+      usedPct: Math.max(0, Math.min(100, Math.round((100 - remainingPct) * 100) / 100)),
+      remainingPct,
+      resetsAt: toIso(gem.weekly_reset),
     });
   }
+  if (typeof gem.five_hour_pct === 'number' && Number.isFinite(gem.five_hour_pct) && gem.five_hour_pct >= 0 && gem.five_hour_pct <= 100) {
+    const remainingPct = Math.round(gem.five_hour_pct * 100) / 100;
+    buckets.push({
+      id: 'gemini_5h',
+      label: 'gemini 5h',
+      family: 'gemini',
+      windowType: 'session_5h',
+      usedPct: Math.max(0, Math.min(100, Math.round((100 - remainingPct) * 100) / 100)),
+      remainingPct,
+      resetsAt: toIso(gem.five_hour_reset),
+    });
+  }
+  if (buckets.length === 0) return null;
+  return { buckets, checkedAt: gem.checked_at };
+}
 
-  const geminiBucket =
-    minGeminiRemFrac === null
-      ? null
-      : {
-          id: 'gemini_quota',
-          label: 'gemini quota',
-          family: 'gemini',
-          windowType: 'sliding_window',
-          usedPct: Math.max(0, Math.min(100, Math.round((1 - minGeminiRemFrac) * 10000) / 100)),
-          resetsAt: minGeminiResetTime,
-        };
+function execAgyCli(args, opts = {}) {
+  if (typeof opts.execAgy === 'function') {
+    return opts.execAgy(args, opts);
+  }
+  const agyBin = opts.agyBin || AGY_BIN;
+  const homeDir = opts.homeDir || HOME;
+  const timeoutMs = opts.timeoutMs || AGY_LIVE_TIMEOUT_MS;
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      agyBin,
+      args,
+      {
+        cwd: homeDir,
+        env: agyChildEnv(homeDir),
+        timeout: timeoutMs,
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = [stderr, stdout, err.message].filter((s) => typeof s === 'string' && s.trim()).join(' | ');
+          const wrapped = new Error(detail || `agy ${args.join(' ')} failed`);
+          wrapped.code = err.code;
+          wrapped.killed = err.killed;
+          return rejectPromise(wrapped);
+        }
+        resolvePromise({ stdout: stdout || '', stderr: stderr || '' });
+      }
+    );
+  });
+}
 
-  return { availableModels, geminiBucket };
+async function getAgyModels(linuxUser, opts = {}) {
+  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  const cacheDir = opts.cacheDir || CACHE_DIR;
+  const nowMs = opts.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  const poolModelsFile = join(stateDir, `${linuxUser}.models.json`);
+  const poolModels = readJsonSafe(poolModelsFile);
+  if (
+    poolModels &&
+    typeof poolModels.fetched_at === 'number' &&
+    nowSec - poolModels.fetched_at < AGY_MODELS_TTL_MS / 1000 &&
+    Array.isArray(poolModels.models) &&
+    poolModels.models.length > 0
+  ) {
+    return poolModels.models;
+  }
+
+  const localCacheFile = join(cacheDir, 'fqd-agy-models.json');
+  const cached = readJsonSafe(localCacheFile);
+  if (
+    cached &&
+    typeof cached.fetchedAt === 'number' &&
+    nowMs - cached.fetchedAt < AGY_MODELS_TTL_MS &&
+    Array.isArray(cached.models) &&
+    cached.models.length > 0
+  ) {
+    return cached.models;
+  }
+
+  try {
+    const runModels = () => execAgyCli(['models'], opts);
+    const { stdout } = opts.withLock
+      ? await opts.withLock(linuxUser, runModels, opts)
+      : await withAgyLiveLock(linuxUser, runModels, opts);
+    const models = parseAgyModelsOutput(stdout);
+    if (models.length > 0) {
+      try {
+        writeAtomic(localCacheFile, JSON.stringify({ fetchedAt: nowMs, models }));
+      } catch {}
+      return models;
+    }
+  } catch (err) {
+    logError(`antigravity: agy models failed: ${err?.message || err}`);
+  }
+  return Array.isArray(cached?.models) ? cached.models : [];
+}
+
+async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts = {}) {
+  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  const cacheDir = opts.cacheDir || CACHE_DIR;
+  const lockFn = opts.withLock || withAgyLiveLock;
+
+  // Dedupe: if fm-agy-pool.sh already queried this user within the debounce window, ingest its state.json
+  const poolFresh = readFreshPoolState(linuxUser, debounceSec, stateDir);
+  if (poolFresh) {
+    clearUpstreamErrors(state);
+    const availableModels = await getAgyModels(linuxUser, opts);
+    return {
+      status: 'ok',
+      email: idInfo.email,
+      plan: '',
+      buckets: poolFresh.buckets,
+      availableModels,
+    };
+  }
+
+  let rawUsage = '';
+  try {
+    const { stdout } = await lockFn(linuxUser, () => execAgyCli(['-p', '/usage'], opts), opts);
+    rawUsage = stdout;
+  } catch (err) {
+    const msg = err?.message || String(err);
+    const { status, httpCode } = classifyAgyCliError(msg);
+    const mapped = recordUpstreamError(state, httpCode, msg, null, idInfo.credMtime, idInfo.idKey);
+    logError(`antigravity: agy -p /usage failed (${mapped}): ${msg}`);
+    return {
+      status: mapped === 'error' ? status : mapped,
+      email: idInfo.email,
+      plan: '',
+      buckets: [],
+      errorMessage: msg.slice(0, 300),
+    };
+  }
+
+  const buckets = parseAgyUsageOutput(rawUsage);
+  if (buckets.length === 0) {
+    const msg = rawUsage.trim() || 'agy -p /usage returned no quota rows';
+    const { status, httpCode } = classifyAgyCliError(msg);
+    const mapped = recordUpstreamError(state, httpCode, msg, null, idInfo.credMtime, idInfo.idKey);
+    logError(`antigravity: agy -p /usage unparseable (${mapped}): ${msg}`);
+    return {
+      status: mapped === 'error' ? status : mapped,
+      email: idInfo.email,
+      plan: '',
+      buckets: [],
+      errorMessage: msg.slice(0, 300),
+    };
+  }
+
+  clearUpstreamErrors(state);
+  try {
+    writeAtomic(
+      join(cacheDir, 'fqd-last-quota-raw-antigravity.json'),
+      JSON.stringify({ fetchedAt: new Date().toISOString(), rawUsage }, null, 2)
+    );
+  } catch {}
+
+  const availableModels = await getAgyModels(linuxUser, opts);
+  return {
+    status: 'ok',
+    email: idInfo.email,
+    plan: '',
+    buckets,
+    availableModels,
+  };
 }
 
 async function extractCloudCode(provider, idInfo, state, signal) {
   if (isExpiryPassed(idInfo.expiry)) return null;
-  const isAgy = provider === 'antigravity';
-  const host = isAgy ? 'https://daily-cloudcode-pa.googleapis.com' : 'https://cloudcode-pa.googleapis.com';
-  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
-  const ua = isAgy
-    ? `antigravity/${getAgyVersion()} (os_type=linux; arch=${arch}; aidev_client; auth_method=${idInfo.authMethod || 'consumer'})`
-    : 'GeminiCLI/0.1.0 (linux; x64)';
+  const host = 'https://cloudcode-pa.googleapis.com';
+  const ua = 'GeminiCLI/0.1.0 (linux; x64)';
   const headers = {
     Authorization: `Bearer ${idInfo.accessToken}`,
     'User-Agent': ua,
@@ -963,7 +1349,7 @@ async function extractCloudCode(provider, idInfo, state, signal) {
     'Content-Type': 'application/json',
   };
 
-  const profileFile = join(CACHE_DIR, isAgy ? 'fqd-agy-profile.json' : 'fqd-gemini-profile.json');
+  const profileFile = join(CACHE_DIR, 'fqd-gemini-profile.json');
   const cached = readJsonSafe(profileFile);
   const profileFresh =
     Boolean(idInfo.email) &&
@@ -979,7 +1365,7 @@ async function extractCloudCode(provider, idInfo, state, signal) {
     const loadResp = await fetch(`${host}/v1internal:loadCodeAssist`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ metadata: { ideType: isAgy ? 'ANTIGRAVITY' : 'GEMINI_CLI' } }),
+      body: JSON.stringify({ metadata: { ideType: 'GEMINI_CLI' } }),
       signal,
     });
     if (!loadResp.ok) {
@@ -998,8 +1384,7 @@ async function extractCloudCode(provider, idInfo, state, signal) {
     }
   }
 
-  const quotaMethod = isAgy ? 'retrieveUserQuotaSummary' : 'retrieveUserQuota';
-  const quotaResp = await fetch(`${host}/v1internal:${quotaMethod}`, {
+  const quotaResp = await fetch(`${host}/v1internal:retrieveUserQuota`, {
     method: 'POST',
     headers,
     body: JSON.stringify(project ? { project } : {}),
@@ -1012,53 +1397,31 @@ async function extractCloudCode(provider, idInfo, state, signal) {
   }
   clearUpstreamErrors(state);
   const quotaData = await quotaResp.json();
-  const buckets = isAgy ? normalizeAgyBuckets(quotaData) : [];
-  let availableModelsData = null;
-  let availableModels = [];
-  if (isAgy) {
-    try {
-      const modelsResp = await fetch(`${host}/v1internal:fetchAvailableModels`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(project ? { project } : {}),
-        signal,
-      });
-      if (modelsResp.ok) {
-        availableModelsData = await modelsResp.json();
-        const parsed = extractAgyModelsFromAvailableModels(availableModelsData);
-        availableModels = parsed.availableModels;
-        if (!buckets.some((b) => b.family === 'gemini') && parsed.geminiBucket) {
-          buckets.push(parsed.geminiBucket);
-        }
-      }
-    } catch {}
-  }
   try {
     writeAtomic(
       join(CACHE_DIR, `fqd-last-quota-raw-${provider}.json`),
-      JSON.stringify({ fetchedAt: new Date().toISOString(), data: quotaData, ...(availableModelsData ? { availableModels: availableModelsData } : {}) }, null, 2)
+      JSON.stringify({ fetchedAt: new Date().toISOString(), data: quotaData }, null, 2)
     );
   } catch {}
-  if (!isAgy) {
-    const seen = new Set();
-    for (const b of Array.isArray(quotaData?.buckets) ? quotaData.buckets : []) {
-      const modelId = String(b?.modelId || b?.bucketId || 'gemini').trim();
-      const id = modelId.replace(/[^a-zA-Z0-9_.-]/g, '_');
-      if (seen.has(id)) continue;
-      let remFrac = typeof b?.remainingFraction === 'number' ? b.remainingFraction : null;
-      if (remFrac === null && b?.resetTime) remFrac = 0;
-      if (remFrac === null) continue;
-      seen.add(id);
-      buckets.push({
-        id,
-        label: modelId,
-        windowType: 'sliding_window',
-        usedPct: Math.max(0, Math.min(100, Math.round((1 - remFrac) * 10000) / 100)),
-        resetsAt: b?.resetTime || null,
-      });
-    }
+  const buckets = [];
+  const seen = new Set();
+  for (const b of Array.isArray(quotaData?.buckets) ? quotaData.buckets : []) {
+    const modelId = String(b?.modelId || b?.bucketId || 'gemini').trim();
+    const id = modelId.replace(/[^a-zA-Z0-9_.-]/g, '_');
+    if (seen.has(id)) continue;
+    let remFrac = typeof b?.remainingFraction === 'number' ? b.remainingFraction : null;
+    if (remFrac === null && b?.resetTime) remFrac = 0;
+    if (remFrac === null) continue;
+    seen.add(id);
+    buckets.push({
+      id,
+      label: modelId,
+      windowType: 'sliding_window',
+      usedPct: Math.max(0, Math.min(100, Math.round((1 - remFrac) * 10000) / 100)),
+      resetsAt: b?.resetTime || null,
+    });
   }
-  return { status: 'ok', email: idInfo.email, plan, buckets, availableModels };
+  return { status: 'ok', email: idInfo.email, plan, buckets, availableModels: [] };
 }
 
 /* ---------------- --install Mode (Safe Hook Merging) ---------------- */
@@ -1308,7 +1671,8 @@ async function runProvider(provider, opts) {
     let extracted = null;
     if (provider === 'claude') extracted = await extractClaude(idInfo, state, signal);
     else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force, !isManualMode);
-    else if (provider === 'gemini' || provider === 'antigravity') extracted = await extractCloudCode(provider, idInfo, state, signal);
+    else if (provider === 'gemini') extracted = await extractCloudCode(provider, idInfo, state, signal);
+    else if (provider === 'antigravity') extracted = await extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts);
 
     if (!extracted) {
       saveState(provider, state);
@@ -1386,6 +1750,7 @@ function drainStdinShort(maxBytes = 65536, timeoutMs = 200) {
 }
 
 async function main() {
+  if (process.env.FQD_REPORTER_NO_RECURSE === '1') return;
   const args = process.argv.slice(2);
   if (args.includes('--install')) {
     const validProviders = new Set(['claude', 'codex', 'gemini', 'antigravity']);
@@ -1443,12 +1808,35 @@ async function main() {
   await runProvider(provider, { force: args.includes('--force'), event, hookCtx });
 }
 
-main().catch((err) => {
-  if (process.argv.includes('--install')) {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exitCode = 1;
-    return;
-  }
-  logError(err instanceof Error ? err.message : String(err));
-  process.exitCode = 0;
-});
+export {
+  acquireLock,
+  agyChildEnv,
+  classifyAgyCliError,
+  extractAntigravityCli,
+  extractCloudCode,
+  getAgyModels,
+  getAgyVersion,
+  inspectLocalIdentity,
+  main,
+  parseAgyModelsOutput,
+  parseAgyUsageOutput,
+  readFreshPoolState,
+  runProvider,
+  withAgyLiveLock,
+  writeInPlace,
+};
+
+const isMainModule =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  main().catch((err) => {
+    if (process.argv.includes('--install')) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
+    logError(err instanceof Error ? err.message : String(err));
+    process.exitCode = 0;
+  });
+}

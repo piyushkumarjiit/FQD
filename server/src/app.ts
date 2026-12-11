@@ -579,6 +579,10 @@ async function handleApi(
         const d = new Date(item.resetsAt);
         if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
       }
+      const reason =
+        typeof item.reason === 'string' && item.reason.trim()
+          ? item.reason.trim().slice(0, 200)
+          : undefined;
       const details =
         providerType === 'antigravity'
           ? {
@@ -586,23 +590,38 @@ async function handleApi(
                 typeof item.family === 'string' && allowedAgyFamilies.has(item.family.toLowerCase())
                   ? item.family.toLowerCase()
                   : agyFamily(label, id),
+              ...(reason ? { reason } : {}),
             }
-          : undefined;
+          : reason
+            ? { reason }
+            : undefined;
       buckets.push(makeBucket(id, label, windowType, usedPct, resetsAt, details));
     }
 
     const rawModels = Array.isArray(body.availableModels) ? body.availableModels : [];
     const availableModels: AvailableModelInfo[] = [];
     for (const m of rawModels.slice(0, 50)) {
+      if (typeof m === 'string') {
+        const id = m.trim().slice(0, 80);
+        if (!id) continue;
+        availableModels.push({
+          id,
+          displayName: id,
+          family: agyFamily(id, id),
+          remainingPct: null,
+          resetsAt: null,
+        });
+        continue;
+      }
       if (!m || typeof m !== 'object') continue;
       const id = typeof m.id === 'string' ? m.id.trim().slice(0, 80) : '';
-      const displayName = typeof m.displayName === 'string' ? m.displayName.trim().slice(0, 80) : id;
-      const family = typeof m.family === 'string' ? m.family.trim().slice(0, 32) : agyFamily(displayName, id);
+      if (!id) continue;
+      const displayName = typeof m.displayName === 'string' && m.displayName.trim() ? m.displayName.trim().slice(0, 80) : id;
+      const family = typeof m.family === 'string' && m.family.trim() ? m.family.trim().slice(0, 32) : agyFamily(displayName, id);
       const remainingPct =
         typeof m.remainingPct === 'number' && Number.isFinite(m.remainingPct)
           ? Math.max(0, Math.min(100, Math.round(m.remainingPct * 100) / 100))
           : null;
-      if (!id || remainingPct === null) continue;
       let resetsAt: string | null = null;
       if (typeof m.resetsAt === 'string' && m.resetsAt.trim()) {
         const d = new Date(m.resetsAt);

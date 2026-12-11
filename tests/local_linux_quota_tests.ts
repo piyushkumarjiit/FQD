@@ -374,6 +374,106 @@ async function run() {
     assert.equal(policyLoader2.getPolicy().mode, 'enforce');
     assert.equal(store2.getCpaRoutingConfig().mode, 'enforce');
 
+    // 11. C1, C4, H1, M1: availableModels id-list + ?model= filtering + unknown reason + other_<slug> + session_5h >5h staleness
+    await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({
+        linuxUser: 'neon-user',
+        linuxHost: '192.168.2.162',
+        provider: 'antigravity',
+        email: 'neon@example.com',
+        status: 'ok',
+        buckets: [
+          { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 80, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
+          { id: 'gemini_5h', label: 'gemini 5h', family: 'gemini', windowType: 'session_5h', remainingPct: null, resetsAt: null, reason: 'quota info unavailable' },
+          { id: 'other_veo_models_weekly', label: 'veo_models weekly', family: 'other', windowType: 'weekly_7d', remainingPct: 50, resetsAt: null },
+        ],
+        availableModels: ['gemini-4-neon-high', 'gemini-4-hydrogen-high'],
+      }),
+    });
+
+    await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+      body: JSON.stringify({
+        linuxUser: 'hydro-user',
+        linuxHost: '192.168.2.162',
+        provider: 'antigravity',
+        email: 'hydro@example.com',
+        status: 'ok',
+        buckets: [
+          { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 90, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
+        ],
+        availableModels: ['gemini-4-hydrogen-high'],
+      }),
+    });
+
+    const modelFilterResp = await fetch(`${base}/api/quota/recommend?provider=antigravity&linuxHost=192.168.2.162&model=gemini-4-neon-high`, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+    assert.equal(modelFilterResp.status, 200);
+    const modelFilterBody = (await modelFilterResp.json()) as any;
+    assert.equal(modelFilterBody.candidates.length, 1);
+    assert.equal(modelFilterBody.candidates[0].linuxUser, 'neon-user');
+    const neonWin5h = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'gemini_5h');
+    assert.equal(neonWin5h.reason, 'quota info unavailable');
+    const veoWin = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'other_veo_models_weekly');
+    assert.ok(veoWin, 'other_<slug>_weekly id must be preserved');
+
+    // C1: session_5h older than 5h with no future resetsAt becomes per-window stale without making account stale
+    const sixHoursAgo = new Date(nowMs - 6 * 3600_000).toISOString();
+    const stale5hAcc = {
+      id: 'local:192.168.2.162:idle-user:antigravity',
+      name: 'idle-user',
+      providerType: 'antigravity' as const,
+      plan: 'Pro',
+      orderIndex: 99,
+      isActive: true,
+      readOnly: true,
+      linuxUser: 'idle-user',
+      linuxHost: '192.168.2.162',
+      createdAt: sixHoursAgo,
+      lastStatus: 'ok' as const,
+      latestSnapshot: {
+        accountId: 'local:192.168.2.162:idle-user:antigravity',
+        providerType: 'antigravity' as const,
+        planName: 'Pro',
+        status: 'ok' as const,
+        fetchedAt: sixHoursAgo,
+        buckets: [
+          { id: 'gemini_weekly', label: 'gemini weekly', windowType: 'weekly_7d' as const, utilizationPercent: 20, remainingPercent: 80, resetsAt: new Date(nowMs + 24 * 3600_000).toISOString(), isExhausted: false, severity: 'normal' as const, details: { family: 'gemini' } },
+          { id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h' as const, utilizationPercent: 30, remainingPercent: 70, resetsAt: null, isExhausted: false, severity: 'normal' as const, details: { family: 'gemini' } },
+        ],
+      },
+    };
+    const { buildQuotaView, recommendQuotaAccount } = await import('../server/src/quotaCache');
+    const qv = buildQuotaView([stale5hAcc], undefined, nowMs);
+    assert.equal(qv.accounts[0].stale, false, 'Account-level stale must stay false for idle local_linux');
+    const w5h = qv.accounts[0].windows.find((w) => w.id === 'gemini_5h')!;
+    assert.equal(w5h.stale, true);
+    assert.equal(w5h.remainingPct, null);
+    assert.equal(w5h.severity, 'unavailable');
+    const wWk = qv.accounts[0].windows.find((w) => w.id === 'gemini_weekly')!;
+    assert.equal(wWk.remainingPct, 80);
+    assert.equal(wWk.stale, undefined);
+    const recIdle = recommendQuotaAccount(qv, { source: 'local_linux' }, nowMs);
+    assert.equal(recIdle.candidates.length, 1, 'Idle account with stale 5h window remains recommendable');
+
+    // Reset-elapsed projection wins over >5h age rule
+    const resetElapsedAcc = {
+      ...stale5hAcc,
+      latestSnapshot: {
+        ...stale5hAcc.latestSnapshot,
+        buckets: [
+          { id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h' as const, utilizationPercent: 80, remainingPercent: 20, resetsAt: new Date(nowMs - 60_000).toISOString(), isExhausted: false, severity: 'warning' as const, details: { family: 'gemini' } },
+        ],
+      },
+    };
+    const qvReset = buildQuotaView([resetElapsedAcc], undefined, nowMs);
+    assert.equal(qvReset.accounts[0].windows[0].remainingPct, 100);
+    assert.equal(qvReset.accounts[0].windows[0].stale, undefined);
+
     console.log('✓ All local_linux_quota_tests passed!');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
