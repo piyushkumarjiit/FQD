@@ -39,7 +39,7 @@ const NET_DEBOUNCE_SEC = Number(process.env.FQD_NET_DEBOUNCE_SEC ?? 300);
 const LOCAL_DEBOUNCE_SEC = Number(process.env.FQD_LOCAL_DEBOUNCE_SEC ?? 60);
 const PAUSED_CHECK_TTL_MS = 15 * 60 * 1000;
 const PROFILE_TTL_MS = 12 * 3600 * 1000;
-const AGY_BIN = process.env.FQD_AGY_BIN || 'agy';
+const AGY_BIN = 'agy';
 const FM_AGY_STATE_DIR = process.env.FM_AGY_STATE_DIR || '/tmp/fm-agy-pool';
 const AGY_LIVE_TIMEOUT_MS =
   Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) ||

@@ -139,7 +139,8 @@ async function run() {
     // 10. No googleapis.com fetch + pool state.json / models.json dedupe + agy CLI fixture execution
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (url: any) => {
-      if (String(url).includes('googleapis.com')) {
+      const host = new URL(String(url)).hostname;
+      if (host === 'googleapis.com' || host.endsWith('.googleapis.com')) {
         throw new Error(`Forbidden googleapis.com call: ${url}`);
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -357,7 +358,9 @@ async function run() {
         join(e2eHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
         JSON.stringify({ id_token_email: 'pool@example.com', token: { refresh_token: 'rt-secret', expiry: '2020-01-01T00:00:00Z' } })
       );
-      const fakeAgy = join(tmpHome, 'e2e-agy');
+      const e2eBin = join(tmpHome, 'e2e-bin');
+      mkdirSync(e2eBin, { recursive: true });
+      const fakeAgy = join(e2eBin, 'agy');
       writeFileSync(
         fakeAgy,
         [
@@ -382,7 +385,7 @@ async function run() {
           "  const o = Array.isArray(args[0]) ? args[0][0] : args[0];",
           "  const host = o && typeof o === 'object' ? String(o.host || o.path || '') : String(args[1] ?? '');",
           '  appendFileSync(process.env.E2E_NET_LOG, host + "\\n");',
-          "  if (host.includes('googleapis.com')) throw new Error('Forbidden googleapis.com connection: ' + host);",
+          "  if (host === 'googleapis.com' || host.endsWith('.googleapis.com')) throw new Error('Forbidden googleapis.com connection: ' + host);",
           '  return orig.apply(this, args);',
           '};',
           '',
@@ -410,11 +413,10 @@ async function run() {
             ['--import', preload, join(process.cwd(), 'scripts', 'linux-quota-reporter.mjs'), '--provider', 'antigravity', '--force'],
             {
               env: {
-                PATH: process.env.PATH,
+                PATH: `${e2eBin}:${process.env.PATH}`,
                 HOME: e2eHome,
                 FM_AGY_STATE_DIR: e2eState,
                 FM_AGY_PACING_SEC: '0',
-                FQD_AGY_BIN: fakeAgy,
                 FQD_URL: `http://127.0.0.1:${port}`,
                 LOCAL_INGEST_TOKEN: 'test-token',
                 E2E_NET_LOG: netLog,
@@ -429,7 +431,7 @@ async function run() {
       }
       const hosts = readFileSync(netLog, 'utf8').split('\n').filter(Boolean);
       assert.ok(hosts.includes('127.0.0.1'), `Expected the FQD push connection to be observed, got ${JSON.stringify(hosts)}`);
-      assert.ok(!hosts.some((h) => h.includes('googleapis.com')), `No googleapis.com connection allowed, got ${JSON.stringify(hosts)}`);
+      assert.ok(!hosts.some((h) => h === 'googleapis.com' || h.endsWith('.googleapis.com')), `No googleapis.com connection allowed, got ${JSON.stringify(hosts)}`);
       assert.equal(pushes.length, 1);
       assert.equal(pushes[0].provider, 'antigravity');
       assert.equal(pushes[0].status, 'ok');
