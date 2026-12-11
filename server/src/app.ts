@@ -1,6 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
-import { NATIVE_PROVIDERS, type ProviderType, type QuotaBucket, type QuotaWindowType, RECIPE_PROVIDERS } from '../../src/models/types';
+import {
+  NATIVE_PROVIDERS,
+  type AvailableModelInfo,
+  type ProviderType,
+  type QuotaBucket,
+  type QuotaWindowType,
+  RECIPE_PROVIDERS,
+} from '../../src/models/types';
 import { makeBucket } from '../../src/services/providers/common';
 import { agyFamily } from '../../src/services/providers/antigravityQuota';
 import { computeStats, forecastWindow } from '../../src/services/stats';
@@ -584,6 +591,26 @@ async function handleApi(
       buckets.push(makeBucket(id, label, windowType, usedPct, resetsAt, details));
     }
 
+    const rawModels = Array.isArray(body.availableModels) ? body.availableModels : [];
+    const availableModels: AvailableModelInfo[] = [];
+    for (const m of rawModels.slice(0, 50)) {
+      if (!m || typeof m !== 'object') continue;
+      const id = typeof m.id === 'string' ? m.id.trim().slice(0, 80) : '';
+      const displayName = typeof m.displayName === 'string' ? m.displayName.trim().slice(0, 80) : id;
+      const family = typeof m.family === 'string' ? m.family.trim().slice(0, 32) : agyFamily(displayName, id);
+      const remainingPct =
+        typeof m.remainingPct === 'number' && Number.isFinite(m.remainingPct)
+          ? Math.max(0, Math.min(100, Math.round(m.remainingPct * 100) / 100))
+          : null;
+      if (!id || remainingPct === null) continue;
+      let resetsAt: string | null = null;
+      if (typeof m.resetsAt === 'string' && m.resetsAt.trim()) {
+        const d = new Date(m.resetsAt);
+        if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
+      }
+      availableModels.push({ id, displayName, family, remainingPct, resetsAt });
+    }
+
     const rawStatus = typeof body.status === 'string' ? body.status : 'ok';
     const allowedStatuses = new Set(['ok', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out', 'quarantined']);
     const mappedStatus =
@@ -624,6 +651,7 @@ async function handleApi(
         errorMessage,
         fetchedAt: activeAt,
         buckets,
+        ...(availableModels.length > 0 ? { availableModels } : {}),
         email,
       },
     });

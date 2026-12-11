@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CpaManualHoldRecord, ServerAccount } from './store';
-import type { QuotaBucket } from '../../src/models/types';
+import type { AvailableModelInfo, QuotaBucket } from '../../src/models/types';
 import type { RoutingConfig, WeightPlan } from '../../src/services/cpa/routingPlanner';
 import { headroom } from '../../src/services/cpa/routingPlanner';
 import { dualRingData } from '../../src/services/capacity';
@@ -117,6 +117,7 @@ export interface QuotaAccountItem {
   guidance?: LocalGuidance;
   guidanceReason?: string | null;
   windows: QuotaWindowItem[];
+  availableModels?: AvailableModelInfo[];
   routing: QuotaRoutingAccountInfo;
 }
 
@@ -507,6 +508,7 @@ export function buildQuotaView(
       effectiveRemainingPct,
       ...(isLocalLinux ? { guidance, guidanceReason } : {}),
       windows,
+      ...(projectedSnapshot?.availableModels?.length ? { availableModels: projectedSnapshot.availableModels } : {}),
       routing: {
         planned,
         applied,

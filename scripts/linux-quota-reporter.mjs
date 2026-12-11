@@ -877,13 +877,17 @@ function normalizeAgyBuckets(data) {
   return buckets;
 }
 
-function extractAgyGeminiFromAvailableModels(data) {
+function extractAgyModelsFromAvailableModels(data) {
   const rawModels = data?.models && typeof data.models === 'object' ? Object.entries(data.models) : [];
-  let minRemFrac = null;
-  let minResetTime = null;
+  const grouped = data?.groupedModels && typeof data.groupedModels === 'object' ? data.groupedModels : {};
+  const availableModels = [];
+  const seenNames = new Set();
+  let minGeminiRemFrac = null;
+  let minGeminiResetTime = null;
+
   for (const [modelId, info] of rawModels) {
-    if (!/gemini/i.test(modelId)) continue;
-    const qi = info?.quotaInfo;
+    if (!info || typeof info !== 'object') continue;
+    const qi = info.quotaInfo;
     if (!qi || typeof qi !== 'object') continue;
     const resetTime = qi.resetTime || qi.reset_time || null;
     let remFrac =
@@ -894,21 +898,54 @@ function extractAgyGeminiFromAvailableModels(data) {
           : null;
     if (remFrac === null && resetTime) remFrac = 0;
     if (remFrac === null) continue;
-    if (minRemFrac === null || remFrac < minRemFrac) {
-      minRemFrac = remFrac;
-      minResetTime = resetTime;
+
+    if (/gemini/i.test(modelId)) {
+      if (minGeminiRemFrac === null || remFrac < minGeminiRemFrac) {
+        minGeminiRemFrac = remFrac;
+        minGeminiResetTime = resetTime;
+      }
     }
+
+    const rawDisplay = typeof info.displayName === 'string' ? info.displayName.trim() : '';
+    if (!rawDisplay) continue;
+    // Collapse thinking-level variants like "Claude Opus 5.5 (Low)" into base displayName if grouped
+    const baseName = rawDisplay.replace(/\s+\((Low|Medium|High)\)$/i, '').trim();
+    const baseId = modelId.replace(/-(low|medium|high)$/i, '');
+    const dedupKey = (grouped[baseId]?.displayName || baseName || modelId).toLowerCase();
+    if (seenNames.has(dedupKey)) continue;
+    seenNames.add(dedupKey);
+
+    const lower = `${modelId} ${rawDisplay}`.toLowerCase();
+    const family = lower.includes('argon')
+      ? 'argon'
+      : lower.includes('claude') || lower.includes('gpt') || lower.includes('3p')
+        ? '3p'
+        : lower.includes('gemini') || lower.includes('banana')
+          ? 'gemini'
+          : 'other';
+
+    availableModels.push({
+      id: grouped[baseId] ? baseId : modelId,
+      displayName: grouped[baseId]?.displayName || baseName || rawDisplay,
+      family,
+      remainingPct: Math.max(0, Math.min(100, Math.round(remFrac * 10000) / 100)),
+      resetsAt: resetTime,
+    });
   }
-  if (minRemFrac === null) return null;
-  const usedPct = Math.max(0, Math.min(100, Math.round((1 - minRemFrac) * 10000) / 100));
-  return {
-    id: 'gemini_quota',
-    label: 'gemini quota',
-    family: 'gemini',
-    windowType: 'sliding_window',
-    usedPct,
-    resetsAt: minResetTime,
-  };
+
+  const geminiBucket =
+    minGeminiRemFrac === null
+      ? null
+      : {
+          id: 'gemini_quota',
+          label: 'gemini quota',
+          family: 'gemini',
+          windowType: 'sliding_window',
+          usedPct: Math.max(0, Math.min(100, Math.round((1 - minGeminiRemFrac) * 10000) / 100)),
+          resetsAt: minGeminiResetTime,
+        };
+
+  return { availableModels, geminiBucket };
 }
 
 async function extractCloudCode(provider, idInfo, state, signal) {
@@ -977,7 +1014,8 @@ async function extractCloudCode(provider, idInfo, state, signal) {
   const quotaData = await quotaResp.json();
   const buckets = isAgy ? normalizeAgyBuckets(quotaData) : [];
   let availableModelsData = null;
-  if (isAgy && !buckets.some((b) => b.family === 'gemini')) {
+  let availableModels = [];
+  if (isAgy) {
     try {
       const modelsResp = await fetch(`${host}/v1internal:fetchAvailableModels`, {
         method: 'POST',
@@ -987,8 +1025,11 @@ async function extractCloudCode(provider, idInfo, state, signal) {
       });
       if (modelsResp.ok) {
         availableModelsData = await modelsResp.json();
-        const gemBucket = extractAgyGeminiFromAvailableModels(availableModelsData);
-        if (gemBucket) buckets.push(gemBucket);
+        const parsed = extractAgyModelsFromAvailableModels(availableModelsData);
+        availableModels = parsed.availableModels;
+        if (!buckets.some((b) => b.family === 'gemini') && parsed.geminiBucket) {
+          buckets.push(parsed.geminiBucket);
+        }
       }
     } catch {}
   }
@@ -1017,7 +1058,7 @@ async function extractCloudCode(provider, idInfo, state, signal) {
       });
     }
   }
-  return { status: 'ok', email: idInfo.email, plan, buckets };
+  return { status: 'ok', email: idInfo.email, plan, buckets, availableModels };
 }
 
 /* ---------------- --install Mode (Safe Hook Merging) ---------------- */
@@ -1296,6 +1337,9 @@ async function runProvider(provider, opts) {
         errorMessage: extracted.errorMessage,
         activeAt: new Date().toISOString(),
         buckets: extracted.buckets || [],
+        ...(Array.isArray(extracted.availableModels) && extracted.availableModels.length > 0
+          ? { availableModels: extracted.availableModels }
+          : {}),
       },
       cfg.caCertPath
     );

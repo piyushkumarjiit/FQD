@@ -62,6 +62,14 @@ export interface SubscriptionInfo {
   expiresAt?: string;
 }
 
+export interface AvailableModelInfo {
+  id: string;
+  displayName: string;
+  family: string;
+  remainingPct: number;
+  resetsAt: string | null;
+}
+
 export interface UsageSnapshot {
   accountId: string;
   providerType: ProviderType;
@@ -70,6 +78,7 @@ export interface UsageSnapshot {
   errorMessage?: string;
   fetchedAt: string; // ISO 8601
   buckets: QuotaBucket[];
+  availableModels?: AvailableModelInfo[];
   credits?: BalanceCredits;
   subscription?: SubscriptionInfo;
   /** Identity of the logged-in account (used to keep accounts apart). */
