@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -148,6 +148,63 @@ async function run() {
       (err: any) => err?.localFailure === true && err?.code === 'ELOOP'
     );
     assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+
+    // 9c. A non-regular file planted at the lock path (FIFO, directory) is refused without hanging.
+    const fifoDir = join(tmpHome, 'pool-state-fifo');
+    mkdirSync(fifoDir, { recursive: true });
+    execFileSync('mkfifo', [join(fifoDir, 'live-query.lock')]);
+    let fifoRan = false;
+    await assert.rejects(
+      withAgyLiveLock('piyushk', async () => (fifoRan = true), { stateDir: fifoDir, pacingSec: 0, waitSec: 1 }),
+      (err: any) => err?.localFailure === true
+    );
+    assert.equal(fifoRan, false);
+    const dirLockDir = join(tmpHome, 'pool-state-dirlock');
+    mkdirSync(join(dirLockDir, 'live-query.lock'), { recursive: true });
+    await assert.rejects(
+      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: dirLockDir, pacingSec: 0, waitSec: 1 }),
+      (err: any) => err?.localFailure === true
+    );
+
+    // 9d. A symlinked state dir, or a shared writable dir without the sticky bit, is refused.
+    const realDir = join(tmpHome, 'pool-state-real');
+    mkdirSync(realDir, { recursive: true });
+    const linkDir = join(tmpHome, 'pool-state-link');
+    symlinkSync(realDir, linkDir);
+    await assert.rejects(
+      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: linkDir, pacingSec: 0, waitSec: 1 }),
+      (err: any) => err?.localFailure === true && err?.code === 'ENOTDIR'
+    );
+    const openDir = join(tmpHome, 'pool-state-nosticky');
+    mkdirSync(openDir, { recursive: true });
+    chmodSync(openDir, 0o777);
+    await assert.rejects(
+      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: openDir, pacingSec: 0, waitSec: 1 }),
+      (err: any) => err?.localFailure === true && err?.code === 'EPERM'
+    );
+
+    // 9e. A fresh sticky shared dir (like /tmp/fm-agy-pool, mode 1777) acquires normally, creates a
+    // shareable 0666 regular lock file, and still paces after another user's query.
+    const stickyDir = join(tmpHome, 'pool-state-sticky');
+    mkdirSync(stickyDir, { recursive: true });
+    chmodSync(stickyDir, 0o1777);
+    writeFileSync(join(stickyDir, 'last-live-query'), `${Math.floor(Date.now() / 1000) - 45}\totheruser\n`);
+    const stickySleeps: number[] = [];
+    const stickyRes = await withAgyLiveLock('piyushk', async () => 'acquired', {
+      stateDir: stickyDir,
+      pacingSec: 60,
+      waitSec: 2,
+      sleepFn: async (ms: number) => {
+        stickySleeps.push(ms);
+      },
+    });
+    assert.equal(stickyRes, 'acquired');
+    assert.equal(stickySleeps.length, 1);
+    assert.ok(stickySleeps[0] >= 14_000 && stickySleeps[0] <= 16_000, `expected ~15s pacing sleep, got ${stickySleeps[0]}`);
+    const lockStat = lstatSync(join(stickyDir, 'live-query.lock'));
+    assert.ok(lockStat.isFile());
+    assert.equal(lockStat.mode & 0o777, 0o666);
+    assert.ok(readFileSync(join(stickyDir, 'last-live-query'), 'utf8').endsWith('\tpiyushk\n'));
 
     // 10. No googleapis.com fetch + pool state.json / models.json dedupe + agy CLI fixture execution
     const origFetch = globalThis.fetch;

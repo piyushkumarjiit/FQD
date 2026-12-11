@@ -14,6 +14,9 @@ import {
   constants as fsConstants,
   existsSync,
   fchmodSync,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -261,43 +264,59 @@ function acquireLock(provider) {
   }
 }
 
-function writeInPlace(filePath, content) {
+// Files in the shared pool state dir (default /tmp/fm-agy-pool, mode 1777) are shared by every pool
+// Linux user. Open an existing file without following symlinks (O_NONBLOCK so a planted FIFO cannot
+// hang us) and require a regular file. Open before create so fs.protected_regular=2 does not reject
+// another user's file. A new file is created exclusively with an owner-only mode and only then
+// widened through its own descriptor, so no path is ever re-resolved after creation.
+function openSharedPoolFile(filePath, accessMode) {
+  const flags = accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
   let fd;
   try {
-    fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW);
+    fd = openSync(filePath, flags, 0o600);
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      fd = openSync(
-        filePath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
-        0o666
-      );
-      try {
-        fchmodSync(fd, 0o666);
-      } catch {}
-    } else {
-      throw err;
+    if (!err || err.code !== 'ENOENT') throw err;
+    try {
+      fd = openSync(filePath, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+    } catch (createErr) {
+      if (!createErr || createErr.code !== 'EEXIST') throw createErr;
+      fd = openSync(filePath, flags, 0o600);
     }
   }
   try {
-    writeFileSync(fd, content, 'utf8');
-  } finally {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw Object.assign(new Error(`${filePath} is not a regular file`), { code: 'EFTYPE' });
+    }
+    if (typeof process.getuid === 'function' && st.uid === process.getuid() && (st.mode & 0o777) !== 0o666) {
+      fchmodSync(fd, 0o666);
+    }
+    return fd;
+  } catch (err) {
     closeSync(fd);
+    throw err;
   }
 }
 
-function openLockFileNoCreateFirst(lockFile) {
+// The shared state dir itself must be a real directory (not a symlink), and if any user can write
+// to it, it must be sticky so they cannot replace or unlink our lock files.
+function assertSafeSharedDir(dir) {
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw Object.assign(new Error(`${dir} is not a directory`), { code: 'ENOTDIR' });
+  }
+  if ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0) {
+    throw Object.assign(new Error(`${dir} is world-writable without the sticky bit`), { code: 'EPERM' });
+  }
+}
+
+function writeInPlace(filePath, content) {
+  const fd = openSharedPoolFile(filePath, fsConstants.O_WRONLY);
   try {
-    return openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_NOFOLLOW);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      const fd = openSync(lockFile, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o666);
-      try {
-        fchmodSync(fd, 0o666);
-      } catch {}
-      return fd;
-    }
-    throw err;
+    ftruncateSync(fd, 0);
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -322,7 +341,8 @@ async function withAgyLiveLock(linuxUser, fn, opts = {}) {
   const lastFile = join(stateDir, 'last-live-query');
   let lockFd;
   try {
-    lockFd = openLockFileNoCreateFirst(lockFile);
+    assertSafeSharedDir(stateDir);
+    lockFd = openSharedPoolFile(lockFile, fsConstants.O_RDWR);
   } catch (err) {
     throw markLocalFailure(err);
   }
@@ -385,7 +405,7 @@ async function withAgyLiveLock(linuxUser, fn, opts = {}) {
     let lastTs = '';
     let lastUser = '';
     try {
-      const raw = readFileSync(lastFile, 'utf8').trim();
+      const raw = readFileSync(lastFile, { encoding: 'utf8', flag: fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK }).trim();
       const tabIdx = raw.indexOf('\t');
       if (tabIdx >= 0) {
         lastTs = raw.slice(0, tabIdx).trim();
