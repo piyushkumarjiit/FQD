@@ -213,6 +213,63 @@ async function run() {
       assert.equal(errCalls, 1, 'Must not retry inside the same run');
       assert.equal(errRes.status, 'rate_limited');
       assert.deepEqual(errRes.buckets, []);
+
+      // Pool-dedupe path carries forward the last agy-reported non-Gemini (3p) windows instead of dropping them,
+      // reports the pool's checked_at as activeAt, and makes no agy call.
+      const poolCheckedAt = Math.floor(Date.now() / 1000) - 45;
+      const writePoolState = () =>
+        writeFileSync(
+          join(stateDir, 'piyushk.state.json'),
+          JSON.stringify({
+            user: 'piyushk',
+            quota: { 'Gemini Models': { weekly_pct: 7, weekly_reset: '2026-12-13T05:42:15Z', five_hour_pct: 86, five_hour_reset: '2026-12-11T07:55:33Z', checked_at: poolCheckedAt } },
+          })
+        );
+      writePoolState();
+      let carryAgyCalls = 0;
+      const carryOpts = {
+        stateDir,
+        cacheDir,
+        execAgy: async () => {
+          carryAgyCalls++;
+          return { stdout: '', stderr: '' };
+        },
+      };
+      const carryRes = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      assert.equal(carryAgyCalls, 0);
+      assert.equal(carryRes.activeAt, new Date(poolCheckedAt * 1000).toISOString());
+      assert.deepEqual(
+        carryRes.buckets.map((b: any) => [b.id, b.remainingPct]),
+        [
+          ['gemini_weekly', 7],
+          ['gemini_5h', 86],
+          ['3p_weekly', 100],
+          ['3p_5h', 85],
+        ]
+      );
+
+      // A cached 5h reading older than 5h with no reset time is reported as unknown, not as the old percentage
+      const rawCacheFile = join(cacheDir, 'fqd-last-quota-raw-antigravity.json');
+      const cachedRaw = JSON.parse(readFileSync(rawCacheFile, 'utf8'));
+      writeFileSync(
+        rawCacheFile,
+        JSON.stringify({
+          ...cachedRaw,
+          fetchedAt: new Date(Date.now() - 6 * 3600_000).toISOString(),
+          rawUsage: 'Claude and GPT models\tWeekly\t60%\t2026-12-13T00:00:00Z\nClaude and GPT models\t5h\t40%\t\n',
+        })
+      );
+      const staleCarry = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      const stale3p5h = staleCarry.buckets.find((b: any) => b.id === '3p_5h');
+      assert.equal(stale3p5h.remainingPct, null);
+      assert.equal(stale3p5h.usedPct, null);
+      assert.equal(staleCarry.buckets.find((b: any) => b.id === '3p_weekly').remainingPct, 60);
+
+      // A cache written for a different account is never carried forward
+      writeFileSync(rawCacheFile, JSON.stringify({ ...cachedRaw, email: 'someone-else@example.com' }));
+      const otherAcct = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      assert.deepEqual(otherAcct.buckets.map((b: any) => b.id), ['gemini_weekly', 'gemini_5h']);
+      rmSync(join(stateDir, 'piyushk.state.json'));
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -227,6 +284,9 @@ async function run() {
     assert.equal(classifyAgyCliError('language server listening on 127.0.0.1:42913').status, 'error');
     assert.equal(classifyAgyCliError('connect ECONNREFUSED 127.0.0.1:40312').status, 'error');
     assert.equal(classifyAgyCliError('rpc error: code = PermissionDenied desc = PERMISSION_DENIED').status, 'quarantined');
+    assert.equal(classifyAgyCliError('dial tcp 127.0.0.1:429: connection refused').status, 'error');
+    assert.equal(classifyAgyCliError('telemetry disabled').status, 'error');
+    assert.equal(classifyAgyCliError('Your account has been disabled').status, 'quarantined');
 
     // 11c. Local lock failures (EACCES on live-query.lock, flock timeout) are not account errors:
     // nothing is pushed (null) and no upstream backoff/reauth halt is recorded.

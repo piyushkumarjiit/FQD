@@ -1148,16 +1148,16 @@ function parseAgyModelsOutput(rawOutput) {
 
 function classifyAgyCliError(msg) {
   const text = String(msg || '').trim();
-  if (/\b429\b|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
+  if (/(?<!:)\b429\b|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
     return { status: 'rate_limited', httpCode: 429 };
   }
   if (
     /PERMISSION_DENIED/.test(text) ||
-    /\b403\b|forbidden|terms of service|suspended|account (?:has been |is |was )?disabled/i.test(text)
+    /(?<!:)\b403\b|forbidden|terms of service|suspended|account (?:has been |is |was )?disabled/i.test(text)
   ) {
     return { status: 'quarantined', httpCode: 403 };
   }
-  if (/\b401\b|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
+  if (/(?<!:)\b401\b|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
     return { status: 'reauth_required', httpCode: 401 };
   }
   return { status: 'error', httpCode: 500 };
@@ -1285,6 +1285,22 @@ async function getAgyModels(linuxUser, opts = {}) {
   return Array.isArray(cached?.models) ? cached.models : [];
 }
 
+function carriedForwardBuckets(cacheDir, email, poolBuckets, nowMs) {
+  const cached = readJsonSafe(join(cacheDir, 'fqd-last-quota-raw-antigravity.json'));
+  if (!cached || typeof cached.rawUsage !== 'string') return [];
+  if (cached.email && email && String(cached.email).toLowerCase() !== String(email).toLowerCase()) return [];
+  const fetchedMs = Date.parse(cached.fetchedAt);
+  const older5h = !Number.isFinite(fetchedMs) || nowMs - fetchedMs > 18_000_000;
+  const poolIds = new Set(poolBuckets.map((b) => b.id));
+  return parseAgyUsageOutput(cached.rawUsage)
+    .filter((b) => b.family !== 'gemini' && !poolIds.has(b.id))
+    .map((b) =>
+      b.windowType === 'session_5h' && !b.resetsAt && older5h
+        ? { ...b, usedPct: null, remainingPct: null, reason: 'cached 5h reading older than 5h' }
+        : b
+    );
+}
+
 async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts = {}) {
   const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
   const cacheDir = opts.cacheDir || CACHE_DIR;
@@ -1299,8 +1315,9 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       status: 'ok',
       email: idInfo.email,
       plan: '',
-      buckets: poolFresh.buckets,
+      buckets: [...poolFresh.buckets, ...carriedForwardBuckets(cacheDir, idInfo.email, poolFresh.buckets, opts.nowMs ?? Date.now())],
       availableModels,
+      activeAt: new Date(poolFresh.checkedAt * 1000).toISOString(),
     };
   }
 
@@ -1345,7 +1362,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
   try {
     writeAtomic(
       join(cacheDir, 'fqd-last-quota-raw-antigravity.json'),
-      JSON.stringify({ fetchedAt: new Date().toISOString(), rawUsage }, null, 2)
+      JSON.stringify({ fetchedAt: new Date().toISOString(), email: idInfo.email || '', rawUsage }, null, 2)
     );
   } catch {}
 
@@ -1720,7 +1737,7 @@ async function runProvider(provider, opts) {
         plan: extracted.plan || '',
         status: extracted.status || 'ok',
         errorMessage: extracted.errorMessage,
-        activeAt: new Date().toISOString(),
+        activeAt: extracted.activeAt || new Date().toISOString(),
         buckets: extracted.buckets || [],
         ...(Array.isArray(extracted.availableModels) && extracted.availableModels.length > 0
           ? { availableModels: extracted.availableModels }
