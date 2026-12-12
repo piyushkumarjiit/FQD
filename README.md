@@ -108,7 +108,7 @@ FQD supports four complementary tracking patterns depending on where your accoun
 | **Shared CLIProxy pool (`cpa`) with active weight routing** | `CPA_BASE_URL` + auto polling + `CPA_ROUTING_MODE=enforce` | FQD discovers accounts from CLIProxy, polls their quota on a schedule, and adjusts weights/cooldowns automatically. |
 | **Shared CLIProxy pool (`cpa`) in observe-only or manual mode** | `CPA_BASE_URL` + `CPA_ROUTING_MODE=shadow` (and optionally `manual` polling + `Active-only CPA polling` in Settings) | FQD displays quota and shadow routing decisions without modifying CLIProxy weights. In `manual` polling mode, FQD pauses upstream quota probes while continuing to record token/request usage; **Active-only CPA polling** skips idle CPA accounts with no recent CLIProxy traffic. |
 | **Gateway / API-key spend & token telemetry** | `LITELLM_URL` + `LITELLM_KEY` | FQD reads LiteLLM's daily usage summary and model list by alias, model, and provider. |
-| **Local or multi-user Linux CLI/IDE accounts (`local_linux`)** | `LOCAL_INGEST_TOKEN` + [`scripts/setup-linux-reporter.sh`](scripts/setup-linux-reporter.sh) | Event-driven, zero-polling, zero-prompt-token pushes triggered by OOTB hooks in Antigravity (`~/.gemini/config/hooks.json`), Gemini CLI (`~/.gemini/settings.json`), and Codex CLI (`~/.codex/config.toml`). Accounts are **read-only** in FQD (never polled or routed by CLIProxy); pausing an account in FQD creates local cooldown marker files (`~/.cache/fqd-cooldown-<provider>.{json,txt}`) for Linux users. |
+| **Local or multi-user Linux CLI/IDE accounts (`local_linux`)** | `LOCAL_INGEST_TOKEN` + [`scripts/setup-linux-reporter.sh`](scripts/setup-linux-reporter.sh) | Event-driven, zero-polling pushes triggered by hooks in Antigravity (`~/.gemini/config/hooks.json`), Gemini CLI (`~/.gemini/settings.json`), and Codex CLI (`~/.codex/config.toml`). For Antigravity, the reporter reads quota only via the `agy` CLI (never direct Google OAuth/API calls). Accounts are **read-only** in FQD (never polled or routed by CLIProxy); pausing an account in FQD creates local cooldown marker files (`~/.cache/fqd-cooldown-<provider>.{json,txt}`) for Linux users. |
 
 To set up the event-driven Linux reporter on a single- or multi-user Linux host (leaves Claude Code untouched by default so CLIProxy remains the source of truth for `claude` pools; pass `--with-claude` only if you also want local Claude Code hooks):
 
@@ -119,6 +119,8 @@ sudo bash scripts/setup-linux-reporter.sh \
   --ca-cert /path/to/caddy-root.crt \
   --users user1,user2
 ```
+
+**Antigravity (`agy`) via the Linux reporter:** On a `local_linux` account, Antigravity quota is read only by running the `agy` CLI (`agy -p /usage`), never by calling Google APIs directly, so `agy` must be installed and signed in for each Linux user. See [`docs/local-linux-setup.md`](docs/local-linux-setup.md) for requirements, debounce and pacing behavior, manual setup, and optional `systemd --user` credential watchers.
 
 **SQLite storage & pricing:** FQD persists raw per-request records (`cpa_usage` and `local_usage`) for **30 days**, and archives completed `5h`/`7d` reset cycles (`usage_window_history`) plus LiteLLM daily summaries (`litellm_daily_usage`) for **180 days** by default (configurable in **Settings**). Token pricing is fetched from OpenRouter's public `/api/v1/models` catalog and cached in SQLite (`model_rates`, 24h TTL); models without a published rate display `—`.
 
