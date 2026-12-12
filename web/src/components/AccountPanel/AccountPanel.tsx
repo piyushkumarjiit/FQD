@@ -303,21 +303,25 @@ export const AccountPanel: React.FC<{
           )}
 
           {usageDetail && usageDetail.history.length > 0 && (
-            <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
-              <div className="muted small" style={{ marginBottom: 4, fontWeight: 600 }}>Reset period history (5h / 7d)</div>
-              {usageDetail.history.slice(0, 8).map((h) => {
-                const endStr = new Date(h.windowEndTs).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-                return (
-                  <div className="kv" key={`${h.windowType}-${h.windowEndTs}`}>
-                    <span className="muted">{h.windowType} · {endStr}</span>
-                    <span>
-                      {fmtNum(h.requests)} req · <b>{fmtCompact(h.totalTokens)} tok</b>
-                      {h.maxUsedPct != null ? ` (${Math.round(h.maxUsedPct)}%${h.exhaustedAt ? ' max' : ''})` : ''}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+            <details style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+              <summary className="muted small" style={{ cursor: 'pointer', fontWeight: 600 }}>
+                Reset period history ({usageDetail.history.length} {usageDetail.history.length === 1 ? 'cycle' : 'cycles'})
+              </summary>
+              <div style={{ marginTop: 4 }}>
+                {usageDetail.history.slice(0, 8).map((h) => {
+                  const endStr = new Date(h.windowEndTs).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+                  return (
+                    <div className="kv" key={`${h.windowType}-${h.windowEndTs}`}>
+                      <span className="muted">{h.windowType} · {endStr}</span>
+                      <span>
+                        {fmtNum(h.requests)} req · <b>{fmtCompact(h.totalTokens)} tok</b>
+                        {h.maxUsedPct != null ? ` (${Math.round(h.maxUsedPct)}%${h.exhaustedAt ? ' max' : ''})` : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
           )}
 
           <div style={{ marginTop: 10, display: 'flex', gap: 14, flexWrap: 'wrap' }}>

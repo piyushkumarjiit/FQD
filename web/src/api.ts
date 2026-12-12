@@ -302,6 +302,7 @@ export const api = {
       resolvedPath: string | null;
       writable: boolean;
       unmanagedAccounts: Array<{ accountId: string; name: string; cpaName: string }>;
+      linkedProviders?: string[];
     }>('/api/cpa/policy'),
   updateCpaPolicy: (patch: Record<string, unknown>) =>
     call<{ ok: true; policy: any; effectiveMode: 'off' | 'shadow' | 'enforce'; path: string }>('/api/cpa/policy', {

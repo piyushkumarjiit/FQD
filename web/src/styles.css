@@ -70,6 +70,7 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 0.92em; }
 .link:hover { text-decoration: underline; }
 .btn { background: var(--card-hi); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12.5px; }
 .btn:hover { border-color: var(--border-hi); }
+.btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 .btn.danger { color: var(--bad); border-color: rgba(239, 68, 68, 0.4); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }

@@ -1116,9 +1116,15 @@ async function handleApi(
     const effective = activePolicy();
     const links = store.listCpaLinks().filter((l) => l.state === 'linked');
     const unmanagedAccounts: Array<{ accountId: string; name: string; cpaName: string }> = [];
+    const linkedProviderSet = new Set<string>();
     for (const link of links) {
       const acc = store.getAccount(link.accountId);
       if (!acc || !acc.isActive) continue;
+      const cls = classifyAccount(link.cpaName, effective.classificationRules);
+      const canon =
+        canonicalProvider(cls.provider !== 'auto' ? cls.provider : null) ??
+        canonicalProvider(acc.providerType);
+      if (canon) linkedProviderSet.add(canon);
       let routing: Record<string, unknown> = {};
       if (link.routingJson) {
         try {
@@ -1135,6 +1141,7 @@ async function handleApi(
       resolvedPath: loader?.getResolvedPath() ?? null,
       writable: Boolean(loader?.getWritablePath()),
       unmanagedAccounts,
+      linkedProviders: Array.from(linkedProviderSet),
     });
   }
 

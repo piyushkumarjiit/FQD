@@ -317,6 +317,125 @@ export class Store {
       (this.db.prepare('PRAGMA table_info(local_usage)').all() as Array<{ name: string }>).map((c) => c.name)
     );
     if (!localUsageCols.has('email')) this.db.exec('ALTER TABLE local_usage ADD COLUMN email TEXT');
+
+    this.deduplicateWindowHistory();
+  }
+
+  /** Collapses legacy jittered usage_window_history rows into 5-minute window_end_ts buckets. */
+  private deduplicateWindowHistory(): void {
+    const hasUnaligned = this.db
+      .prepare('SELECT 1 FROM usage_window_history WHERE (window_end_ts % 300000) != 0 LIMIT 1')
+      .get();
+    if (!hasUnaligned) return;
+
+    const rows = this.db
+      .prepare(
+        `SELECT account_id, window_type, window_start_ts, window_end_ts,
+                requests, input_tokens, output_tokens, cache_read_tokens, total_tokens,
+                max_used_pct, exhausted_at
+         FROM usage_window_history`
+      )
+      .all() as Array<any>;
+    if (!rows.length) return;
+
+    const merged = new Map<
+      string,
+      {
+        accountId: string;
+        windowType: string;
+        windowStartTs: number;
+        windowEndTs: number;
+        requests: number;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        totalTokens: number;
+        maxUsedPct: number | null;
+        exhaustedAt: number | null;
+      }
+    >();
+
+    for (const r of rows) {
+      const accountId = String(r.account_id);
+      const windowType = String(r.window_type);
+      const rawEnd = Number(r.window_end_ts);
+      const rawStart = Number(r.window_start_ts);
+      const bucketEnd = Math.round(rawEnd / 300_000) * 300_000;
+      const dur =
+        windowType === '5h'
+          ? 5 * 3600_000
+          : windowType === '7d'
+            ? 7 * 86_400_000
+            : Math.max(0, rawEnd - rawStart);
+      const bucketStart = bucketEnd - dur;
+      const key = `${accountId}\0${windowType}\0${bucketEnd}`;
+
+      const reqs = Number(r.requests) || 0;
+      const inTok = Number(r.input_tokens) || 0;
+      const outTok = Number(r.output_tokens) || 0;
+      const cacheTok = Number(r.cache_read_tokens) || 0;
+      const totTok = Number(r.total_tokens) || 0;
+      const pct = r.max_used_pct != null ? Number(r.max_used_pct) : null;
+      const exh = r.exhausted_at != null ? Number(r.exhausted_at) : null;
+
+      const cur = merged.get(key);
+      if (!cur) {
+        merged.set(key, {
+          accountId,
+          windowType,
+          windowStartTs: bucketStart,
+          windowEndTs: bucketEnd,
+          requests: reqs,
+          inputTokens: inTok,
+          outputTokens: outTok,
+          cacheReadTokens: cacheTok,
+          totalTokens: totTok,
+          maxUsedPct: pct,
+          exhaustedAt: exh,
+        });
+      } else {
+        cur.requests = Math.max(cur.requests, reqs);
+        cur.inputTokens = Math.max(cur.inputTokens, inTok);
+        cur.outputTokens = Math.max(cur.outputTokens, outTok);
+        cur.cacheReadTokens = Math.max(cur.cacheReadTokens, cacheTok);
+        cur.totalTokens = Math.max(cur.totalTokens, totTok);
+        if (pct != null) {
+          cur.maxUsedPct = cur.maxUsedPct == null ? pct : Math.max(cur.maxUsedPct, pct);
+        }
+        if (exh != null) {
+          cur.exhaustedAt = cur.exhaustedAt == null ? exh : Math.min(cur.exhaustedAt, exh);
+        }
+      }
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM usage_window_history');
+      const ins = this.db.prepare(
+        `INSERT INTO usage_window_history
+         (account_id, window_type, window_start_ts, window_end_ts, requests, input_tokens, output_tokens, cache_read_tokens, total_tokens, max_used_pct, exhausted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const m of merged.values()) {
+        ins.run(
+          m.accountId,
+          m.windowType,
+          m.windowStartTs,
+          m.windowEndTs,
+          m.requests,
+          m.inputTokens,
+          m.outputTokens,
+          m.cacheReadTokens,
+          m.totalTokens,
+          m.maxUsedPct,
+          m.exhaustedAt
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   private rowToAccount(r: any): ServerAccount {
@@ -1172,6 +1291,8 @@ export class Store {
       return null;
     };
 
+    const bucketEndTs = (ts: number): number => Math.round(ts / 300_000) * 300_000;
+
     const upsertHist = this.db.prepare(
       `INSERT INTO usage_window_history
        (account_id, window_type, window_start_ts, window_end_ts, requests, input_tokens, output_tokens, cache_read_tokens, total_tokens, max_used_pct, exhausted_at)
@@ -1187,7 +1308,11 @@ export class Store {
            WHEN excluded.max_used_pct IS NULL THEN usage_window_history.max_used_pct
            ELSE MAX(usage_window_history.max_used_pct, excluded.max_used_pct)
          END,
-         exhausted_at = COALESCE(usage_window_history.exhausted_at, excluded.exhausted_at)`
+         exhausted_at = CASE
+           WHEN usage_window_history.exhausted_at IS NULL THEN excluded.exhausted_at
+           WHEN excluded.exhausted_at IS NULL THEN usage_window_history.exhausted_at
+           ELSE MIN(usage_window_history.exhausted_at, excluded.exhausted_at)
+         END`
     );
 
     for (const b of cur.buckets) {
@@ -1200,29 +1325,31 @@ export class Store {
 
       // 1. If the previous reset timestamp elapsed or rolled forward to a new cycle, finalize the previous window
       if (Number.isFinite(prevResetMs) && (prevResetMs <= now || (Number.isFinite(curResetMs) && curResetMs - prevResetMs > 60_000))) {
-        const startTs = prevResetMs - dur;
-        const tot = this.accountUsageTotals(acc, startTs, prevResetMs);
+        const endTs = bucketEndTs(prevResetMs);
+        const startTs = endTs - dur;
+        const tot = this.accountUsageTotals(acc, prevResetMs - dur, prevResetMs);
         if (tot.requests > 0 || tot.totalTokens > 0 || (prev?.utilizationPercent ?? 0) > 0) {
           upsertHist.run(
             acc.id,
             wType,
             startTs,
-            prevResetMs,
+            endTs,
             tot.requests,
             tot.inputTokens,
             tot.outputTokens,
             tot.cacheReadTokens,
             tot.totalTokens,
             prev?.utilizationPercent ?? null,
-            prev?.isExhausted ? prevResetMs : null
+            prev?.isExhausted ? endTs : null
           );
         }
       }
 
       // 2. Track the active window if it has a valid future resetsAt and either usage or exhaustion
       if (Number.isFinite(curResetMs) && curResetMs > now) {
-        const startTs = curResetMs - dur;
-        const tot = this.accountUsageTotals(acc, startTs, now);
+        const endTs = bucketEndTs(curResetMs);
+        const startTs = endTs - dur;
+        const tot = this.accountUsageTotals(acc, Math.min(startTs, curResetMs - dur), now);
         const usedPct = b.utilizationPercent ?? null;
         const exhaustedAt = b.isExhausted || (usedPct != null && usedPct >= 99.5) ? now : null;
         if (tot.requests > 0 || tot.totalTokens > 0 || exhaustedAt != null) {
@@ -1230,7 +1357,7 @@ export class Store {
             acc.id,
             wType,
             startTs,
-            curResetMs,
+            endTs,
             tot.requests,
             tot.inputTokens,
             tot.outputTokens,

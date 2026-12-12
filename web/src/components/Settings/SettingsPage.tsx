@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { href, type Route } from '../../route';
-import { Badge, type PanelData } from '../common/bits';
+import { type PanelData } from '../common/bits';
 
 type CpaStatus = Awaited<ReturnType<typeof api.cpaStatus>>;
 type CpaPolicyData = Awaited<ReturnType<typeof api.cpaPolicy>>;
@@ -19,7 +19,7 @@ interface PolicyDraft {
   extractionWindowHours: number;
   minStandbyWeight: number;
   weightMinDwellSec: number;
-  providerModes: Record<'claude' | 'antigravity' | 'gemini', 'off' | 'shadow' | 'enforce'>;
+  providerModes: Record<string, 'off' | 'shadow' | 'enforce'>;
 }
 
 const POLICY_PRESETS: Array<{
@@ -27,12 +27,13 @@ const POLICY_PRESETS: Array<{
   label: string;
   desc: string;
   apply: (cur: PolicyDraft) => PolicyDraft;
+  matches: (draft: PolicyDraft) => boolean;
 }> = [
   {
     id: 'ban_safe_tokenmax',
     label: 'Ban-Safe Token-Maximizing',
     desc: 'Rotates by reset urgency, stops at 5% before 429s, 60s checks, 10m dwell.',
-    apply: () => ({
+    apply: (cur) => ({
       intervalSec: 60,
       burnRateMax: 15,
       rotationStrategy: 'burn_urgency',
@@ -45,8 +46,20 @@ const POLICY_PRESETS: Array<{
       extractionWindowHours: 24,
       minStandbyWeight: 10,
       weightMinDwellSec: 600,
-      providerModes: { claude: 'enforce', antigravity: 'shadow', gemini: 'shadow' },
+      providerModes: { ...cur.providerModes, claude: 'enforce', antigravity: 'shadow', gemini: 'shadow' },
     }),
+    matches: (d) =>
+      d.intervalSec === 60 &&
+      d.rotationStrategy === 'burn_urgency' &&
+      d.drainPct === 20 &&
+      d.drainRecoveryPct === 25 &&
+      d.hardStopPct === 5 &&
+      d.hardStopRecoveryPct === 8 &&
+      d.urgencyFloorPct === 21 &&
+      d.terminalFloorPct === 6 &&
+      d.extractionWindowHours === 24 &&
+      d.minStandbyWeight === 10 &&
+      d.weightMinDwellSec === 600,
   },
   {
     id: 'balanced',
@@ -64,6 +77,16 @@ const POLICY_PRESETS: Array<{
       terminalFloorPct: 6,
       weightMinDwellSec: 600,
     }),
+    matches: (d) =>
+      d.intervalSec === 60 &&
+      d.rotationStrategy === 'balanced' &&
+      d.drainPct === 20 &&
+      d.drainRecoveryPct === 25 &&
+      d.hardStopPct === 5 &&
+      d.hardStopRecoveryPct === 8 &&
+      d.urgencyFloorPct === 21 &&
+      d.terminalFloorPct === 6 &&
+      d.weightMinDwellSec === 600,
   },
   {
     id: 'high_util',
@@ -83,11 +106,31 @@ const POLICY_PRESETS: Array<{
       minStandbyWeight: 10,
       weightMinDwellSec: 600,
     }),
+    matches: (d) =>
+      d.intervalSec === 60 &&
+      d.rotationStrategy === 'burn_urgency' &&
+      d.drainPct === 10 &&
+      d.drainRecoveryPct === 15 &&
+      d.hardStopPct === 3 &&
+      d.hardStopRecoveryPct === 5 &&
+      d.urgencyFloorPct === 12 &&
+      d.terminalFloorPct === 4 &&
+      d.extractionWindowHours === 24 &&
+      d.minStandbyWeight === 10 &&
+      d.weightMinDwellSec === 600,
   },
 ];
 
 function draftFromPolicy(p: CpaPolicyData['policy']): PolicyDraft {
   const claudePro = { ...p.pro, ...(p.providers?.claude?.pro ?? {}) };
+  const providerModes: Record<string, 'off' | 'shadow' | 'enforce'> = {
+    claude: p.providers?.claude?.mode ?? 'enforce',
+    antigravity: p.providers?.antigravity?.mode ?? 'shadow',
+    gemini: p.providers?.gemini?.mode ?? 'shadow',
+  };
+  for (const [prov, ov] of Object.entries(p.providers ?? {})) {
+    if (ov?.mode) providerModes[prov] = ov.mode;
+  }
   return {
     intervalSec: p.intervalSec ?? 60,
     burnRateMax: p.burnRateMax ?? 15,
@@ -101,11 +144,7 @@ function draftFromPolicy(p: CpaPolicyData['policy']): PolicyDraft {
     extractionWindowHours: claudePro.extractionWindowHours ?? 24,
     minStandbyWeight: claudePro.minStandbyWeight ?? 10,
     weightMinDwellSec: claudePro.weightMinDwellSec ?? 600,
-    providerModes: {
-      claude: p.providers?.claude?.mode ?? 'enforce',
-      antigravity: p.providers?.antigravity?.mode ?? 'shadow',
-      gemini: p.providers?.gemini?.mode ?? 'shadow',
-    },
+    providerModes,
   };
 }
 
@@ -243,16 +282,33 @@ export const SettingsPage: React.FC<{
           ? { ...r, provider: 'claude', tier: 'pro' as const, managed: true }
           : r
       );
+      const linkedList = policyData.linkedProviders?.length ? policyData.linkedProviders : ['claude'];
+      const linkedSet = new Set(linkedList);
+      const nextProviders: Record<string, Record<string, unknown>> = {};
+      for (const [k, v] of Object.entries(base.providers ?? {})) {
+        nextProviders[k] = { ...v };
+      }
+      for (const prov of linkedList) {
+        const mode = policyDraft.providerModes[prov] ?? (prov === 'claude' ? 'enforce' : 'shadow');
+        nextProviders[prov] = {
+          ...(nextProviders[prov] ?? {}),
+          mode,
+          ...(prov === 'claude' ? { pro: proBlock } : {}),
+        };
+      }
+      for (const safeProv of ['antigravity', 'gemini'] as const) {
+        if (!linkedSet.has(safeProv)) {
+          nextProviders[safeProv] = {
+            ...(nextProviders[safeProv] ?? {}),
+            mode: 'shadow',
+          };
+        }
+      }
       await api.updateCpaPolicy({
         intervalSec: policyDraft.intervalSec,
         burnRateMax: policyDraft.burnRateMax,
         pro: proBlock,
-        providers: {
-          ...(base.providers ?? {}),
-          claude: { mode: policyDraft.providerModes.claude, pro: proBlock },
-          antigravity: { ...(base.providers?.antigravity ?? {}), mode: policyDraft.providerModes.antigravity },
-          gemini: { ...(base.providers?.gemini ?? {}), mode: policyDraft.providerModes.gemini },
-        },
+        providers: nextProviders,
         classificationRules: nextRules,
       });
       await loadPolicy();
@@ -278,9 +334,12 @@ export const SettingsPage: React.FC<{
     }
   };
 
-  const lv = data.levels;
   // Enforce needs CLIProxy's weighted-round-robin strategy; otherwise the engine only logs decisions.
   const enforcePaused = data.overview?.mode === 'enforce' && data.overview?.writesBlockedReason === 'strategy';
+  const linkedProviders = policyData?.linkedProviders?.length ? policyData.linkedProviders : ['claude'];
+  const masterMode = (cpa?.routingMode ?? policyData?.effectiveMode ?? 'shadow') as 'off' | 'shadow' | 'enforce';
+  const masterEnforce = masterMode === 'enforce';
+  const activePresetId = policyDraft ? (POLICY_PRESETS.find((p) => p.matches(policyDraft))?.id ?? null) : null;
   return (
     <>
       {focus && (
@@ -298,38 +357,6 @@ export const SettingsPage: React.FC<{
           {cpa?.enabled ? (
             <>
               <div className="kv"><span className="muted">URL</span><span>{data.gateways.cliproxyUrl ?? '-'}</span></div>
-              <div className="kv">
-                <span className="muted has-tip" title={ROUTING_MODE_TIP}>FQD routing mode</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <div className="seg-group" role="group" aria-label="FQD routing mode">
-                    <button
-                      type="button"
-                      className={cpa.routingMode === 'off' ? 'on' : ''}
-                      disabled={busy}
-                      onClick={() => changeRoutingMode('off')}
-                    >
-                      Off
-                    </button>
-                    <button
-                      type="button"
-                      className={cpa.routingMode === 'shadow' ? 'on' : ''}
-                      disabled={busy}
-                      onClick={() => changeRoutingMode('shadow')}
-                    >
-                      Observe
-                    </button>
-                    <button
-                      type="button"
-                      className={cpa.routingMode === 'enforce' ? 'on' : ''}
-                      disabled={busy}
-                      onClick={() => changeRoutingMode('enforce')}
-                    >
-                      Enforce
-                    </button>
-                  </div>
-                  {enforcePaused ? ' (paused)' : ''}
-                </span>
-              </div>
               <div className="kv"><span className="muted has-tip" title="The routing strategy configured in CLIProxy, read from its management API.">CLIProxy strategy</span><span>{data.overview?.routingStrategy ?? '-'}</span></div>
               {enforcePaused && (
                 <div className="banner warn" style={{ margin: '8px 0', display: 'block' }}>
@@ -373,23 +400,55 @@ export const SettingsPage: React.FC<{
         </div>
       </div>
 
-      {policyData && policyDraft && (
+      {cpa?.enabled && policyData && policyDraft && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="section-head">
             <div>
-              <h2>Routing &amp; Token-Maximizing Policy</h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h2>CLIProxy Routing Policy</h2>
+                <span className="badge b-readonly">CLIProxy only</span>
+              </div>
               <span className="muted small">
                 Choose a preset or adjust drain / hard-stop percentages directly — saved to <code>watermark-policy.yaml</code> and applied immediately.
               </span>
             </div>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={busy || !policyDirty || !policyData.writable}
-              onClick={savePolicy}
-            >
-              {busy ? 'Saving…' : 'Save policy'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div className="seg-group" role="group" aria-label="FQD routing mode" title={ROUTING_MODE_TIP}>
+                <button
+                  type="button"
+                  className={masterMode === 'off' ? 'on' : ''}
+                  disabled={busy}
+                  onClick={() => changeRoutingMode('off')}
+                >
+                  Off
+                </button>
+                <button
+                  type="button"
+                  className={masterMode === 'shadow' ? 'on' : ''}
+                  disabled={busy}
+                  onClick={() => changeRoutingMode('shadow')}
+                >
+                  Observe
+                </button>
+                <button
+                  type="button"
+                  className={masterMode === 'enforce' ? 'on' : ''}
+                  disabled={busy}
+                  onClick={() => changeRoutingMode('enforce')}
+                >
+                  Enforce
+                </button>
+              </div>
+              {enforcePaused && <span className="muted small">(paused)</span>}
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || !policyDirty || !policyData.writable}
+                onClick={savePolicy}
+              >
+                {busy ? 'Saving…' : 'Save policy'}
+              </button>
+            </div>
           </div>
 
           {policyData.unmanagedAccounts.length > 0 && (
@@ -403,42 +462,29 @@ export const SettingsPage: React.FC<{
             </div>
           )}
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '10px 0 14px' }}>
-            {POLICY_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className="btn"
-                title={preset.desc}
-                disabled={busy}
-                onClick={() => updateDraft((cur) => preset.apply(cur))}
-              >
-                {preset.label}
-              </button>
-            ))}
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, margin: '10px 0 14px' }}>
+            {POLICY_PRESETS.map((preset) => {
+              const isActive = activePresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={isActive ? 'btn on' : 'btn'}
+                  aria-pressed={isActive}
+                  title={preset.desc}
+                  disabled={busy}
+                  onClick={() => updateDraft((cur) => preset.apply(cur))}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            {!activePresetId && <span className="badge b-tight">Custom</span>}
           </div>
 
           <div className="grid-auto n2" style={{ gap: 16 }}>
             <div>
-              <div style={{ marginBottom: 8 }}><strong>Burn &amp; Rotation Thresholds</strong></div>
-              <div className="kv">
-                <span className="muted">Strategy</span>
-                <select
-                  className="sel"
-                  aria-label="Rotation strategy"
-                  value={policyDraft.rotationStrategy}
-                  disabled={busy}
-                  onChange={(e) =>
-                    updateDraft((cur) => ({
-                      ...cur,
-                      rotationStrategy: e.target.value as 'balanced' | 'burn_urgency',
-                    }))
-                  }
-                >
-                  <option value="burn_urgency">Token-Maximizing (burn urgency)</option>
-                  <option value="balanced">Balanced (even weights)</option>
-                </select>
-              </div>
+              <div style={{ marginBottom: 8 }}><strong>Burn Thresholds</strong></div>
               <div className="kv">
                 <span className="muted has-tip" title="Slows an account down to weight 1 when remaining quota drops below this percentage. Recovery and urgency floors adjust automatically.">
                   Drain below (%)
@@ -473,8 +519,84 @@ export const SettingsPage: React.FC<{
                   <strong style={{ minWidth: 38, textAlign: 'right' }}>{policyDraft.hardStopPct}%</strong>
                 </span>
               </div>
-              <div className="kv">
-                <span className="muted has-tip" title="Hours before weekly reset when Token-Maximizing gradually lowers the reserve floor to use expiring quota.">
+            </div>
+
+            <div>
+              <div style={{ marginBottom: 6 }}><strong>Providers to enforce</strong></div>
+              {!masterEnforce && (
+                <div className="muted small" style={{ marginBottom: 6 }}>
+                  Observing only — no weights written
+                </div>
+              )}
+              {linkedProviders.map((prov) => {
+                const label = prov === 'deepseek' ? 'DeepSeek' : prov.charAt(0).toUpperCase() + prov.slice(1);
+                const checked = (policyDraft.providerModes[prov] ?? (prov === 'claude' ? 'enforce' : 'shadow')) === 'enforce';
+                return (
+                  <label
+                    key={prov}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '3px 0',
+                      opacity: masterEnforce ? 1 : 0.5,
+                      cursor: masterEnforce ? 'pointer' : 'not-allowed',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy || !masterEnforce}
+                      onChange={(e) =>
+                        updateDraft((cur) => ({
+                          ...cur,
+                          providerModes: {
+                            ...cur.providerModes,
+                            [prov]: e.target.checked ? 'enforce' : 'shadow',
+                          },
+                        }))
+                      }
+                    />
+                    <span>{label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="muted small" style={{ marginTop: 10 }}>
+            {policyDraft.rotationStrategy === 'burn_urgency' ? 'Rotates by weekly reset urgency' : 'Balanced even rotation'}
+            {' · '}
+            Drains ≤ {policyDraft.drainPct}%
+            {' · '}
+            Stops ≤ {policyDraft.hardStopPct}%
+            {' · '}
+            Checks every {policyDraft.intervalSec % 60 === 0 && policyDraft.intervalSec > 60 ? `${policyDraft.intervalSec / 60}m` : `${policyDraft.intervalSec}s`}
+          </div>
+
+          <details style={{ marginTop: 12 }}>
+            <summary className="muted small" style={{ cursor: 'pointer' }}>Customize thresholds</summary>
+            <div className="grid-auto n3" style={{ gap: 12, marginTop: 10 }}>
+              <label className="kv">
+                <span className="muted small">Strategy</span>
+                <select
+                  className="sel"
+                  aria-label="Rotation strategy"
+                  value={policyDraft.rotationStrategy}
+                  disabled={busy}
+                  onChange={(e) =>
+                    updateDraft((cur) => ({
+                      ...cur,
+                      rotationStrategy: e.target.value as 'balanced' | 'burn_urgency',
+                    }))
+                  }
+                >
+                  <option value="burn_urgency">Token-Maximizing (burn urgency)</option>
+                  <option value="balanced">Balanced (even weights)</option>
+                </select>
+              </label>
+              <label className="kv">
+                <span className="muted small has-tip" title="Hours before weekly reset when Token-Maximizing gradually lowers the reserve floor to use expiring quota.">
                   Extraction window
                 </span>
                 <select
@@ -489,9 +611,9 @@ export const SettingsPage: React.FC<{
                   <option value={48}>Last 48 hours</option>
                   <option value={72}>Last 72 hours</option>
                 </select>
-              </div>
-              <div className="kv">
-                <span className="muted has-tip" title="How often FQD evaluates watermark weights. 60s keeps probe traffic conservative.">
+              </label>
+              <label className="kv">
+                <span className="muted small has-tip" title="How often FQD evaluates watermark weights. 60s keeps probe traffic conservative.">
                   Check interval
                 </span>
                 <select
@@ -506,46 +628,7 @@ export const SettingsPage: React.FC<{
                   <option value={120}>Every 2 minutes</option>
                   <option value={300}>Every 5 minutes</option>
                 </select>
-              </div>
-            </div>
-
-            <div>
-              <div style={{ marginBottom: 8 }}>
-                <strong>Per-Provider Mode</strong>{' '}
-                <span className="muted small">(active when global mode above is Enforce)</span>
-              </div>
-              {(['claude', 'antigravity', 'gemini'] as const).map((prov) => (
-                <div className="kv" key={prov}>
-                  <span className="muted" style={{ textTransform: 'capitalize' }}>{prov}</span>
-                  <div className="seg-group" role="group" aria-label={`${prov} routing mode`}>
-                    {(['off', 'shadow', 'enforce'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={policyDraft.providerModes[prov] === m ? 'on' : ''}
-                        disabled={busy}
-                        onClick={() =>
-                          updateDraft((cur) => ({
-                            ...cur,
-                            providerModes: { ...cur.providerModes, [prov]: m },
-                          }))
-                        }
-                      >
-                        {m === 'off' ? 'Off' : m === 'shadow' ? 'Observe' : 'Enforce'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-              <p className="muted small" style={{ margin: '10px 0 0' }}>
-                Safe defaults: keep <strong>Antigravity</strong> and <strong>Gemini</strong> in <strong>Observe</strong> while enforcing <strong>Claude</strong>.
-              </p>
-            </div>
-          </div>
-
-          <details style={{ marginTop: 12 }}>
-            <summary className="muted small" style={{ cursor: 'pointer' }}>Advanced thresholds</summary>
-            <div className="grid-auto n3" style={{ gap: 12, marginTop: 10 }}>
+              </label>
               <label className="kv">
                 <span className="muted small">Drain recovery (%)</span>
                 <input
@@ -555,6 +638,7 @@ export const SettingsPage: React.FC<{
                   min={policyDraft.drainPct + 1}
                   max={100}
                   value={policyDraft.drainRecoveryPct}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, drainRecoveryPct: Number(e.target.value) }))}
                 />
               </label>
@@ -567,6 +651,7 @@ export const SettingsPage: React.FC<{
                   min={policyDraft.hardStopPct + 1}
                   max={policyDraft.drainPct - 1}
                   value={policyDraft.hardStopRecoveryPct}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, hardStopRecoveryPct: Number(e.target.value) }))}
                 />
               </label>
@@ -579,6 +664,7 @@ export const SettingsPage: React.FC<{
                   min={policyDraft.drainPct + 1}
                   max={100}
                   value={policyDraft.urgencyFloorPct}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, urgencyFloorPct: Number(e.target.value) }))}
                 />
               </label>
@@ -591,6 +677,7 @@ export const SettingsPage: React.FC<{
                   min={policyDraft.hardStopPct + 1}
                   max={policyDraft.urgencyFloorPct - 1}
                   value={policyDraft.terminalFloorPct}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, terminalFloorPct: Number(e.target.value) }))}
                 />
               </label>
@@ -603,6 +690,7 @@ export const SettingsPage: React.FC<{
                   min={0}
                   max={3600}
                   value={policyDraft.weightMinDwellSec}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, weightMinDwellSec: Number(e.target.value) }))}
                 />
               </label>
@@ -615,6 +703,7 @@ export const SettingsPage: React.FC<{
                   min={2}
                   max={100}
                   value={policyDraft.minStandbyWeight}
+                  disabled={busy}
                   onChange={(e) => updateDraft((cur) => ({ ...cur, minStandbyWeight: Number(e.target.value) }))}
                 />
               </label>
@@ -673,19 +762,6 @@ export const SettingsPage: React.FC<{
               />
               <span>{data.cpaActiveOnlyPolling ?? true ? 'Enabled' : 'Disabled'}</span>
             </label>
-          </div>
-
-          <div style={{ paddingTop: 12 }}>
-            <div style={{ marginBottom: 4 }}>
-              <strong>Status levels</strong> <span className="muted small">(derived from active routing policy)</span>
-            </div>
-            <div className="lvl head"><span /><span>Pro tier</span><span>Non-Pro tier</span></div>
-            <div className="lvl"><span><Badge status="healthy" /></span><span>above {lv.pro.tightPct}%</span><span>above {lv.nonPro.tightPct}%</span></div>
-            <div className="lvl"><span><Badge status="tight" /></span><span>{lv.pro.tightPct}% or less (drain)</span><span>{lv.nonPro.tightPct}% or less (drain)</span></div>
-            <div className="lvl"><span><Badge status="exhausted" /></span><span>{lv.pro.exhaustedPct}% or less (hard stop)</span><span>{lv.nonPro.exhaustedPct}% or less (hard stop)</span></div>
-            <p className="muted small" style={{ margin: '8px 0 0' }}>
-              Adjust thresholds in <strong>Routing &amp; Token-Maximizing Policy</strong> above or in <code>CPA_WATERMARK_POLICY_FILE</code>.
-            </p>
           </div>
         </div>
         <div className="card">
