@@ -1083,6 +1083,112 @@ export function safeWatchDir(
   return null;
 }
 
+/**
+ * Serializes a validated FullWatermarkPolicy to clean snake_case YAML.
+ */
+export function serializePolicyToYaml(policy: FullWatermarkPolicy): string {
+  const serializePro = (p: Partial<FullWatermarkPolicy['pro']>) => {
+    const out: Record<string, unknown> = {};
+    if (p.drainPct !== undefined) out.drain_pct = p.drainPct;
+    if (p.drainRecoveryPct !== undefined) out.drain_recovery_pct = p.drainRecoveryPct;
+    if (p.hardStopPct !== undefined) out.hard_stop_pct = p.hardStopPct;
+    if (p.hardStopRecoveryPct !== undefined) out.hard_stop_recovery_pct = p.hardStopRecoveryPct;
+    if (p.fallbackMinDwellSec !== undefined) out.fallback_min_dwell_sec = p.fallbackMinDwellSec;
+    if (p.recoveryDwellSec !== undefined) out.recovery_dwell_sec = p.recoveryDwellSec;
+    if (p.rotationStrategy !== undefined) out.rotation_strategy = p.rotationStrategy;
+    if (p.urgencyFloorPct !== undefined) out.urgency_floor_pct = p.urgencyFloorPct;
+    if (p.terminalFloorPct !== undefined) out.terminal_floor_pct = p.terminalFloorPct;
+    if (p.extractionWindowHours !== undefined) out.extraction_window_hours = p.extractionWindowHours;
+    if (p.minStandbyWeight !== undefined) out.min_standby_weight = p.minStandbyWeight;
+    if (p.weightSteps !== undefined) out.weight_steps = p.weightSteps;
+    if (p.weightMinDwellSec !== undefined) out.weight_min_dwell_sec = p.weightMinDwellSec;
+    return out;
+  };
+  const serializeNonPro = (np: Partial<FullWatermarkPolicy['nonPro']>) => {
+    const out: Record<string, unknown> = {};
+    if (np.drainPct !== undefined) out.drain_pct = np.drainPct;
+    if (np.drainRecoveryPct !== undefined) out.drain_recovery_pct = np.drainRecoveryPct;
+    if (np.hardStopPct !== undefined) out.hard_stop_pct = np.hardStopPct;
+    if (np.hardStopRecoveryPct !== undefined) out.hard_stop_recovery_pct = np.hardStopRecoveryPct;
+    return out;
+  };
+  const doc: Record<string, unknown> = {
+    mode: policy.mode,
+    interval_sec: policy.intervalSec,
+    apply_latency_sec: policy.applyLatencySec,
+    burn_rate_max: policy.burnRateMax,
+    pro: serializePro(policy.pro),
+    non_pro: serializeNonPro(policy.nonPro),
+  };
+  if (policy.advisory) {
+    doc.advisory = {
+      enabled: policy.advisory.enabled,
+      maximize_min_remaining_pct: policy.advisory.maximizeMinRemainingPct,
+      conserve_max_remaining_pct: policy.advisory.conserveMaxRemainingPct,
+      extraction_window_hours: policy.advisory.extractionWindowHours,
+      short_window_extraction_hours: policy.advisory.shortWindowExtractionHours,
+    };
+  }
+  if (policy.providers && Object.keys(policy.providers).length > 0) {
+    const provs: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(policy.providers)) {
+      if (!v) continue;
+      const entry: Record<string, unknown> = {};
+      if (v.mode !== undefined) entry.mode = v.mode;
+      if (v.pro && Object.keys(v.pro).length > 0) entry.pro = serializePro(v.pro);
+      if (v.nonPro && Object.keys(v.nonPro).length > 0) entry.non_pro = serializeNonPro(v.nonPro);
+      if (v.advisory && Object.keys(v.advisory).length > 0) {
+        const adv: Record<string, unknown> = {};
+        if (v.advisory.enabled !== undefined) adv.enabled = v.advisory.enabled;
+        if (v.advisory.maximizeMinRemainingPct !== undefined) adv.maximize_min_remaining_pct = v.advisory.maximizeMinRemainingPct;
+        if (v.advisory.conserveMaxRemainingPct !== undefined) adv.conserve_max_remaining_pct = v.advisory.conserveMaxRemainingPct;
+        if (v.advisory.extractionWindowHours !== undefined) adv.extraction_window_hours = v.advisory.extractionWindowHours;
+        if (v.advisory.shortWindowExtractionHours !== undefined) adv.short_window_extraction_hours = v.advisory.shortWindowExtractionHours;
+        entry.advisory = adv;
+      }
+      provs[k] = entry;
+    }
+    if (Object.keys(provs).length > 0) doc.providers = provs;
+  }
+  doc.classification_rules = policy.classificationRules.map((r) => ({
+    pattern: r.pattern,
+    provider: r.provider,
+    tier: r.tier,
+    modality: r.modality,
+    managed: r.managed,
+  }));
+  return yaml.stringify(doc, { indent: 2 });
+}
+
+/**
+ * Guarded atomic write where allowedRoots check dominates the filesystem sink.
+ */
+export function safeWriteFileAtomic(
+  rawPath: string,
+  content: string,
+  allowedRoots: readonly string[]
+): string | null {
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > MAX_POLICY_PATH_LENGTH || rawPath.includes('\0')) {
+    return null;
+  }
+  if (Buffer.byteLength(content, 'utf8') > MAX_POLICY_FILE_SIZE) {
+    return null;
+  }
+  const resolved = path.resolve(rawPath);
+  for (const root of allowedRoots) {
+    const rootResolved = path.resolve(root);
+    if (resolved.startsWith(rootResolved + path.sep)) {
+      const dir = path.dirname(resolved);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${resolved}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o644 });
+      fs.renameSync(tmp, resolved);
+      return resolved;
+    }
+  }
+  return null;
+}
+
 export interface CpaPolicyLoaderOptions {
   customFilePath?: string;
   debounceMs?: number;
@@ -1226,6 +1332,70 @@ export class CpaPolicyLoader {
    */
   public getLastFileHash(): string | null {
     return this.lastFileHash;
+  }
+
+  /**
+   * Resolves the target policy file path for writing, if allowed by allowedRoots.
+   */
+  public getWritablePath(): string | null {
+    const candidate =
+      this.resolvedPath ||
+      this.customFilePath ||
+      process.env.CPA_WATERMARK_POLICY_FILE ||
+      path.resolve(process.env.DATA_DIR || 'data', 'watermark-policy.yaml');
+    if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > MAX_POLICY_PATH_LENGTH || candidate.includes('\0')) {
+      return null;
+    }
+    const resolved = path.resolve(candidate);
+    for (const root of this.allowedRoots) {
+      const rootResolved = path.resolve(root);
+      if (resolved.startsWith(rootResolved + path.sep)) {
+        return resolved;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Validates, atomically writes, and immediately reloads a policy update.
+   */
+  public savePolicy(
+    candidatePolicy: unknown
+  ): { ok: true; policy: FullWatermarkPolicy; path: string } | { ok: false; errors: string[] } {
+    const validation = validateWatermarkPolicy(candidatePolicy);
+    if (!validation.ok) {
+      return { ok: false, errors: validation.errors };
+    }
+    const targetPath = this.getWritablePath();
+    if (!targetPath) {
+      return { ok: false, errors: ['Policy file path is not writable or outside allowed directories'] };
+    }
+    const yamlContent = serializePolicyToYaml(validation.policy);
+    // Re-parse serialized YAML to guarantee round-trip validity before touching disk.
+    const roundTrip = validateWatermarkPolicy(yaml.parse(yamlContent));
+    if (!roundTrip.ok) {
+      return { ok: false, errors: roundTrip.errors };
+    }
+    const oldPolicy = structuredClone(this.currentPolicy);
+    let writtenPath: string | null;
+    try {
+      writtenPath = safeWriteFileAtomic(targetPath, yamlContent, this.allowedRoots);
+    } catch (err) {
+      return {
+        ok: false,
+        errors: [`Failed to write policy file: ${err instanceof Error ? err.message : String(err)}`],
+      };
+    }
+    if (!writtenPath) {
+      return { ok: false, errors: ['Policy file path rejected by allowed roots guard'] };
+    }
+    this.resolvedPath = writtenPath;
+    this.currentPolicy = roundTrip.policy;
+    this.lastFileHash = this.computeHash(yamlContent);
+    this.lastErrorSignature = null;
+    const effective = this.getPolicy();
+    this.notifyChange(effective, oldPolicy);
+    return { ok: true, policy: effective, path: writtenPath };
   }
 
   private fallbackToShadow(): void {

@@ -1437,4 +1437,43 @@ export class CpaWatermarkService {
       statusLevels: statusLevelsOf(policy),
     };
   }
+
+  /**
+   * Re-enables watermark management on linked CPA accounts that were marked
+   * managed: false (e.g. after a transient 400 or manual weight edit), syncing
+   * routing.applied to the credential's current CLIProxy weight so drift detection
+   * does not immediately flip managed back to false.
+   */
+  public async remanageAccounts(accountId?: string): Promise<string[]> {
+    const links = this.store.listCpaLinks().filter((l) => l.state === 'linked');
+    const targetLinks = accountId ? links.filter((l) => l.accountId === accountId) : links;
+    let cpaEntries: CpaCredential[] = [];
+    try {
+      const listRes = await this.transport.listCredentials();
+      cpaEntries = listRes.files || [];
+    } catch {
+      // Proceed with fallback weight sync if CLIProxy is momentarily unreachable.
+    }
+    const updated: string[] = [];
+    for (const link of targetLinks) {
+      let routing: LinkRoutingState = {};
+      if (link.routingJson) {
+        try {
+          routing = JSON.parse(link.routingJson);
+        } catch {
+          routing = {};
+        }
+      }
+      if (!accountId && routing.managed !== false) continue;
+      const entry = cpaEntries.find(
+        (e) => e.name === link.cpaName || e.auth_index === link.authIndex
+      );
+      const currentWeight = typeof entry?.weight === 'number' ? entry.weight : (routing.applied ?? 1);
+      routing.managed = true;
+      routing.applied = currentWeight;
+      this.store.updateCpaLinkRouting(link.accountId, routing);
+      updated.push(link.accountId);
+    }
+    return updated;
+  }
 }

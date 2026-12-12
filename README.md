@@ -176,7 +176,7 @@ One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** wit
 
 <img src="docs/screenshots/settings.png" width="92%" alt="Settings page with CLIProxy, LiteLLM, Telegram, Local Linux Ingest and Reset-Period History cards" />
 
-Connection status and address of **CLIProxy**, **LiteLLM**, and **Local Linux Ingest** (active local accounts and reporting hosts) in the top row; **Preferences** (polling interval / `Manual only` with preserved auto interval and Path B usage continuity, **Active-only CPA polling**, **Refresh now**, and policy status levels) alongside **Node Access & IP Allowlist** (unauthenticated read-only IP/CIDR allowlist and revocable **Node Tokens**) in the middle row; and **Telegram alerts** + **Reset-Period History** retention (default **180 days**, configurable `30`–`730` days; raw per-request logs retained for `30` days in SQLite) in the bottom row. The green/amber/red dots next to **CLIProxy**, **LiteLLM**, and **Local Push** at the top of every page link directly to their respective cards on this page.
+Connection status and address of **CLIProxy**, **LiteLLM**, and **Local Linux Ingest** (active local accounts and reporting hosts) in the top row; **Routing & Token-Maximizing Policy** (one-click presets such as *Ban-Safe Token-Maximizing*, drain/hard-stop percentage sliders with automatic safe recovery bounds, extraction window, per-provider `Off | Observe | Enforce` toggles, and 1-click *Re-manage all* for unmanaged CLIProxy accounts) right below; **Preferences** (polling interval / `Manual only` with preserved auto interval and Path B usage continuity, **Active-only CPA polling**, **Refresh now**, and policy status levels) alongside **Node Access & IP Allowlist** (unauthenticated read-only IP/CIDR allowlist and revocable **Node Tokens**); and **Telegram alerts** + **Reset-Period History** retention (default **180 days**, configurable `30`–`730` days; raw per-request logs retained for `30` days in SQLite) in the bottom row. The green/amber/red dots next to **CLIProxy**, **LiteLLM**, and **Local Push** at the top of every page link directly to their respective cards on this page.
 
 ---
 
@@ -201,7 +201,7 @@ FQD always computes a status for every account. Whether it also changes routing 
 
    Restart CLIProxy. Every credential starts with weight 1, so traffic is shared exactly as before until FQD changes a weight. Session affinity settings keep working.
 
-2. **Write a policy file** (optional). Copy [`deploy/policy.example.yaml`](deploy/policy.example.yaml), set `CPA_WATERMARK_POLICY_FILE` to its path, and adjust the levels and tiers. FQD reloads the file when it changes.
+2. **Configure your routing policy in Settings** (or edit a YAML file). Open **Settings → Routing & Token-Maximizing Policy** to pick a preset (*Ban-Safe Token-Maximizing*, *Balanced*, or *High Utilization*), adjust drain / hard-stop percentages with sliders, and set per-provider `Off | Observe | Enforce` modes — FQD validates, writes `watermark-policy.yaml` atomically, and hot-reloads immediately without a restart. (You can also edit the file pointed to by `CPA_WATERMARK_POLICY_FILE` directly; see [`deploy/policy.example.yaml`](deploy/policy.example.yaml).)
 
 3. **Watch it in `shadow` first.** Leave the mode at `shadow` for a while and check that the statuses on Accounts match what you expect.
 
@@ -266,6 +266,8 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Node Tok
 | `GET /api/usage/allowances` | `API_TOKEN` | Provider `5h`/`7d` medians & peaks, per-account burn vs. projected full-cycle allowance, and cycle-over-cycle trend. |
 | `GET /api/accounts/:id/usage` | `API_TOKEN` | Per-account `5h`/`24h`/`7d`/`30d` totals, current reset-period burn, and completed reset-period history. |
 | `POST /api/cpa/hold` / `POST /api/accounts/:id/hold` | `API_TOKEN` | Timed `airgap` / `quarantine` / `none` holds (`ttlSeconds` `60s`–`30d`) across CPA, native, and `local_linux` accounts. |
+| `GET/PUT /api/cpa/policy` | `API_TOKEN` | Read or update the watermark / token-maximizing routing policy (validated, atomically saved to `watermark-policy.yaml`, and hot-reloaded); also reports any active `unmanaged` CLIProxy accounts. |
+| `POST /api/cpa/manage` | `API_TOKEN` | Re-enables watermark management (`managed: true`) and syncs `applied` weights for unmanaged CLIProxy accounts. |
 | `GET/POST/DELETE /api/nodes/tokens` | `API_TOKEN` | List, create, and revoke scoped Bearer tokens for non-allowlisted nodes. |
 | `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |

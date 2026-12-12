@@ -241,6 +241,78 @@ export const api = {
   usageAllowances: () => call<AllowancesReport>('/api/usage/allowances'),
   accountUsage: (id: string) => call<AccountUsageDetail>(`/api/accounts/${encodeURIComponent(id)}/usage`),
   cpaStatus: () => call<{ enabled: boolean; lastDiscoveryAt: number | string | null; lastDiscoveryOk: boolean; routingMode?: string }>('/api/cpa/status'),
+  cpaPolicy: () =>
+    call<{
+      policy: {
+        mode: 'off' | 'shadow' | 'enforce';
+        intervalSec: number;
+        applyLatencySec: number;
+        burnRateMax: number;
+        pro: {
+          drainPct: number;
+          drainRecoveryPct: number;
+          hardStopPct: number;
+          hardStopRecoveryPct: number;
+          fallbackMinDwellSec: number;
+          recoveryDwellSec: number;
+          rotationStrategy: 'balanced' | 'burn_urgency';
+          urgencyFloorPct: number;
+          terminalFloorPct: number;
+          extractionWindowHours: number;
+          minStandbyWeight: number;
+          weightSteps: number[];
+          weightMinDwellSec: number;
+        };
+        nonPro: {
+          drainPct: number;
+          drainRecoveryPct: number;
+          hardStopPct: number;
+          hardStopRecoveryPct: number;
+        };
+        providers?: Record<
+          string,
+          {
+            mode?: 'off' | 'shadow' | 'enforce';
+            pro?: Partial<{
+              drainPct: number;
+              drainRecoveryPct: number;
+              hardStopPct: number;
+              hardStopRecoveryPct: number;
+              fallbackMinDwellSec: number;
+              recoveryDwellSec: number;
+              rotationStrategy: 'balanced' | 'burn_urgency';
+              urgencyFloorPct: number;
+              terminalFloorPct: number;
+              extractionWindowHours: number;
+              minStandbyWeight: number;
+              weightSteps: number[];
+              weightMinDwellSec: number;
+            }>;
+          }
+        >;
+        classificationRules: Array<{
+          pattern: string;
+          provider: string;
+          tier: 'pro' | 'non_pro';
+          modality: 'subscription_pool' | 'budgeted_allowance' | 'direct_api';
+          managed: boolean;
+        }>;
+      };
+      effectiveMode: 'off' | 'shadow' | 'enforce';
+      resolvedPath: string | null;
+      writable: boolean;
+      unmanagedAccounts: Array<{ accountId: string; name: string; cpaName: string }>;
+    }>('/api/cpa/policy'),
+  updateCpaPolicy: (patch: Record<string, unknown>) =>
+    call<{ ok: true; policy: any; effectiveMode: 'off' | 'shadow' | 'enforce'; path: string }>('/api/cpa/policy', {
+      method: 'PUT',
+      body: json(patch),
+    }),
+  cpaRemanage: (accountId?: string) =>
+    call<{ ok: true; managedCount: number; accounts: string[] }>('/api/cpa/manage', {
+      method: 'POST',
+      body: json(accountId ? { accountId } : {}),
+    }),
   telegramTest: () => call<{ ok: true }>('/api/telegram/test', { method: 'POST' }),
   cpaOverview: () => call<WatermarkFleetOverview>('/api/cpa/overview'),
   cpaHold: (req: { accountId: string; hold: ManualHoldType; reason?: string; ttlSeconds?: number; ttl?: number; actor?: string }) =>

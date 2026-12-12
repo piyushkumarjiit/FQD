@@ -1110,6 +1110,102 @@ async function handleApi(
     return send(res, 200, { history });
   }
 
+  if (path === '/api/cpa/policy' && method === 'GET') {
+    const loader = deps.policyLoader ?? cpaWatermarkService?.getPolicyLoader();
+    const rawPolicy = loader ? loader.getRawPolicy() : activePolicy();
+    const effective = activePolicy();
+    const links = store.listCpaLinks().filter((l) => l.state === 'linked');
+    const unmanagedAccounts: Array<{ accountId: string; name: string; cpaName: string }> = [];
+    for (const link of links) {
+      const acc = store.getAccount(link.accountId);
+      if (!acc || !acc.isActive) continue;
+      let routing: Record<string, unknown> = {};
+      if (link.routingJson) {
+        try {
+          routing = JSON.parse(link.routingJson);
+        } catch {}
+      }
+      if (routing.managed === false) {
+        unmanagedAccounts.push({ accountId: acc.id, name: acc.name, cpaName: link.cpaName });
+      }
+    }
+    return send(res, 200, {
+      policy: rawPolicy,
+      effectiveMode: effective.mode,
+      resolvedPath: loader?.getResolvedPath() ?? null,
+      writable: Boolean(loader?.getWritablePath()),
+      unmanagedAccounts,
+    });
+  }
+
+  if (path === '/api/cpa/policy' && method === 'PUT') {
+    const loader = deps.policyLoader ?? cpaWatermarkService?.getPolicyLoader();
+    if (!loader) {
+      return send(res, 503, { error: 'Policy loader is not available' });
+    }
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return send(res, 400, { error: 'Request body must be a JSON object' });
+    }
+    const base = loader.getRawPolicy();
+    const merged: Record<string, unknown> = {
+      ...base,
+      ...(body.mode !== undefined ? { mode: body.mode } : {}),
+      ...(body.intervalSec !== undefined ? { intervalSec: body.intervalSec } : {}),
+      ...(body.applyLatencySec !== undefined ? { applyLatencySec: body.applyLatencySec } : {}),
+      ...(body.burnRateMax !== undefined ? { burnRateMax: body.burnRateMax } : {}),
+      ...(body.pro && typeof body.pro === 'object' ? { pro: { ...base.pro, ...body.pro } } : {}),
+      ...(body.nonPro && typeof body.nonPro === 'object' ? { nonPro: { ...base.nonPro, ...body.nonPro } } : {}),
+      ...(body.providers && typeof body.providers === 'object' ? { providers: body.providers } : {}),
+      ...(Array.isArray(body.classificationRules) ? { classificationRules: body.classificationRules } : {}),
+    };
+    // Guard against overly aggressive polling intervals from UI edits.
+    const intervalNum = Number(merged.intervalSec);
+    if (!Number.isFinite(intervalNum) || intervalNum < 30 || intervalNum > 3600) {
+      return send(res, 400, { error: 'intervalSec must be between 30 and 3600 seconds' });
+    }
+    const result = loader.savePolicy(merged);
+    if (!result.ok) {
+      return send(res, 400, { error: result.errors[0] || 'Invalid policy', errors: result.errors });
+    }
+    quotaCache?.invalidateImmediate();
+    return send(res, 200, {
+      ok: true,
+      policy: loader.getRawPolicy(),
+      effectiveMode: result.policy.mode,
+      path: result.path,
+    });
+  }
+
+  if (path === '/api/cpa/manage' && method === 'POST') {
+    const body = await readBody(req);
+    const accountId =
+      body && typeof body === 'object' && typeof body.accountId === 'string' && body.accountId.trim()
+        ? body.accountId.trim()
+        : undefined;
+    let updated: string[] = [];
+    if (cpaWatermarkService) {
+      updated = await cpaWatermarkService.remanageAccounts(accountId);
+    } else {
+      const links = store.listCpaLinks().filter((l) => l.state === 'linked');
+      for (const link of accountId ? links.filter((l) => l.accountId === accountId) : links) {
+        let routing: Record<string, unknown> = {};
+        if (link.routingJson) {
+          try {
+            routing = JSON.parse(link.routingJson);
+          } catch {}
+        }
+        if (!accountId && routing.managed !== false) continue;
+        routing.managed = true;
+        if (routing.applied == null) routing.applied = 1;
+        store.updateCpaLinkRouting(link.accountId, routing);
+        updated.push(link.accountId);
+      }
+    }
+    quotaCache?.invalidateImmediate();
+    return send(res, 200, { ok: true, managedCount: updated.length, accounts: updated });
+  }
+
   if (path === '/api/cpa/overview' && method === 'GET') {
     if (cpaWatermarkService) {
       const wmOverview = await cpaWatermarkService.getFleetOverview();
