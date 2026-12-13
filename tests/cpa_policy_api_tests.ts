@@ -538,6 +538,86 @@ async function runTests(): Promise<void> {
     assert.equal(rTwo.targets.get('pair-2')?.targetWeight, 100);
   });
 
+  await test('30m quotaSyncIntervalSec keeps 19m-old healthy accounts out of stale drain and collective_fallback', () => {
+    const now = 1_700_000_000_000;
+    const HOUR = 3_600_000;
+    const policy: WatermarkPolicyConfig = {
+      mode: 'enforce',
+      intervalSec: 60,
+      quotaSyncIntervalSec: 1800,
+      pro: {
+        rotationStrategy: 'drain_one',
+        drainPct: 20,
+        drainRecoveryPct: 25,
+        hardStopPct: 0,
+        hardStopRecoveryPct: 3,
+        urgencyFloorPct: 21,
+        terminalFloorPct: 1,
+        extractionWindowHours: 24,
+        minStandbyWeight: 1,
+        weightMinDwellSec: 600,
+      },
+    };
+    const makeSnap = (
+      name: string,
+      quotaEff: number,
+      stalenessSec: number,
+      hoursToReset: number,
+      currentWeight: number
+    ): WatermarkSnapshot => ({
+      cpaName: name,
+      accountId: `acc-${name}`,
+      provider: 'claude',
+      tier: 'pro',
+      modality: 'subscription_pool',
+      quotaEffectivePct: quotaEff,
+      burnRatePerMin: 0,
+      stalenessSec,
+      isCooldown: false,
+      currentWeight,
+      managed: true,
+      weeklyRemainingPct: quotaEff,
+      weeklyResetsAtMs: now + hoursToReset * HOUR,
+      sessionRemainingPct: 95,
+    });
+
+    const prevState: EngineState = {
+      mode: 'enforce',
+      tierStates: { 'claude:pro': 'normal' },
+      accountStates: {
+        'healthy-94': { state: 'healthy', enteredAt: now - 600_000, targetWeight: 100, weightChangedAt: now - 600_000 },
+        'healthy-87': { state: 'healthy', enteredAt: now - 600_000, targetWeight: 1, weightChangedAt: now - 600_000 },
+        'healthy-78': { state: 'healthy', enteredAt: now - 600_000, targetWeight: 1, weightChangedAt: now - 600_000 },
+        'low-8': { state: 'drain', enteredAt: now - 600_000, targetWeight: 1, weightChangedAt: now - 600_000 },
+      },
+      generation: 1,
+    };
+
+    const res = computeWatermarkTargets(
+      [
+        makeSnap('healthy-94', 94, 1140, 24, 100),
+        makeSnap('healthy-87', 87, 1140, 48, 1),
+        makeSnap('healthy-78', 78, 1140, 72, 1),
+        makeSnap('low-8', 8, 0, 120, 1),
+      ],
+      policy,
+      prevState,
+      now
+    );
+
+    assert.equal(res.nextState.tierStates['claude:pro'], 'normal');
+    for (const name of ['healthy-94', 'healthy-87', 'healthy-78']) {
+      assert.equal(res.nextState.accountStates[name]?.state, 'healthy');
+      assert.notEqual(res.targets.get(name)?.reason, 'stale_telemetry_drain');
+      assert.notEqual(res.targets.get(name)?.reason, 'collective_fallback');
+    }
+    // Weekly urgency telemetry at 19m remains valid and picks healthy-94 as primary (W=100)
+    assert.equal(res.targets.get('healthy-94')?.targetWeight, 100);
+    assert.equal(res.nextState.accountStates['low-8']?.state, 'drain');
+    assert.notEqual(res.targets.get('low-8')?.targetWeight, 100);
+    assert.equal(res.targets.get('low-8')?.targetWeight, 1);
+  });
+
   console.log(`SUMMARY: Total: ${passed} | Passed: ${passed} | Failed: 0`);
 }
 

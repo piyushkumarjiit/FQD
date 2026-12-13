@@ -4,6 +4,7 @@ export interface WatermarkPolicyConfig {
   globalModeOverride?: 'off' | 'shadow' | 'enforce' | null;
   isFallbackShadow?: boolean;
   intervalSec?: number;
+  quotaSyncIntervalSec?: number;
   applyLatencySec?: number;
   burnRateMax?: number; // default 15
   pro?: {
@@ -52,6 +53,8 @@ export interface WatermarkSnapshot {
   weeklyRemainingPct?: number | null;
   weeklyResetsAtMs?: number | null;
   sessionRemainingPct?: number | null;
+  /** True when post-cooldown/post-hold recovery must wait for a poll newer than recovery time. */
+  requiresFreshPoll?: boolean;
 }
 
 export type AccountEngineStateKind =
@@ -187,9 +190,14 @@ const MS_PER_HOUR = 3_600_000;
 /**
  * Checks whether weekly quota telemetry is present, fresh, and has a future reset timestamp.
  */
-function isValidWeeklyTelemetry(snap: WatermarkSnapshot, now: number): boolean {
+function isValidWeeklyTelemetry(
+  snap: WatermarkSnapshot,
+  now: number,
+  maxStaleSec: number = STALE_TELEMETRY_SEC
+): boolean {
   return (
-    snap.stalenessSec <= STALE_TELEMETRY_SEC &&
+    !snap.requiresFreshPoll &&
+    snap.stalenessSec <= maxStaleSec &&
     typeof snap.weeklyRemainingPct === 'number' &&
     Number.isFinite(snap.weeklyRemainingPct) &&
     typeof snap.weeklyResetsAtMs === 'number' &&
@@ -222,10 +230,11 @@ function isExtractionWindowActive(
   snap: WatermarkSnapshot,
   quotaEff: number,
   proCfg: typeof PRO_DEFAULTS,
-  now: number
+  now: number,
+  maxStaleSec: number = STALE_TELEMETRY_SEC
 ): boolean {
   if (proCfg.rotationStrategy !== 'burn_urgency') return false;
-  if (!isValidWeeklyTelemetry(snap, now)) return false;
+  if (!isValidWeeklyTelemetry(snap, now, maxStaleSec)) return false;
 
   const hoursToReset = (snap.weeklyResetsAtMs! - now) / MS_PER_HOUR;
   if (hoursToReset <= 0 || hoursToReset > proCfg.extractionWindowHours) return false;
@@ -266,7 +275,8 @@ function computePoolUrgencyWeights(
   proCfg: typeof PRO_DEFAULTS,
   nextTierState: 'normal' | 'collective_fallback' | 'fail_static',
   prevState: EngineState | undefined,
-  now: number
+  now: number,
+  maxStaleSec: number = STALE_TELEMETRY_SEC
 ): Map<string, number> {
   const result = new Map<string, number>();
   const urgencies = new Map<string, number | null>();
@@ -289,7 +299,7 @@ function computePoolUrgencyWeights(
     if (!getsPositiveWeight) continue;
 
     eligibleNames.push(snap.cpaName);
-    if (!isValidWeeklyTelemetry(snap, now)) {
+    if (!isValidWeeklyTelemetry(snap, now, maxStaleSec)) {
       urgencies.set(snap.cpaName, null);
       continue;
     }
@@ -487,7 +497,12 @@ export function computeWatermarkTargets(
   const invariantViolations: InvariantViolation[] = [];
 
   const intervalSec = policy.intervalSec ?? DEFAULT_INTERVAL_SEC;
-  const staleThresholdSec = Math.max(300, intervalSec * 2.5);
+  const rawQuotaSyncIntervalSec =
+    typeof policy.quotaSyncIntervalSec === 'number' && Number.isFinite(policy.quotaSyncIntervalSec)
+      ? policy.quotaSyncIntervalSec
+      : intervalSec;
+  const effectiveSyncIntervalSec = Math.max(intervalSec, rawQuotaSyncIntervalSec);
+  const staleThresholdSec = Math.max(300, effectiveSyncIntervalSec * 2.5);
   const applyLatencySec = policy.applyLatencySec ?? DEFAULT_APPLY_LATENCY_SEC;
   const horizonSec = intervalSec + applyLatencySec;
   const burnRateMax = policy.burnRateMax ?? DEFAULT_BURN_RATE_MAX;
@@ -610,7 +625,7 @@ export function computeWatermarkTargets(
       const quotaEff = snap.quotaEffectivePct;
       const quotaProj = projectQuota(quotaEff, snap.burnRatePerMin, snap.stalenessSec, horizonSec, burnRateMax);
 
-      const isStale = snap.stalenessSec > staleThresholdSec;
+      const isStale = snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll);
 
       // Determine initial state based on precedence
       let st: AccountEngineStateKind = 'healthy';
@@ -651,7 +666,7 @@ export function computeWatermarkTargets(
             st = 'unknown';
             rsn = 'stale_telemetry_unknown';
           }
-        } else if (isExtractionWindowActive(snap, quotaEff, proCfg, now)) {
+        } else if (isExtractionWindowActive(snap, quotaEff, proCfg, now, staleThresholdSec)) {
           st = 'healthy';
           rsn = 'extraction_window';
         } else {
@@ -714,7 +729,7 @@ export function computeWatermarkTargets(
       // Exclude stale accounts (>300s) from recoveredCount
       let recoveredCount = 0;
       for (const snap of managedProSnaps) {
-        const isStale = snap.stalenessSec > staleThresholdSec;
+        const isStale = snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll);
         if (!snap.isCooldown && !isStale && snap.quotaEffectivePct >= proCfg.drainRecoveryPct) {
           recoveredCount++;
         }
@@ -742,7 +757,7 @@ export function computeWatermarkTargets(
     const usesUrgency =
       proCfg.rotationStrategy === 'burn_urgency' || proCfg.rotationStrategy === 'drain_one';
     const urgencyWeights = usesUrgency
-      ? computePoolUrgencyWeights(proSnaps, proAccountEval, proCfg, nextTierState, prevState, now)
+      ? computePoolUrgencyWeights(proSnaps, proAccountEval, proCfg, nextTierState, prevState, now, staleThresholdSec)
       : null;
 
     // Assign Pro targets based on tier state and account states
@@ -894,7 +909,7 @@ export function computeWatermarkTargets(
             nonProCfg.hardStopRecoveryPct,
             wasHardStop
           );
-          const isStale = snap.stalenessSec > staleThresholdSec;
+          const isStale = snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll);
           const wasDrain = prev?.state === 'drain';
           const inDrain = evalDrain(
             quotaEff,
@@ -926,7 +941,7 @@ export function computeWatermarkTargets(
             nonProCfg.hardStopRecoveryPct,
             wasHardStop
           );
-          const isStale = snap.stalenessSec > staleThresholdSec;
+          const isStale = snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll);
           const wasDrain = prev?.state === 'drain';
           const inDrain = evalDrain(
             quotaEff,
@@ -977,7 +992,7 @@ export function computeWatermarkTargets(
             reason = 'hard_stop';
             state = 'hard_stop';
             isEmergency = true;
-          } else if (snap.stalenessSec > staleThresholdSec) {
+          } else if (snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll)) {
             targetWeight = 0;
             reason = 'stale_telemetry';
             state = 'unknown';
@@ -1057,7 +1072,7 @@ export function computeWatermarkTargets(
             reason = 'hard_stop';
             state = 'hard_stop';
             isEmergency = true;
-          } else if (snap.stalenessSec > staleThresholdSec) {
+          } else if (snap.stalenessSec > staleThresholdSec || Boolean(snap.requiresFreshPoll)) {
             targetWeight = 0;
             reason = 'stale_telemetry';
             state = 'unknown';

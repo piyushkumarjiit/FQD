@@ -352,6 +352,8 @@ export class CpaWatermarkService {
     // Build snapshots
     const snapshots = this.buildSnapshots(cpaEntries, policy, currentNow);
 
+    const quotaSyncIntervalSec = this.resolveQuotaSyncIntervalSec();
+
     // Adapt policy config for the engine
     const enginePolicyCfg: WatermarkPolicyConfig = {
       mode,
@@ -362,6 +364,7 @@ export class CpaWatermarkService {
       providers: policy.providers,
       burnRateMax: policy.burnRateMax ?? 15,
       intervalSec: policy.intervalSec ?? 60,
+      ...(quotaSyncIntervalSec !== undefined ? { quotaSyncIntervalSec } : {}),
       applyLatencySec: policy.applyLatencySec ?? 5,
     };
 
@@ -450,6 +453,29 @@ export class CpaWatermarkService {
       readBackDiscrepancies: discrepancies,
       engineResult: computation,
     };
+  }
+
+  /**
+   * Resolves the configured CLIProxy quota sync interval in seconds from the tracker or store.
+   */
+  private resolveQuotaSyncIntervalSec(): number | undefined {
+    if (this.tracker && typeof (this.tracker as { intervalMin?: () => number }).intervalMin === 'function') {
+      const min = this.tracker.intervalMin();
+      if (Number.isFinite(min) && min > 0) {
+        return min * 60;
+      }
+    }
+    if (typeof this.store.getSetting === 'function') {
+      const raw = Number(this.store.getSetting('interval_min'));
+      if (Number.isFinite(raw) && raw > 0) {
+        return Math.max(5, Math.min(120, Math.round(raw))) * 60;
+      }
+    }
+    const envFallback = Number(process.env.POLL_INTERVAL_MIN);
+    if (Number.isFinite(envFallback) && envFallback > 0) {
+      return Math.max(5, Math.min(120, Math.round(envFallback))) * 60;
+    }
+    return undefined;
   }
 
   private buildSnapshots(
@@ -549,13 +575,11 @@ export class CpaWatermarkService {
 
       // Compute staleness in seconds (do not penalize elapsed age when polling is manually paused or idle-skipped)
       const isIdleSkipped = Boolean((this.tracker as { getIdleSkipConfirmedAt?: () => Map<string, number> } | undefined)?.getIdleSkipConfirmedAt?.()?.has(link.accountId));
+      const fetchedMs = snapshot?.fetchedAt ? new Date(snapshot.fetchedAt).getTime() : Number.NaN;
       let stalenessSec = 0;
       if ((!pollingPaused && !isIdleSkipped) || snapshot?.isStale) {
-        if (snapshot?.fetchedAt) {
-          const fetchedMs = new Date(snapshot.fetchedAt).getTime();
-          if (!Number.isNaN(fetchedMs)) {
-            stalenessSec = Math.max(0, Math.round((currentNow - fetchedMs) / 1000));
-          }
+        if (Number.isFinite(fetchedMs)) {
+          stalenessSec = Math.max(0, Math.round((currentNow - fetchedMs) / 1000));
         } else {
           stalenessSec = 9999;
         }
@@ -573,6 +597,17 @@ export class CpaWatermarkService {
       if (activeHold) {
         isCooldown = true;
       }
+
+      // Post-cooldown / post-hold recovery must wait for a poll fetched at or after recovery time
+      const awaitingCooldownProbe =
+        !isCooldown &&
+        routing.disabledBy === 'reactive_429' &&
+        typeof routing.cooldownUntil === 'number' &&
+        (!Number.isFinite(fetchedMs) || fetchedMs < routing.cooldownUntil);
+      const awaitingHoldProbe =
+        typeof routing.holdEndedAt === 'number' &&
+        (!Number.isFinite(fetchedMs) || fetchedMs < routing.holdEndedAt);
+      const requiresFreshPoll = awaitingCooldownProbe || awaitingHoldProbe;
 
       const snapProvider = (
         canonicalProvider(classification.provider !== 'auto' ? classification.provider : null) ??
@@ -619,6 +654,7 @@ export class CpaWatermarkService {
         weeklyRemainingPct,
         weeklyResetsAtMs,
         sessionRemainingPct,
+        ...(requiresFreshPoll ? { requiresFreshPoll: true } : {}),
       });
 
       if (currentEntryWeight !== null) {
