@@ -78,7 +78,7 @@ export interface FullWatermarkPolicy extends WatermarkPolicyConfig {
     hardStopRecoveryPct: number;
     fallbackMinDwellSec: number;
     recoveryDwellSec: number;
-    rotationStrategy: 'balanced' | 'burn_urgency';
+    rotationStrategy: 'balanced' | 'burn_urgency' | 'drain_one';
     urgencyFloorPct: number;
     terminalFloorPct: number;
     extractionWindowHours: number;
@@ -491,14 +491,16 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
     getProp(proObj, 'rotationStrategy', 'rotation_strategy') ??
     getProp(raw, 'rotationStrategy', 'rotation_strategy') ??
     DEFAULT_WATERMARK_POLICY.pro.rotationStrategy;
-  if (rawRotationStrategy !== 'balanced' && rawRotationStrategy !== 'burn_urgency') {
+  if (rawRotationStrategy !== 'balanced' && rawRotationStrategy !== 'burn_urgency' && rawRotationStrategy !== 'drain_one') {
     errors.push(
-      `Invalid rotationStrategy '${String(rawRotationStrategy)}': must be 'balanced' or 'burn_urgency'`
+      `Invalid rotationStrategy '${String(rawRotationStrategy)}': must be 'balanced', 'burn_urgency', or 'drain_one'`
     );
   }
   const rotationStrategy = (
-    rawRotationStrategy === 'burn_urgency' ? 'burn_urgency' : 'balanced'
-  ) as 'balanced' | 'burn_urgency';
+    rawRotationStrategy === 'burn_urgency' || rawRotationStrategy === 'drain_one'
+      ? rawRotationStrategy
+      : 'balanced'
+  ) as 'balanced' | 'burn_urgency' | 'drain_one';
 
   const urgencyFloorPct = readNumber(
     'urgencyFloorPct',
@@ -607,9 +609,9 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
       `extractionWindowHours (${extractionWindowHours}) must be > 0 and <= 168`
     );
   }
-  if (!Number.isInteger(minStandbyWeight) || minStandbyWeight < 2 || minStandbyWeight > 100) {
+  if (!Number.isInteger(minStandbyWeight) || minStandbyWeight < 1 || minStandbyWeight > 100) {
     errors.push(
-      `minStandbyWeight (${minStandbyWeight}) must be an integer in [2, 100]`
+      `minStandbyWeight (${minStandbyWeight}) must be an integer in [1, 100]`
     );
   }
   if (weightMinDwellSec < 0) {
@@ -861,7 +863,7 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
             const fmds = readNumber('fallbackMinDwellSec', 'fallback_min_dwell_sec', basePro.fallbackMinDwellSec, pObj);
             const rds = readNumber('recoveryDwellSec', 'recovery_dwell_sec', basePro.recoveryDwellSec, pObj);
             const rawStrat = getProp(pObj, 'rotationStrategy', 'rotation_strategy') ?? basePro.rotationStrategy;
-            if (rawStrat !== 'balanced' && rawStrat !== 'burn_urgency') {
+            if (rawStrat !== 'balanced' && rawStrat !== 'burn_urgency' && rawStrat !== 'drain_one') {
               errors.push(`Invalid 'providers.${rawKey}.pro.rotationStrategy' '${String(rawStrat)}'`);
             }
             const ufp = readNumber('urgencyFloorPct', 'urgency_floor_pct', Math.min(100, Math.max(basePro.urgencyFloorPct, dp + 1)), pObj);
@@ -905,7 +907,8 @@ export function validateWatermarkPolicy(raw: unknown): PolicyValidationResult {
               hardStopRecoveryPct: hsrp,
               fallbackMinDwellSec: fmds,
               recoveryDwellSec: rds,
-              rotationStrategy: rawStrat === 'burn_urgency' ? 'burn_urgency' : 'balanced',
+              rotationStrategy:
+                rawStrat === 'burn_urgency' || rawStrat === 'drain_one' ? rawStrat : 'balanced',
               urgencyFloorPct: ufp,
               terminalFloorPct: tfp,
               extractionWindowHours: ewh,

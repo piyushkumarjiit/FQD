@@ -7,6 +7,12 @@ import { DatabaseSync } from 'node:sqlite';
 import yaml from 'yaml';
 import { createApp } from '../server/src/app';
 import {
+  computeWatermarkTargets,
+  type EngineState,
+  type WatermarkPolicyConfig,
+  type WatermarkSnapshot,
+} from '../server/src/cpaWatermarkEngine';
+import {
   CpaPolicyLoader,
   DEFAULT_WATERMARK_POLICY,
   serializePolicyToYaml,
@@ -344,6 +350,192 @@ async function runTests(): Promise<void> {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  await test('drain_one policy validates hardStopPct=0, minStandbyWeight=1, and YAML round-trips', () => {
+    const policy = structuredClone(DEFAULT_WATERMARK_POLICY);
+    policy.mode = 'enforce';
+    policy.intervalSec = 60;
+    policy.pro.rotationStrategy = 'drain_one';
+    policy.pro.drainPct = 20;
+    policy.pro.drainRecoveryPct = 25;
+    policy.pro.hardStopPct = 0;
+    policy.pro.hardStopRecoveryPct = 3;
+    policy.pro.urgencyFloorPct = 21;
+    policy.pro.terminalFloorPct = 1;
+    policy.pro.minStandbyWeight = 1;
+    policy.pro.weightMinDwellSec = 600;
+
+    const yml = serializePolicyToYaml(policy);
+    const parsed = yaml.parse(yml);
+    const validated = validateWatermarkPolicy(parsed);
+    assert.equal(validated.ok, true);
+    if (validated.ok) {
+      assert.equal(validated.policy.pro.rotationStrategy, 'drain_one');
+      assert.equal(validated.policy.pro.hardStopPct, 0);
+      assert.equal(validated.policy.pro.hardStopRecoveryPct, 3);
+      assert.equal(validated.policy.pro.terminalFloorPct, 1);
+      assert.equal(validated.policy.pro.minStandbyWeight, 1);
+    }
+
+    // Also test snake_case validation directly
+    const snakeRes = validateWatermarkPolicy({
+      pro: {
+        rotation_strategy: 'drain_one',
+        drain_pct: 20,
+        drain_recovery_pct: 25,
+        hard_stop_pct: 0,
+        hard_stop_recovery_pct: 3,
+        urgency_floor_pct: 21,
+        terminal_floor_pct: 1,
+        min_standby_weight: 1,
+      },
+    });
+    assert.equal(snakeRes.ok, true);
+  });
+
+  await test('drain_one computeWatermarkTargets picks 1 Primary W=100, standby W=1, spills to #2 at <=20%, and finishes #1 to >0%', () => {
+    const now = 1_700_000_000_000;
+    const HOUR = 3_600_000;
+    const policy: WatermarkPolicyConfig = {
+      mode: 'enforce',
+      pro: {
+        rotationStrategy: 'drain_one',
+        drainPct: 20,
+        drainRecoveryPct: 25,
+        hardStopPct: 0,
+        hardStopRecoveryPct: 3,
+        urgencyFloorPct: 21,
+        terminalFloorPct: 1,
+        extractionWindowHours: 24,
+        minStandbyWeight: 1,
+        weightMinDwellSec: 600,
+      },
+    };
+    const makeSnap = (
+      name: string,
+      quotaEff: number,
+      hoursToReset: number,
+      extra: Partial<WatermarkSnapshot> = {}
+    ): WatermarkSnapshot => ({
+      cpaName: name,
+      accountId: `acc-${name}`,
+      provider: 'claude',
+      tier: 'pro',
+      modality: 'subscription_pool',
+      quotaEffectivePct: quotaEff,
+      burnRatePerMin: 0,
+      stalenessSec: 10,
+      isCooldown: false,
+      currentWeight: 1,
+      managed: true,
+      weeklyRemainingPct: quotaEff,
+      weeklyResetsAtMs: now + hoursToReset * HOUR,
+      sessionRemainingPct: 90,
+      ...extra,
+    });
+
+    // Step 1: 3 healthy accounts -> highest urgency (#1: 80% / 24h = 2.46) gets W=100, standbys get W=1
+    let state: EngineState = { mode: 'enforce', tierStates: {}, accountStates: {}, generation: 0 };
+    const r1 = computeWatermarkTargets(
+      [
+        makeSnap('acct-1', 80, 24),
+        makeSnap('acct-2', 80, 72),
+        makeSnap('acct-3', 80, 120),
+      ],
+      policy,
+      state,
+      now
+    );
+    assert.equal(r1.targets.get('acct-1')?.targetWeight, 100);
+    assert.equal(r1.targets.get('acct-2')?.targetWeight, 1);
+    assert.equal(r1.targets.get('acct-3')?.targetWeight, 1);
+    state = r1.nextState;
+
+    // Step 2: Within 600s dwell, acct-1 stays Primary even if acct-2 urgency becomes higher
+    const r2 = computeWatermarkTargets(
+      [
+        makeSnap('acct-1', 40, 48, { currentWeight: 100 }),
+        makeSnap('acct-2', 90, 24, { currentWeight: 1 }),
+        makeSnap('acct-3', 80, 120, { currentWeight: 1 }),
+      ],
+      policy,
+      state,
+      now + 120_000
+    );
+    assert.equal(r2.targets.get('acct-1')?.targetWeight, 100);
+    assert.equal(r2.targets.get('acct-2')?.targetWeight, 1);
+    state = r2.nextState;
+
+    // Step 3: Within dwell, acct-1 drops to <= 20% -> enters drain (W=1) and acct-2 is immediately promoted to W=100!
+    const r3 = computeWatermarkTargets(
+      [
+        makeSnap('acct-1', 18, 24, { currentWeight: 100 }),
+        makeSnap('acct-2', 90, 24, { currentWeight: 1 }),
+        makeSnap('acct-3', 80, 120, { currentWeight: 1 }),
+      ],
+      policy,
+      state,
+      now + 180_000
+    );
+    assert.equal(r3.targets.get('acct-1')?.targetWeight, 1);
+    assert.equal(r3.nextState.accountStates['acct-1']?.state, 'drain');
+    assert.equal(r3.targets.get('acct-2')?.targetWeight, 100);
+    assert.equal(r3.targets.get('acct-3')?.targetWeight, 1);
+    state = r3.nextState;
+
+    // Step 4: acct-1 burns down to 2% with high burnRate (projected < 0%), hardStopPct=0 -> stays in drain (W=1), NOT hard_stop
+    const r4 = computeWatermarkTargets(
+      [
+        makeSnap('acct-1', 2, 24, { currentWeight: 1, burnRatePerMin: 10 }),
+        makeSnap('acct-2', 85, 24, { currentWeight: 100 }),
+        makeSnap('acct-3', 80, 120, { currentWeight: 1 }),
+      ],
+      policy,
+      state,
+      now + 240_000
+    );
+    assert.equal(r4.targets.get('acct-1')?.targetWeight, 1);
+    assert.equal(r4.nextState.accountStates['acct-1']?.state, 'drain');
+    assert.equal(r4.targets.get('acct-2')?.targetWeight, 100);
+    state = r4.nextState;
+
+    // Step 5: acct-1 hits 0% -> enters hard_stop (W=0)
+    const r5 = computeWatermarkTargets(
+      [
+        makeSnap('acct-1', 0, 24, { currentWeight: 1 }),
+        makeSnap('acct-2', 80, 24, { currentWeight: 100 }),
+        makeSnap('acct-3', 80, 120, { currentWeight: 1 }),
+      ],
+      policy,
+      state,
+      now + 300_000
+    );
+    assert.equal(r5.targets.get('acct-1')?.targetWeight, 0);
+    assert.equal(r5.nextState.accountStates['acct-1']?.state, 'hard_stop');
+    assert.equal(r5.targets.get('acct-2')?.targetWeight, 100);
+
+    // Step 6: 2-account pool (collective_fallback when #1 drains) still promotes #2 to W=100 and keeps #1 at W=1
+    const rTwo = computeWatermarkTargets(
+      [
+        makeSnap('pair-1', 15, 24, { currentWeight: 100 }),
+        makeSnap('pair-2', 80, 72, { currentWeight: 1 }),
+      ],
+      policy,
+      {
+        mode: 'enforce',
+        tierStates: {},
+        accountStates: {
+          'pair-1': { state: 'healthy', enteredAt: now, targetWeight: 100, weightChangedAt: now },
+          'pair-2': { state: 'healthy', enteredAt: now, targetWeight: 1, weightChangedAt: now },
+        },
+        generation: 1,
+      },
+      now + 60_000
+    );
+    assert.equal(rTwo.targets.get('pair-1')?.targetWeight, 1);
+    assert.equal(rTwo.nextState.accountStates['pair-1']?.state, 'drain');
+    assert.equal(rTwo.targets.get('pair-2')?.targetWeight, 100);
   });
 
   console.log(`SUMMARY: Total: ${passed} | Passed: ${passed} | Failed: 0`);

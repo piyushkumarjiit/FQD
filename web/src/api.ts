@@ -255,7 +255,7 @@ export const api = {
           hardStopRecoveryPct: number;
           fallbackMinDwellSec: number;
           recoveryDwellSec: number;
-          rotationStrategy: 'balanced' | 'burn_urgency';
+          rotationStrategy: 'balanced' | 'burn_urgency' | 'drain_one';
           urgencyFloorPct: number;
           terminalFloorPct: number;
           extractionWindowHours: number;
@@ -280,7 +280,7 @@ export const api = {
               hardStopRecoveryPct: number;
               fallbackMinDwellSec: number;
               recoveryDwellSec: number;
-              rotationStrategy: 'balanced' | 'burn_urgency';
+              rotationStrategy: 'balanced' | 'burn_urgency' | 'drain_one';
               urgencyFloorPct: number;
               terminalFloorPct: number;
               extractionWindowHours: number;

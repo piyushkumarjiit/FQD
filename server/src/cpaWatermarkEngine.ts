@@ -13,7 +13,7 @@ export interface WatermarkPolicyConfig {
     hardStopRecoveryPct?: number;
     fallbackMinDwellSec?: number; // default 600 (10 mins)
     recoveryDwellSec?: number; // default 600 (10 mins)
-    rotationStrategy?: 'balanced' | 'burn_urgency';
+    rotationStrategy?: 'balanced' | 'burn_urgency' | 'drain_one';
     urgencyFloorPct?: number;
     terminalFloorPct?: number;
     extractionWindowHours?: number;
@@ -155,9 +155,13 @@ export function evalHardStop(
   hardFloorRecoveryPct: number,
   wasInHardStop: boolean
 ): boolean {
-  return wasInHardStop
-    ? quotaEff < hardFloorRecoveryPct
-    : quotaEff <= hardFloorPct || quotaProj <= hardFloorPct;
+  if (wasInHardStop) {
+    return quotaEff < hardFloorRecoveryPct;
+  }
+  if (hardFloorPct <= 0) {
+    return quotaEff <= 0;
+  }
+  return quotaEff <= hardFloorPct || quotaProj <= hardFloorPct;
 }
 
 /**
@@ -308,6 +312,60 @@ function computePoolUrgencyWeights(
     if (urgency > maxUrgency) {
       maxUrgency = urgency;
     }
+  }
+
+  if (proCfg.rotationStrategy === 'drain_one') {
+    const standbyWeight = Math.max(1, Math.min(proCfg.minStandbyWeight, 10));
+    const snapByName = new Map<string, WatermarkSnapshot>();
+    for (const snap of proSnaps) {
+      snapByName.set(snap.cpaName, snap);
+    }
+
+    const comparePriority = (aName: string, bName: string): number => {
+      const ua = urgencies.get(aName);
+      const ub = urgencies.get(bName);
+      const scoreA = ua === null || ua === undefined ? -1 : ua;
+      const scoreB = ub === null || ub === undefined ? -1 : ub;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      const qa = snapByName.get(aName)?.quotaEffectivePct ?? 0;
+      const qb = snapByName.get(bName)?.quotaEffectivePct ?? 0;
+      if (qb !== qa) return qb - qa;
+      return aName.localeCompare(bName);
+    };
+
+    const healthyCandidates = eligibleNames.filter(
+      (name) => proAccountEval.get(name)?.initialState === 'healthy'
+    );
+    const selectionPool = healthyCandidates.length > 0 ? healthyCandidates : eligibleNames;
+
+    const dwellMs = proCfg.weightMinDwellSec * 1000;
+    const dwellPrimaries = healthyCandidates.filter((name) => {
+      const prev = prevState?.accountStates?.[name];
+      if (!prev || prev.state !== 'healthy' || prev.targetWeight !== 100) return false;
+      if (dwellMs <= 0) return false;
+      const lastChangedAt = prev.weightChangedAt ?? prev.enteredAt;
+      return now - lastChangedAt < dwellMs;
+    });
+
+    let primaryName: string | null = null;
+    if (dwellPrimaries.length > 0) {
+      dwellPrimaries.sort(comparePriority);
+      primaryName = dwellPrimaries[0];
+    } else if (selectionPool.length > 0) {
+      const sorted = [...selectionPool].sort(comparePriority);
+      primaryName = sorted[0];
+    }
+
+    for (const cpaName of eligibleNames) {
+      if (cpaName === primaryName) {
+        result.set(cpaName, 100);
+      } else if (proAccountEval.get(cpaName)?.initialState === 'drain') {
+        result.set(cpaName, 1);
+      } else {
+        result.set(cpaName, standbyWeight);
+      }
+    }
+    return result;
   }
 
   for (const cpaName of eligibleNames) {
@@ -681,10 +739,11 @@ export function computeWatermarkTargets(
     }
     nextTierStates[tierKey] = nextTierState;
 
-    const urgencyWeights =
-      proCfg.rotationStrategy === 'burn_urgency'
-        ? computePoolUrgencyWeights(proSnaps, proAccountEval, proCfg, nextTierState, prevState, now)
-        : null;
+    const usesUrgency =
+      proCfg.rotationStrategy === 'burn_urgency' || proCfg.rotationStrategy === 'drain_one';
+    const urgencyWeights = usesUrgency
+      ? computePoolUrgencyWeights(proSnaps, proAccountEval, proCfg, nextTierState, prevState, now)
+      : null;
 
     // Assign Pro targets based on tier state and account states
     let proEligibleCount = 0; // count of Pro accounts eligible (not in hard_stop, cooldown, unknown, unmanaged)
@@ -720,7 +779,7 @@ export function computeWatermarkTargets(
           targetWeight = 1;
           reason = ev.initialReason;
           proEligibleCount++;
-        } else if (proCfg.rotationStrategy === 'burn_urgency' && ev.initialState === 'drain') {
+        } else if (usesUrgency && ev.initialState === 'drain') {
           targetWeight = urgencyWeights?.get(snap.cpaName) ?? 1;
           reason = ev.initialReason;
           finalState = 'drain';
@@ -761,7 +820,7 @@ export function computeWatermarkTargets(
         enteredAt,
         targetWeight,
       };
-      if (proCfg.rotationStrategy === 'burn_urgency') {
+      if (usesUrgency) {
         nextAccountState.weightChangedAt =
           prevAcc && prevAcc.targetWeight === targetWeight
             ? prevAcc.weightChangedAt ?? prevAcc.enteredAt

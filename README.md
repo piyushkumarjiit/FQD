@@ -174,9 +174,14 @@ One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** wit
 
 ### Settings
 
-<img src="docs/screenshots/settings.png" width="92%" alt="Settings page with CLIProxy, LiteLLM, Telegram, Local Linux Ingest and Reset-Period History cards" />
+<img src="docs/screenshots/settings.png" width="92%" alt="Settings page with compact System Status bar, CLIProxy Routing card with Drain One at a Time preset, Quota Sync & Data, and Remote Machines & Agent API" />
 
-Connection status and address of **CLIProxy**, **LiteLLM**, and **Local Linux Ingest** (active local accounts and reporting hosts) in the top row; **CLIProxy Routing Policy** (master `Off | Observe | Enforce` toggle, one-click presets such as *Ban-Safe Token-Maximizing*, drain/hard-stop percentage sliders with automatic safe recovery bounds, linked **Providers to enforce** checkboxes, collapsible **Customize thresholds**, and 1-click *Re-manage all* for unmanaged CLIProxy accounts) right below; **Preferences** (polling interval / `Manual only` with preserved auto interval and Path B usage continuity, **Active-only CPA polling**, and **Refresh now**) alongside **Node Access & IP Allowlist** (unauthenticated read-only IP/CIDR allowlist and revocable **Node Tokens**); and **Telegram alerts** + **Reset-Period History** retention (default **180 days**, configurable `30`–`730` days; raw per-request logs retained for `30` days in SQLite) in the bottom row. The green/amber/red dots next to **CLIProxy**, **LiteLLM**, and **Local Push** at the top of every page link directly to their respective cards on this page.
+- **System Status bar:** Compact 4-pill status strip for **CLIProxy**, **LiteLLM**, **Local Linux**, and **Telegram**; click any pill to inspect its connection URL, active routing strategy, last sync time, or send a Telegram test message.
+- **CLIProxy Routing:** Master `Off | Observe | Enforce` segmented toggle and `Save policy` button, three one-click strategy presets (**Drain One at a Time**, **Spread by Urgency**, and **Balanced**), interactive **Spillover & Cutoff Thresholds** sliders (`5–50%` spillover, `0–15%` hard-stop where `0%` lets the active session finish to preserve prompt cache hits), linked **Managed CLIProxy Providers** checkboxes, 1-click *Re-manage all* for unmanaged CLIProxy accounts, and collapsible **Advanced routing thresholds**.
+- **Quota Sync & Data:** **CLIProxy quota sync** interval (`Manual only` with preserved auto interval and local `.jsonl`/CLIProxy log continuity, or `5m`–`60m`) + **Sync now**, **Skip idle CLIProxy accounts**, and **Cycle history retention** (`30`–`730` days, default `180` days; raw per-request logs retained `30` days in SQLite).
+- **Remote Machines & Agent API:** **Trusted LAN IPs** read-only IP/CIDR allowlist and revocable **Machine tokens** for dev machines and coding agents.
+
+The green/amber/red dots next to **CLIProxy**, **LiteLLM**, and **Local Push** at the top of every page link directly to their corresponding service pill in **System Status**.
 
 ---
 
@@ -201,7 +206,11 @@ FQD always computes a status for every account. Whether it also changes routing 
 
    Restart CLIProxy. Every credential starts with weight 1, so traffic is shared exactly as before until FQD changes a weight. Session affinity settings keep working.
 
-2. **Configure your routing policy in Settings** (or edit a YAML file). Open **Settings → CLIProxy Routing Policy** to pick a preset (*Ban-Safe Token-Maximizing*, *Balanced*, or *High Utilization*), switch the master `Off | Observe | Enforce` mode, adjust drain / hard-stop percentages with sliders, and choose which linked providers to enforce — FQD validates, writes `watermark-policy.yaml` atomically, and hot-reloads immediately without a restart. (You can also edit the file pointed to by `CPA_WATERMARK_POLICY_FILE` directly; see [`deploy/policy.example.yaml`](deploy/policy.example.yaml).)
+2. **Configure your routing policy in Settings** (or edit a YAML file). Open **Settings → CLIProxy Routing** to pick a preset (*Drain One at a Time*, *Spread by Urgency*, or *Balanced*), switch the master `Off | Observe | Enforce` mode, adjust spillover / hard-stop percentages with sliders, and choose which linked providers to enforce — FQD validates, writes `watermark-policy.yaml` atomically, and hot-reloads immediately without a restart. (You can also edit the file pointed to by `CPA_WATERMARK_POLICY_FILE` directly; see [`deploy/policy.example.yaml`](deploy/policy.example.yaml).)
+
+   - **`drain_one` ("Drain One at a Time", recommended):** Picks one Primary account (`W=100`, highest weekly reset urgency) and keeps healthy standby accounts at `W=1` (`minStandbyWeight: 1`). When the Primary drops to `≤ drainPct` (default `20%`), it enters `drain` (`W=1`) and the next-highest-urgency healthy account is immediately promoted to Primary (`W=100`), spilling new sessions and subagents to `#2` while `#1`'s in-flight session keeps its prompt cache. With `hardStopPct: 0`, `#1` finishes its active session down to `0%` before entering `hard_stop` (`W=0`).
+   - **`burn_urgency` ("Spread by Urgency"):** Shares traffic across all healthy accounts using quantized weights proportional to weekly reset urgency, with an optional final extraction window before weekly reset (`drainPct: 20%`, `hardStopPct: 5%`).
+   - **`balanced` ("Balanced"):** Even round-robin across all healthy accounts (`W=100`), draining at `≤ 20%` and hard-stopping at `≤ 5%`.
 
 3. **Watch it in `shadow` first.** Leave the mode at `shadow` for a while and check that the statuses on Accounts match what you expect.
 
@@ -255,7 +264,7 @@ Accounts discovered through CLIProxy are matched to these providers automaticall
 
 ## API
 
-Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Node Token**, `LOCAL_INGEST_TOKEN`, a signed-in browser session, or an allowlisted IP/CIDR when **Node Access → IP Allowlist** is enabled in Settings (`/metrics` remains Bearer-only).
+Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine token**, `LOCAL_INGEST_TOKEN`, a signed-in browser session, or an allowlisted IP/CIDR when **Remote Machines & Agent API → Trusted LAN IPs** is set to **IP Allowlist** in Settings (`/metrics` remains Bearer-only).
 
 | Endpoint | Auth | Notes |
 | :--- | :--- | :--- |
