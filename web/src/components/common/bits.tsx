@@ -8,7 +8,14 @@ import { accountFamily } from '../../../../src/services/liteLlmUsage';
 export { accountFamily };
 import { href, setParams } from '../../route';
 import type { Account } from '../../api';
-import { accountStatus, effectiveSnapshot, quotaWindows, ACCOUNT_STATUS_LABEL, type AccountStatus } from './cpaUiUtils';
+import {
+  accountStatus,
+  effectiveSnapshot,
+  isGoogleProvider,
+  quotaWindows,
+  ACCOUNT_STATUS_LABEL,
+  type AccountStatus,
+} from './cpaUiUtils';
 
 /* ---------------- data shared by every page ---------------- */
 
@@ -70,9 +77,22 @@ export function reasonOf(data: PanelData, a: Account): string {
   const lv = levelsOf(data, a);
   const back = b?.resetsAt ? ` Resets in ${untilText(b.resetsAt)}.` : '';
   if (st === 'tos') {
-    return a.readOnly
-      ? 'Account quarantined (403 TOS / disabled notice). Local reporter halted until credentials change.'
-      : 'Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.';
+    if (a.readOnly) {
+      return 'Account quarantined (403 TOS / disabled notice). Local reporter halted until credentials change.';
+    }
+    const rawErr = a.latestSnapshot?.errorMessage || a.lastError || '';
+    if (isGoogleProvider(a.providerType)) {
+      return 'Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.';
+    }
+    return rawErr
+      ? `${rawErr}. Polling paused to protect account.`
+      : 'Provider TOS notice. Polling paused to protect account.';
+  }
+  if (st === 'quarantined') {
+    const rawErr = a.latestSnapshot?.errorMessage || a.lastError || '';
+    return rawErr
+      ? `Account quarantined (${rawErr}). Polling paused.`
+      : 'Account quarantined due to a terminal error. Polling paused.';
   }
   if (st === 'paused') {
     return 'Paused by operator (429 / TOS protection). Alerts muted and upstream checks halted.';
@@ -91,7 +111,7 @@ export function reasonOf(data: PanelData, a: Account): string {
       ? 'Taken out of rotation by an admin. Not receiving traffic.'
       : 'Taken out of rotation by the routing policy. Not receiving traffic.';
   }
-  if (st === 'exhausted' && a.latestSnapshot?.status === 'rate_limited') {
+  if (st === 'exhausted' && (a.latestSnapshot?.status === 'rate_limited' || a.lastStatus === 'rate_limited')) {
     return a.readOnly
       ? `The provider rate-limited this local account.${back}`
       : `The provider is rate-limiting this account, so callers may get 429 errors.${back}`;
@@ -169,6 +189,7 @@ export const STATUS_COLOR: Record<AccountStatus, string> = {
   reauth: 'var(--warn)',
   logged_out: 'var(--muted)',
   tos: 'var(--tos)',
+  quarantined: 'var(--tos)',
 };
 
 export const Badge: React.FC<{ status: AccountStatus | 'tight' }> = ({ status }) => (

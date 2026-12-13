@@ -44,6 +44,9 @@ export function isTerminalQuarantineError(body: unknown): { isQuarantined: boole
   return { isQuarantined: false, reason: '' };
 }
 
+export const CPA_TEMPORARY_UNAVAILABLE_MESSAGE =
+  'Temporarily unavailable in CLIProxy (cooldown or rate limit)';
+
 /**
  * Returns true when a CLIProxy credential `status_message` reflects a transient 429 / quota
  * rate-limit rather than an authentication failure requiring re-sign-in.
@@ -57,6 +60,45 @@ export function isRateLimitStatusMessage(message?: string | null): boolean {
     lower.includes('too many requests') ||
     /(?:http|status|code|error)[^\n]{0,16}\b429\b|\b429\b(?=\s+(?:too many|rate))/.test(lower)
   );
+}
+
+/**
+ * Returns true when a CLIProxy credential `status_message` clearly indicates an
+ * authentication / sign-in failure rather than a transient cooldown or rate limit.
+ */
+export function isAuthFailureStatusMessage(message?: string | null): boolean {
+  if (!message) return false;
+  const lower = String(message).toLowerCase();
+  return (
+    lower.includes('unauthorized') ||
+    lower.includes('invalid_grant') ||
+    lower.includes('invalid grant') ||
+    lower.includes('refresh token') ||
+    lower.includes('refresh_token') ||
+    lower.includes('auth token not found') ||
+    lower.includes('requires sign in') ||
+    lower.includes('sign in again') ||
+    lower.includes('reauth') ||
+    lower.includes('re-auth') ||
+    /(?:http|status|code|error)[^\n]{0,16}\b401\b/.test(lower)
+  );
+}
+
+/**
+ * Returns true when a CLIProxy credential with status `'error'` represents a
+ * temporary cooldown / rate-limit rather than an expired sign-in.
+ */
+export function isCpaTemporaryCooldown(params: {
+  status?: string;
+  requiresSignIn?: boolean;
+  unavailable?: boolean;
+  statusMessage?: string | null;
+}): boolean {
+  if (params.status !== 'error') return false;
+  if (params.requiresSignIn === true) return false;
+  if (isAuthFailureStatusMessage(params.statusMessage)) return false;
+  if (isRateLimitStatusMessage(params.statusMessage)) return true;
+  return params.requiresSignIn === false && params.unavailable === true;
 }
 
 function makeQuarantinedCredentials(creds: AccountCredentials, reason: string): AccountCredentials {
@@ -164,14 +206,31 @@ export class CpaUsageProvider implements UsageProvider {
       };
     }
 
-    // 1. Check if CPA credential state flags indicate reauth required without network call
+    // 1. Check if CPA credential state flags indicate cooldown or reauth required without network call
     if (creds.cpaStatus === 'error' || (creds.cpaStatus === 'disabled' && !options?.allowDisabled)) {
+      if (
+        isCpaTemporaryCooldown({
+          status: creds.cpaStatus,
+          requiresSignIn: creds.cpaRequiresSignIn,
+          unavailable: creds.cpaUnavailable,
+          statusMessage: creds.cpaStatusMessage,
+        })
+      ) {
+        return {
+          snapshot: failureSnapshot(
+            accountId,
+            provider,
+            'rate_limited',
+            creds.cpaStatusMessage?.trim() || CPA_TEMPORARY_UNAVAILABLE_MESSAGE
+          ),
+        };
+      }
       return {
         snapshot: failureSnapshot(
           accountId,
           provider,
           'reauth_required',
-          `CPA credential status is ${creds.cpaStatus}`
+          creds.cpaStatusMessage?.trim() || `CPA credential status is ${creds.cpaStatus}`
         ),
       };
     }

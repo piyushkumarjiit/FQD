@@ -643,6 +643,54 @@ async function runTests() {
     }
   }
 
+  // Test 18: cpaStatus error with unavailable=true, requires_sign_in=false, empty status_message maps to rate_limited
+  {
+    const transport = createMockTransport({
+      apiCallMock: async () => {
+        throw new Error('Should not make network call when cpaStatus is error');
+      },
+    });
+    const provider = new CpaUsageProvider(transport);
+
+    const cooldownRes = await provider.fetchUsage('acc-cpa-cooldown', {
+      authType: 'cpa',
+      cpaProvider: 'claude',
+      cpaAuthIndex: 'cooldown-idx',
+      cpaStatus: 'error',
+      cpaUnavailable: true,
+      cpaRequiresSignIn: false,
+      cpaStatusMessage: '',
+    });
+    assertEquals(cooldownRes.snapshot.status, 'rate_limited', 'Temporary unavailable error maps to rate_limited');
+    assertEquals(
+      cooldownRes.snapshot.errorMessage,
+      'Temporarily unavailable in CLIProxy (cooldown or rate limit)',
+      'Clear cooldown message'
+    );
+
+    const signInRes = await provider.fetchUsage('acc-cpa-signin', {
+      authType: 'cpa',
+      cpaProvider: 'claude',
+      cpaAuthIndex: 'signin-idx',
+      cpaStatus: 'error',
+      cpaUnavailable: true,
+      cpaRequiresSignIn: true,
+      cpaStatusMessage: '',
+    });
+    assertEquals(signInRes.snapshot.status, 'reauth_required', 'requires_sign_in=true stays reauth_required');
+
+    const authMsgRes = await provider.fetchUsage('acc-cpa-auth-msg', {
+      authType: 'cpa',
+      cpaProvider: 'claude',
+      cpaAuthIndex: 'authmsg-idx',
+      cpaStatus: 'error',
+      cpaUnavailable: true,
+      cpaRequiresSignIn: false,
+      cpaStatusMessage: 'invalid_grant: refresh token revoked',
+    });
+    assertEquals(authMsgRes.snapshot.status, 'reauth_required', 'Auth error status_message stays reauth_required');
+  }
+
   console.log('All CPA provider tests passed successfully!');
 }
 

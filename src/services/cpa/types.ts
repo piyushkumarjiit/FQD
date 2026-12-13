@@ -27,6 +27,7 @@ export interface CpaCredential {
   source?: string;
   status_message?: string;
   requires_sign_in?: boolean;
+  unavailable?: boolean;
   id_token?: { chatgpt_account_id?: string; plan_type?: string; [key: string]: unknown };
   plan?: string;
   [key: string]: unknown;

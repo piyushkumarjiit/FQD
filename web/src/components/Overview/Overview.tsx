@@ -2,7 +2,12 @@ import React, { useState } from 'react';
 import type { Account } from '../../api';
 import { href, go } from '../../route';
 import { useUsage } from '../Usage/useUsage';
-import { quotaWindows, type AccountStatus } from '../common/cpaUiUtils';
+import {
+  attentionGroupHeader,
+  isGoogleProvider,
+  quotaWindows,
+  type AccountStatus,
+} from '../common/cpaUiUtils';
 import {
   Badge,
   CloseIcon,
@@ -46,7 +51,7 @@ function readDismissedTos(): string | null {
 const avg = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((s, x) => s + x, 0) / xs.length) : null);
 
 function getBatteryColor(st: AccountStatus, remainingPercent: number): string {
-  if (st === 'tos') return 'var(--tos)';
+  if (st === 'tos' || st === 'quarantined') return 'var(--tos)';
   if (st === 'cooldown' || st === 'paused') return 'var(--cool)';
   if (st === 'reauth') return 'var(--warn)';
   if (st === 'logged_out') return 'var(--muted)';
@@ -56,7 +61,12 @@ function getBatteryColor(st: AccountStatus, remainingPercent: number): string {
 }
 
 const isInactiveStatus = (st: AccountStatus) =>
-  st === 'cooldown' || st === 'tos' || st === 'paused' || st === 'reauth' || st === 'logged_out';
+  st === 'cooldown' ||
+  st === 'tos' ||
+  st === 'quarantined' ||
+  st === 'paused' ||
+  st === 'reauth' ||
+  st === 'logged_out';
 
 /** The one screen to check: anything wrong, how much room is left, and where. */
 export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => void; refreshKey: number }> = ({ data, openAccount, refreshKey }) => {
@@ -130,7 +140,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const attention = accounts
     .filter((a) => {
       const st = status(a);
-      return st === 'exhausted' || st === 'tos' || st === 'reauth';
+      return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'reauth';
     })
     .sort((a, b) => (bindingOf(a)?.remaining ?? 100) - (bindingOf(b)?.remaining ?? 100));
 
@@ -177,10 +187,15 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
             style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
           >
             <div style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--tos)' }}>
-              {tosAccounts.length} account{tosAccounts.length > 1 ? 's' : ''} restricted · Google 403 TOS notice
+              {tosAccounts.length} account{tosAccounts.length > 1 ? 's' : ''} restricted ·{' '}
+              {tosAccounts.every((a) => isGoogleProvider(a.providerType))
+                ? 'Google 403 TOS notice'
+                : 'Provider TOS notice'}
             </div>
             <div className="muted small">
-              Appeal submitted. Routing &amp; quota polling paused in cooldown to protect account{tosAccounts.length > 1 ? 's' : ''}.
+              {tosAccounts.every((a) => isGoogleProvider(a.providerType))
+                ? `Appeal submitted. Routing & quota polling paused in cooldown to protect account${tosAccounts.length > 1 ? 's' : ''}.`
+                : `Routing & quota polling paused to protect account${tosAccounts.length > 1 ? 's' : ''}.`}
             </div>
           </a>
           <button
@@ -283,7 +298,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           const h = avg(accs.filter((a) => !isInactiveStatus(status(a))).map((a) => bindingOf(a)?.remaining).filter((v): v is number => typeof v === 'number'));
           const attn = accs.filter((a) => {
             const st = status(a);
-            return st === 'exhausted' || st === 'tos' || st === 'reauth';
+            return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'reauth';
           }).length;
           const color = accs[0] ? providerColor(accs[0].providerType) : 'var(--muted)';
           const usageLink = href('usage', { family: name, range: 7, from: 'overview' });
@@ -385,14 +400,15 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           <div className="card muted small">Nothing needs attention right now.</div>
         ) : (
           <div className="card" style={{ padding: 6 }}>
-            {(['exhausted', 'tos', 'reauth'] as const).map((st) => {
+            {(['exhausted', 'tos', 'quarantined', 'reauth'] as const).map((st) => {
               const xs = attention.filter((a) => status(a) === st);
               if (!xs.length) return null;
+              const hdr = attentionGroupHeader(st, xs);
               return (
                 <React.Fragment key={st}>
                   <div className="attn-group" style={{ color: STATUS_COLOR[st] }}>
-                    {st === 'exhausted' ? 'Exhausted' : 'TOS Restriction'}
-                    <span>{st === 'exhausted' ? 'Out of quota. Callers routed here may get 429s' : 'Google 403 TOS notice. Polling paused to protect account'}</span>
+                    {hdr.title}
+                    <span>{hdr.subtitle}</span>
                   </div>
                   {xs.map((a) => (
                     <div className="attn-item drill" key={a.id} role="button" tabIndex={0} onClick={() => openAccount(a.id)} onKeyDown={(e) => (e.key === 'Enter' ? openAccount(a.id) : undefined)}>

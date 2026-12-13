@@ -169,13 +169,24 @@ export function deriveRoutingEnforcement(
 
 /* ---------------- 4. Account Status ---------------- */
 
-export type AccountStatus = 'cooldown' | 'exhausted' | 'healthy' | 'tos' | 'paused' | 'reauth' | 'logged_out';
+export type AccountStatus =
+  | 'cooldown'
+  | 'exhausted'
+  | 'healthy'
+  | 'tos'
+  | 'quarantined'
+  | 'paused'
+  | 'reauth'
+  | 'logged_out';
+
+export type AttentionStatus = 'exhausted' | 'tos' | 'quarantined' | 'reauth';
 
 export const ACCOUNT_STATUS_LABEL: Record<AccountStatus, string> = {
   cooldown: 'Cooldown',
   exhausted: 'Exhausted',
   healthy: 'Healthy',
   tos: 'TOS',
+  quarantined: 'Quarantined',
   paused: 'Paused',
   reauth: 'Reauth',
   logged_out: 'Logged out',
@@ -186,30 +197,76 @@ export const ACCOUNT_STATUS_BADGE: Record<AccountStatus, string> = {
   exhausted: 'badge-bad',
   healthy: 'badge-ok',
   tos: 'badge-tos',
+  quarantined: 'badge-tos',
   paused: 'badge-cool',
   reauth: 'badge-warn',
   logged_out: 'badge-muted',
 };
 
+export function isGoogleProvider(providerType: string): boolean {
+  return providerType === 'antigravity' || providerType === 'gemini';
+}
+
+function hasTosIndicator(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    /\btos\b/.test(lower) ||
+    lower.includes('tos_violation') ||
+    lower.includes('terms of service') ||
+    lower.includes('has been disabled') ||
+    lower.includes('only authorized for use with claude code') ||
+    (lower.includes('403') &&
+      (lower.includes('restriction') ||
+        lower.includes('violation') ||
+        lower.includes('appeal') ||
+        lower.includes('disabled')))
+  );
+}
+
+export function isAccountQuarantined(account: Account): boolean {
+  return account.latestSnapshot?.status === 'quarantined' || account.lastStatus === 'quarantined';
+}
+
 export function isTosAccount(account: Account, accountView?: WatermarkAccountView | null): boolean {
-  const err = (account.latestSnapshot?.errorMessage || account.lastError || '').toLowerCase();
-  const vReason = (accountView?.reason || '').toLowerCase();
-  if (account.latestSnapshot?.status === 'quarantined') {
-    return true;
+  if (!isAccountQuarantined(account) && accountView?.state !== 'quarantined') {
+    return false;
   }
-  if (
-    err.includes('tos') ||
-    err.includes('terms of service') ||
-    err.includes('has been disabled') ||
-    err.includes('only authorized for use with claude code') ||
-    (err.includes('403') && (err.includes('restriction') || err.includes('violation') || err.includes('appeal')))
-  ) {
-    return true;
+  const snapErr = account.latestSnapshot?.errorMessage || '';
+  const lastErr = account.lastError || '';
+  const vReason = accountView?.reason || '';
+  return hasTosIndicator(snapErr) || hasTosIndicator(lastErr) || hasTosIndicator(vReason);
+}
+
+export function attentionGroupHeader(
+  st: AttentionStatus,
+  accounts: Account[]
+): { title: string; subtitle: string } {
+  switch (st) {
+    case 'exhausted':
+      return {
+        title: 'Exhausted',
+        subtitle: 'Out of quota. Callers routed here may get 429s',
+      };
+    case 'tos': {
+      const allGoogle = accounts.length > 0 && accounts.every((a) => isGoogleProvider(a.providerType));
+      return {
+        title: 'TOS Restriction',
+        subtitle: allGoogle
+          ? 'Google 403 TOS notice — polling paused to protect account'
+          : 'Provider TOS notice — polling paused to protect account',
+      };
+    }
+    case 'quarantined':
+      return {
+        title: 'Quarantined',
+        subtitle: 'Account quarantined — polling paused',
+      };
+    case 'reauth':
+      return {
+        title: 'Reauth Required',
+        subtitle: 'Sign-in or credential refresh needed',
+      };
   }
-  if (vReason.includes('tos')) {
-    return true;
-  }
-  return false;
 }
 
 /**
@@ -265,6 +322,9 @@ export function accountStatus(
   if (isTosAccount(account, accountView)) {
     return 'tos';
   }
+  if (isAccountQuarantined(account)) {
+    return 'quarantined';
+  }
   if (
     !account.readOnly &&
     accountView &&
@@ -279,11 +339,11 @@ export function accountStatus(
     return 'paused';
   }
   const snap = effectiveSnapshot(account);
-  if (snap?.status === 'reauth_required') return 'reauth';
-  if (snap?.status === 'not_configured') return 'logged_out';
-  if (snap?.status === 'rate_limited') {
-    const hasActiveBucket = snap.buckets.some((b) => b.resetsAt !== null);
-    if (!account.readOnly || snap.buckets.length === 0 || hasActiveBucket) {
+  if (snap?.status === 'reauth_required' || account.lastStatus === 'reauth_required') return 'reauth';
+  if (snap?.status === 'not_configured' || account.lastStatus === 'not_configured') return 'logged_out';
+  if (snap?.status === 'rate_limited' || account.lastStatus === 'rate_limited') {
+    const hasActiveBucket = Boolean(snap?.buckets.some((b) => b.resetsAt !== null));
+    if (!account.readOnly || !snap || snap.buckets.length === 0 || hasActiveBucket) {
       return 'exhausted';
     }
   }

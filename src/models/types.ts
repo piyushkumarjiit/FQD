@@ -147,6 +147,9 @@ export interface AccountCredentials {
   cpaProjectId?: string;
   cpaAccountId?: string;
   cpaStatus?: string;
+  cpaUnavailable?: boolean;
+  cpaRequiresSignIn?: boolean;
+  cpaStatusMessage?: string;
   cpaSignals?: Record<string, string>;
   cpaObservedAt?: string;
   cpaQuota?: { observed_at?: string; signals?: Record<string, string> };

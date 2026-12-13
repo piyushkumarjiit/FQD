@@ -253,6 +253,28 @@ console.log('\nSuite 5: Exhausted with secondary window breached or predictive')
   assert(reason.includes('Claude and GPT models at 0%, at or below the policy hard stop (2%)'), 'Correctly attributes exhaustion to 0% Claude/GPT window');
 }
 
+// Suite 6: Non-TOS quarantined and non-Google TOS accounts do not show Google 403 TOS copy
+console.log('\nSuite 6: Non-TOS quarantined & non-Google TOS copy');
+{
+  const qAcc = makeAccount('acc-q-1', 'slot-07', 100);
+  qAcc.providerType = 'claude';
+  qAcc.latestSnapshot!.status = 'quarantined';
+  qAcc.latestSnapshot!.errorMessage = 'Token revoked or invalid grant (invalid_grant)';
+  const qData = makePanelData([qAcc], []);
+  const qReason = reasonOf(qData, qAcc);
+  assert(!qReason.includes('Google 403 TOS'), 'Non-TOS quarantined does NOT mention Google 403 TOS');
+  assert(qReason.includes('Account quarantined'), 'Non-TOS quarantined states Account quarantined');
+
+  const claudeTos = makeAccount('acc-tos-claude', 'slot-08', 100);
+  claudeTos.providerType = 'claude';
+  claudeTos.latestSnapshot!.status = 'quarantined';
+  claudeTos.latestSnapshot!.errorMessage = 'Credential only authorized for use with Claude Code';
+  const claudeTosData = makePanelData([claudeTos], []);
+  const claudeTosReason = reasonOf(claudeTosData, claudeTos);
+  assert(!claudeTosReason.includes('Google 403 TOS'), 'Claude TOS does NOT mention Google 403 TOS');
+  assert(claudeTosReason.includes('Credential only authorized for use with Claude Code'), 'Claude TOS preserves actual reason');
+}
+
 console.log('\n======================================================');
 console.log(`SUMMARY: Total: ${totalTests} | Passed: ${passedTests} | Failed: ${failedTests}`);
 console.log('======================================================\n');

@@ -1,19 +1,27 @@
 import type { AccountCredentials, AccountEntity, ProviderType } from '../../models/types';
 import type { CpaCredential } from './types';
-import { isRateLimitStatusMessage, isTerminalQuarantineError } from './CpaUsageProvider';
+import {
+  CPA_TEMPORARY_UNAVAILABLE_MESSAGE,
+  isCpaTemporaryCooldown,
+  isTerminalQuarantineError,
+} from './CpaUsageProvider';
 
 function classifyEntryStatus(entry: CpaCredential): {
   statusHintDisabled: boolean;
   statusHintRateLimited: boolean;
   statusHintRequiresReauth: boolean;
   cpaStatus: string | undefined;
+  rateLimitMessage: string;
 } {
   const statusHintDisabled = entry.disabled === true || entry.status === 'disabled';
   const statusHintRateLimited =
     !statusHintDisabled &&
-    entry.requires_sign_in !== true &&
-    entry.status === 'error' &&
-    isRateLimitStatusMessage(entry.status_message);
+    isCpaTemporaryCooldown({
+      status: entry.status,
+      requiresSignIn: entry.requires_sign_in,
+      unavailable: entry.unavailable,
+      statusMessage: entry.status_message,
+    });
   const statusHintRequiresReauth =
     !statusHintDisabled &&
     !statusHintRateLimited &&
@@ -25,7 +33,44 @@ function classifyEntryStatus(entry: CpaCredential): {
       : statusHintRequiresReauth
         ? 'error'
         : entry.status || undefined;
-  return { statusHintDisabled, statusHintRateLimited, statusHintRequiresReauth, cpaStatus };
+  const rateLimitMessage = entry.status_message?.trim() || CPA_TEMPORARY_UNAVAILABLE_MESSAGE;
+  return {
+    statusHintDisabled,
+    statusHintRateLimited,
+    statusHintRequiresReauth,
+    cpaStatus,
+    rateLimitMessage,
+  };
+}
+
+function buildCpaCredentials(
+  entry: CpaCredential,
+  cpaStatus: string | undefined,
+  email: string | undefined,
+  plan: string | undefined,
+  termQuarantine?: { isQuarantined: boolean; reason: string }
+): AccountCredentials {
+  return {
+    authType: 'cpa',
+    cpaAuthIndex: entry.auth_index,
+    cpaName: entry.name,
+    cpaProvider: entry.provider,
+    cpaProjectId: entry.project_id || undefined,
+    cpaAccountId: entry.id_token?.chatgpt_account_id || undefined,
+    cpaStatus,
+    ...(entry.unavailable !== undefined ? { cpaUnavailable: entry.unavailable } : {}),
+    ...(entry.requires_sign_in !== undefined ? { cpaRequiresSignIn: entry.requires_sign_in } : {}),
+    ...(entry.status_message ? { cpaStatusMessage: entry.status_message } : {}),
+    email,
+    plan,
+    ...(termQuarantine?.isQuarantined
+      ? {
+          quarantined: true,
+          cpaRisk: 'suspended' as const,
+          quarantineReason: termQuarantine.reason,
+        }
+      : {}),
+  };
 }
 
 export type ServerAccount = AccountEntity;
@@ -206,26 +251,16 @@ export function reconcile(
 
       let acc = currentAccounts.find((a) => a.id === matchedLink.accountId);
 
-      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
+      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus, rateLimitMessage } =
+        classifyEntryStatus(entry);
 
-      const updatedCreds: AccountCredentials = {
-        authType: 'cpa',
-        cpaAuthIndex: entry.auth_index,
-        cpaName: entry.name,
-        cpaProvider: entry.provider,
-        cpaProjectId: entry.project_id || undefined,
-        cpaAccountId: entry.id_token?.chatgpt_account_id || undefined,
+      const updatedCreds = buildCpaCredentials(
+        entry,
         cpaStatus,
-        email: entry.email || acc?.email,
-        plan: planOf(entry) || acc?.plan,
-        ...(termQuarantine.isQuarantined
-          ? {
-              quarantined: true,
-              cpaRisk: 'suspended',
-              quarantineReason: termQuarantine.reason,
-            }
-          : {}),
-      };
+        entry.email || acc?.email,
+        planOf(entry) || acc?.plan,
+        termQuarantine
+      );
 
       if (isUnlinked) {
         matchedLink.state = 'linked';
@@ -238,7 +273,7 @@ export function reconcile(
             acc.lastError = entry.status_message || termQuarantine.reason;
           } else if (statusHintRateLimited) {
             acc.lastStatus = 'rate_limited';
-            acc.lastError = entry.status_message || 'Rate limited in CLIProxy';
+            acc.lastError = rateLimitMessage;
           } else if (statusHintRequiresReauth) {
             acc.lastStatus = 'reauth_required';
             acc.lastError =
@@ -271,7 +306,7 @@ export function reconcile(
             acc.lastStatus !== 'quarantined'
           ) {
             acc.lastStatus = 'rate_limited';
-            acc.lastError = entry.status_message || 'Rate limited in CLIProxy';
+            acc.lastError = rateLimitMessage;
             if (acc.latestSnapshot?.status === 'reauth_required') {
               acc.latestSnapshot = {
                 ...acc.latestSnapshot,
@@ -349,7 +384,8 @@ export function reconcile(
       }
       seenIdentityKeys.add(entryIdentityKey);
 
-      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
+      const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus, rateLimitMessage } =
+        classifyEntryStatus(entry);
 
       const newLink: CpaLink = {
         accountId: adoptedAccount.id,
@@ -364,17 +400,12 @@ export function reconcile(
       currentLinks.push(newLink);
 
       // Clean credentials: clear native tokens, preserve identity and history
-      const cpaCreds: AccountCredentials = {
-        authType: 'cpa',
-        cpaAuthIndex: entry.auth_index,
-        cpaName: entry.name,
-        cpaProvider: entry.provider,
-        cpaProjectId: entry.project_id || undefined,
-        cpaAccountId: entry.id_token?.chatgpt_account_id || undefined,
+      const cpaCreds = buildCpaCredentials(
+        entry,
         cpaStatus,
-        email: adoptedAccount.email || entry.email,
-        plan: adoptedAccount.plan || planOf(entry),
-      };
+        adoptedAccount.email || entry.email,
+        adoptedAccount.plan || planOf(entry)
+      );
 
       adoptedAccount.isActive = true;
       if (termQuarantine.isQuarantined) {
@@ -382,7 +413,7 @@ export function reconcile(
         adoptedAccount.lastError = entry.status_message || termQuarantine.reason;
       } else if (statusHintRateLimited) {
         adoptedAccount.lastStatus = 'rate_limited';
-        adoptedAccount.lastError = entry.status_message || 'Rate limited in CLIProxy';
+        adoptedAccount.lastError = rateLimitMessage;
       } else if (statusHintRequiresReauth) {
         adoptedAccount.lastStatus = 'reauth_required';
         adoptedAccount.lastError =
@@ -418,7 +449,8 @@ export function reconcile(
     }
     seenIdentityKeys.add(entryIdentityKey);
 
-    const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus } = classifyEntryStatus(entry);
+    const { statusHintRateLimited, statusHintRequiresReauth, cpaStatus, rateLimitMessage } =
+      classifyEntryStatus(entry);
 
     const newLink: CpaLink = {
       accountId: newId,
@@ -432,24 +464,13 @@ export function reconcile(
     };
     currentLinks.push(newLink);
 
-    const newCreds: AccountCredentials = {
-      authType: 'cpa',
-      cpaAuthIndex: entry.auth_index,
-      cpaName: entry.name,
-      cpaProvider: entry.provider,
-      cpaProjectId: entry.project_id || undefined,
-      cpaAccountId: entry.id_token?.chatgpt_account_id || undefined,
+    const newCreds = buildCpaCredentials(
+      entry,
       cpaStatus,
-      email: entry.email || undefined,
-      plan: planOf(entry) || undefined,
-      ...(termQuarantine.isQuarantined
-        ? {
-            quarantined: true,
-            cpaRisk: 'suspended',
-            quarantineReason: termQuarantine.reason,
-          }
-        : {}),
-    };
+      entry.email || undefined,
+      planOf(entry) || undefined,
+      termQuarantine
+    );
 
     const newAccount: ServerAccount = {
       id: newId,
@@ -470,7 +491,7 @@ export function reconcile(
       lastError: termQuarantine.isQuarantined
         ? entry.status_message || termQuarantine.reason
         : statusHintRateLimited
-          ? entry.status_message || 'Rate limited in CLIProxy'
+          ? rateLimitMessage
           : statusHintRequiresReauth
             ? entry.status_message || 'Re-authentication required in CLIProxy'
             : undefined,

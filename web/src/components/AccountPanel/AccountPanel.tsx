@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, type Account, type AccountUsageDetail } from '../../api';
 import { go, href } from '../../route';
-import { effectiveSnapshot } from '../common/cpaUiUtils';
+import { effectiveSnapshot, isGoogleProvider } from '../common/cpaUiUtils';
 import {
   Badge,
   BucketBar,
@@ -174,18 +174,31 @@ export const AccountPanel: React.FC<{
 
         <div className="why" style={{ borderLeft: `3px solid ${STATUS_COLOR[st]}` }}>{reasonOf(data, a)}</div>
 
-        {st === 'tos' && (
+        {(st === 'tos' || st === 'quarantined') && (
           <div className="d-banner d-banner-tos">
-            {a.readOnly ? (
+            {st === 'quarantined' ? (
+              <>
+                <b>Account Quarantined</b><br />
+                {a.latestSnapshot?.errorMessage || a.lastError || 'Account quarantined due to a terminal error.'}{' '}
+                {a.readOnly
+                  ? 'Local quota checks are halted until credentials change.'
+                  : 'Routing & quota polling paused.'}
+              </>
+            ) : a.readOnly ? (
               <>
                 <b>Account Restricted (403 TOS / Disabled)</b><br />
                 Upstream quota checks are halted on the host until local credentials change.
               </>
-            ) : (
+            ) : isGoogleProvider(a.providerType) ? (
               <>
                 <b>Google 403 TOS Restriction</b><br />
                 Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.<br />
                 <small style={{ opacity: 0.85 }}>Appeal submitted. Routing &amp; quota polling paused in cooldown to protect account.</small>
+              </>
+            ) : (
+              <>
+                <b>Provider TOS Restriction</b><br />
+                {a.latestSnapshot?.errorMessage || a.lastError || 'Provider TOS notice.'} Polling paused to protect account.
               </>
             )}
           </div>
@@ -228,7 +241,11 @@ export const AccountPanel: React.FC<{
                       <span className="muted">CLIProxy status</span>
                       <b>
                         {st === 'tos' ? (
-                          <span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span>
+                          <span style={{ color: 'var(--tos)' }}>
+                            {isGoogleProvider(a.providerType) ? '403 TOS Violation (Paused)' : 'TOS Restriction (Paused)'}
+                          </span>
+                        ) : st === 'quarantined' ? (
+                          <span style={{ color: 'var(--tos)' }}>Quarantined (Paused)</span>
                         ) : tele.disabled ? (
                           'Disabled'
                         ) : tele.proxyStatus ? (
@@ -267,10 +284,18 @@ export const AccountPanel: React.FC<{
                       </div>
                     ))}
                   </>
-                ) : st === 'tos' && !fromCliproxy ? (
+                ) : (st === 'tos' || st === 'quarantined') && !fromCliproxy ? (
                   <div className="kv">
                     <span className="muted">CLIProxy status</span>
-                    <b><span style={{ color: 'var(--tos)' }}>403 TOS Violation (Paused)</span></b>
+                    <b>
+                      <span style={{ color: 'var(--tos)' }}>
+                        {st === 'quarantined'
+                          ? 'Quarantined (Paused)'
+                          : isGoogleProvider(a.providerType)
+                            ? '403 TOS Violation (Paused)'
+                            : 'TOS Restriction (Paused)'}
+                      </span>
+                    </b>
                   </div>
                 ) : !(fromCliproxy && tele) ? (
                   <p className="muted small" style={{ margin: 0 }}>
@@ -381,11 +406,11 @@ export const AccountPanel: React.FC<{
               <>
                 <button
                   className="btn"
-                  disabled={busy || onHold || st === 'tos'}
+                  disabled={busy || onHold || st === 'tos' || st === 'quarantined'}
                   title={
                     onHold
                       ? 'Polling is paused while this account is in cooldown/manual hold.'
-                      : st === 'tos'
+                      : st === 'tos' || st === 'quarantined'
                         ? 'Polling is paused while this account is quarantined.'
                         : 'Fetch fresh quota for this account from CLIProxy now.'
                   }
@@ -417,8 +442,8 @@ export const AccountPanel: React.FC<{
               <>
                 <button
                   className="btn"
-                  disabled={busy || st === 'tos'}
-                  title={st === 'tos' ? 'Polling is paused while this account is quarantined.' : 'Fetch fresh quota for this account now.'}
+                  disabled={busy || st === 'tos' || st === 'quarantined'}
+                  title={st === 'tos' || st === 'quarantined' ? 'Polling is paused while this account is quarantined.' : 'Fetch fresh quota for this account now.'}
                   onClick={refreshAccount}
                 >
                   Refresh

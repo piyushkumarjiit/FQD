@@ -411,6 +411,96 @@ async function runTests() {
     assertEquals(recoverResult.accountUpserts[0].lastStatus, 'idle', 'Recovered CPA account clears rate_limited to idle');
   }
 
+  // Test 1.6c: status=error with requires_sign_in=false, unavailable=true, empty status_message maps to rate_limited
+  {
+    const cooldownEntry: CpaCredential = {
+      auth_index: 'idx-cd-1',
+      name: 'claude-cooldown.json',
+      provider: 'claude',
+      source: 'file',
+      email: 'cooldown@example.com',
+      status: 'error',
+      requires_sign_in: false,
+      unavailable: true,
+      status_message: '',
+    };
+    const res = reconcile([cooldownEntry], [], [], now, {
+      purgeDays: 7,
+      adoptExisting: false,
+      emptyStreak: 0,
+    });
+    assertEquals(res.credUpserts[0][1].cpaStatus, 'rate_limited', 'Unavailable cooldown cred gets cpaStatus=rate_limited');
+    assertEquals(res.accountUpserts[0].lastStatus, 'rate_limited', 'Unavailable cooldown account gets lastStatus=rate_limited');
+    assertEquals(
+      res.accountUpserts[0].lastError,
+      'Temporarily unavailable in CLIProxy (cooldown or rate limit)',
+      'Unavailable cooldown account gets clear cooldown message'
+    );
+
+    // Heals existing reauth_required account with 'CPA credential status is error'
+    const staleCreds = new Map<string, AccountCredentials>([
+      [res.accountUpserts[0].id, { authType: 'cpa', cpaStatus: 'error' }],
+    ]);
+    const staleAcc = {
+      ...res.accountUpserts[0],
+      lastStatus: 'reauth_required' as const,
+      latestSnapshot: {
+        accountId: res.accountUpserts[0].id,
+        providerType: 'claude' as const,
+        planName: 'oauth',
+        status: 'reauth_required' as const,
+        fetchedAt: new Date(now - 60000).toISOString(),
+        buckets: [],
+        errorMessage: 'CPA credential status is error',
+      },
+    };
+    const heal = reconcile(
+      [cooldownEntry],
+      res.links,
+      [staleAcc],
+      now + 1000,
+      { purgeDays: 7, adoptExisting: false, emptyStreak: 0 },
+      staleCreds
+    );
+    assertEquals(heal.accountUpserts[0].lastStatus, 'rate_limited', 'Stale reauth_required heals to rate_limited');
+    assertEquals(heal.accountUpserts[0].latestSnapshot?.status, 'rate_limited', 'Stale snapshot status heals to rate_limited');
+
+    // requires_sign_in=true or auth failure message still maps to reauth_required
+    const signInEntry: CpaCredential = {
+      ...cooldownEntry,
+      auth_index: 'idx-cd-2',
+      name: 'claude-signin.json',
+      email: 'signin@example.com',
+      requires_sign_in: true,
+      unavailable: true,
+      status_message: '',
+    };
+    const signInRes = reconcile([signInEntry], [], [], now, {
+      purgeDays: 7,
+      adoptExisting: false,
+      emptyStreak: 0,
+    });
+    assertEquals(signInRes.credUpserts[0][1].cpaStatus, 'error', 'requires_sign_in=true maps cpaStatus to error');
+    assertEquals(signInRes.accountUpserts[0].lastStatus, 'reauth_required', 'requires_sign_in=true maps to reauth_required');
+
+    const unauthEntry: CpaCredential = {
+      ...cooldownEntry,
+      auth_index: 'idx-cd-3',
+      name: 'claude-unauth.json',
+      email: 'unauth@example.com',
+      requires_sign_in: false,
+      unavailable: true,
+      status_message: 'Unauthorized refresh token',
+    };
+    const unauthRes = reconcile([unauthEntry], [], [], now, {
+      purgeDays: 7,
+      adoptExisting: false,
+      emptyStreak: 0,
+    });
+    assertEquals(unauthRes.credUpserts[0][1].cpaStatus, 'error', 'Unauthorized error maps cpaStatus to error');
+    assertEquals(unauthRes.accountUpserts[0].lastStatus, 'reauth_required', 'Unauthorized error maps to reauth_required');
+  }
+
   // Suite 2: Store cpa_links SQLite CRUD
   console.log('\nSuite 2: Store cpa_links SQLite CRUD');
   const tempDir = createTempDir();

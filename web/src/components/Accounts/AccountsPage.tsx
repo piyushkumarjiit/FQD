@@ -26,11 +26,12 @@ type SourceFilter = 'all' | 'cpa' | 'local_linux' | 'native';
 const STATUS_ORDER: Record<AccountStatus, number> = {
   exhausted: 0,
   tos: 1,
-  reauth: 2,
-  paused: 3,
-  cooldown: 4,
-  logged_out: 5,
-  healthy: 6,
+  quarantined: 2,
+  reauth: 3,
+  paused: 4,
+  cooldown: 5,
+  logged_out: 6,
+  healthy: 7,
 };
 const SORT_LABEL: Record<string, string> = {
   name: 'account',
@@ -57,7 +58,10 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
   const matchStatus = (a: Account, f: StatusFilter) =>
     f === 'all' ||
     (f === 'attention'
-      ? status(a) === 'exhausted' || status(a) === 'tos' || status(a) === 'reauth'
+      ? status(a) === 'exhausted' ||
+        status(a) === 'tos' ||
+        status(a) === 'quarantined' ||
+        status(a) === 'reauth'
       : status(a) === f);
   const matchSource = (a: Account, s: SourceFilter) =>
     s === 'all' || (s === 'local_linux' ? Boolean(a.readOnly) : s === 'cpa' ? Boolean(a.cpaLinked) : !a.readOnly && !a.cpaLinked);
@@ -130,6 +134,8 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
           {statusButton('exhausted', 'Exhausted')}
           {statusButton('cooldown', 'Cooldown')}
           {statusButton('tos', 'TOS', 'btn-tos')}
+          {counts('quarantined') > 0 && statusButton('quarantined', 'Quarantined', 'btn-tos')}
+          {counts('reauth') > 0 && statusButton('reauth', 'Reauth')}
         </div>
         <select className="sel" aria-label="Provider" value={prov} onChange={(e) => setParams({ provider: e.target.value || null })}>
           <option value="">All providers</option>
