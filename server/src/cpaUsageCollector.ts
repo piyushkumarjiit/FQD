@@ -14,13 +14,25 @@ export function toUsageRow(r: any): CpaUsageRow | null {
     return null;
   }
   const ts = Date.parse(r.timestamp);
+  const inputTokens = Number(r.token_breakdown?.input?.uncached_tokens ?? r.tokens?.input_tokens) || 0;
+  const outputTokens = Number(r.tokens?.output_tokens) || 0;
+  const cacheReadTokens =
+    Number(
+      r.token_breakdown?.input?.cache_read_tokens ??
+        r.tokens?.cache_read_tokens ??
+        (r.tokens?.cache_read_tokens_present ? 0 : r.tokens?.cached_tokens)
+    ) || 0;
+  const cacheCreationTokens =
+    Number(r.token_breakdown?.input?.cache_write_tokens ?? r.tokens?.cache_creation_tokens) || 0;
   return {
     requestId,
     ts: Number.isFinite(ts) ? ts : Date.now(),
     email: email.toLowerCase(),
     model,
-    inputTokens: Number(r.tokens?.input_tokens) || 0,
-    outputTokens: Number(r.tokens?.output_tokens) || 0,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
     totalTokens: Number(r.tokens?.total_tokens) || 0,
     failed: r.failed === true,
   };

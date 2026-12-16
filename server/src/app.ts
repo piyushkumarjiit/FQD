@@ -1616,6 +1616,9 @@ async function handleApi(
       if (m.estimatedCostUsd !== null) {
         entry.estimatedCostUsd = (entry.estimatedCostUsd ?? 0) + m.estimatedCostUsd;
       }
+      if (meta.source === 'cliproxy' && (m.cacheReadTokens > 0 || m.totalTokens <= m.inputTokens + m.outputTokens)) {
+        entry.cacheHitSupported = true;
+      }
       entry.models.push(m);
     };
 
@@ -1624,7 +1627,7 @@ async function handleApi(
       const accId = acc?.id ?? `cpa-email:${c.email.toLowerCase()}`;
       const prov = acc?.providerType ?? (modelFamily(c.model).toLowerCase() === 'anthropic' ? 'claude' : modelFamily(c.model).toLowerCase() === 'openai' ? 'chatgpt' : 'gemini');
       const est = computeEstimatedCostUsd(
-        { model: c.model, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: 0 },
+        { model: c.model, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens },
         rates
       );
       addAccountModel(
@@ -1642,11 +1645,15 @@ async function handleApi(
           failed: c.failed,
           inputTokens: c.inputTokens,
           outputTokens: c.outputTokens,
-          cacheReadTokens: 0,
+          cacheReadTokens: c.cacheReadTokens,
           totalTokens: c.totalTokens,
           estimatedCostUsd: est,
         }
       );
+      const entry = unifiedMap.get(accId);
+      if (entry && (c.cacheReadTokens > 0 || c.cacheCreationTokens > 0)) {
+        entry.cacheHitSupported = true;
+      }
     }
 
     for (const r of rawLocal) {
@@ -1763,6 +1770,7 @@ async function handleApi(
       b.failed += d.failed;
       b.inputTokens += d.inputTokens;
       b.outputTokens += d.outputTokens;
+      b.cacheReadTokens += d.cacheReadTokens;
       b.totalTokens += d.totalTokens;
     }
     for (const dm of directModels) {
@@ -1995,7 +2003,7 @@ async function handleApi(
       const models = priceModels(t.models);
       const pricedSum = models.reduce((s, m) => s + (m.estimatedCostUsd ?? 0), 0);
       const hasAnyPriced = models.some((m) => m.estimatedCostUsd !== null);
-      const cacheHitSupported = Boolean(acc.readOnly);
+      const cacheHitSupported = Boolean(acc.readOnly) || t.cacheReadTokens > 0 || t.totalTokens <= t.inputTokens + t.outputTokens;
       const cacheHitPct =
         cacheHitSupported && t.inputTokens + t.cacheReadTokens > 0
           ? Math.round((t.cacheReadTokens / (t.inputTokens + t.cacheReadTokens)) * 100)

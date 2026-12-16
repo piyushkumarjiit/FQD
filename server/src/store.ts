@@ -91,6 +91,8 @@ export interface CpaUsageRow {
   model: string;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   totalTokens: number;
   failed: boolean;
 }
@@ -102,6 +104,8 @@ export interface CpaUsageSummaryRow {
   failed: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
   totalTokens: number;
 }
 
@@ -222,6 +226,8 @@ export class Store {
         model TEXT NOT NULL,
         input_tokens INTEGER NOT NULL,
         output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
         total_tokens INTEGER NOT NULL,
         failed INTEGER NOT NULL
       );
@@ -317,6 +323,16 @@ export class Store {
       (this.db.prepare('PRAGMA table_info(local_usage)').all() as Array<{ name: string }>).map((c) => c.name)
     );
     if (!localUsageCols.has('email')) this.db.exec('ALTER TABLE local_usage ADD COLUMN email TEXT');
+
+    const cpaUsageCols = new Set(
+      (this.db.prepare('PRAGMA table_info(cpa_usage)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    if (!cpaUsageCols.has('cache_read_tokens')) {
+      this.db.exec('ALTER TABLE cpa_usage ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cpaUsageCols.has('cache_creation_tokens')) {
+      this.db.exec('ALTER TABLE cpa_usage ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0');
+    }
 
     this.deduplicateWindowHistory();
   }
@@ -534,11 +550,24 @@ export class Store {
   /** Saves CLIProxy usage records once each (keyed by request id); returns how many were new. */
   addCpaUsage(rows: CpaUsageRow[]): number {
     const stmt = this.db.prepare(
-      'INSERT OR IGNORE INTO cpa_usage (request_id, ts, email, model, input_tokens, output_tokens, total_tokens, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT OR IGNORE INTO cpa_usage (request_id, ts, email, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     );
     let added = 0;
     for (const r of rows) {
-      added += Number(stmt.run(r.requestId, r.ts, r.email, r.model, r.inputTokens, r.outputTokens, r.totalTokens, r.failed ? 1 : 0).changes);
+      added += Number(
+        stmt.run(
+          r.requestId,
+          r.ts,
+          r.email,
+          r.model,
+          r.inputTokens,
+          r.outputTokens,
+          r.cacheReadTokens ?? 0,
+          r.cacheCreationTokens ?? 0,
+          r.totalTokens,
+          r.failed ? 1 : 0
+        ).changes
+      );
     }
     return added;
   }
@@ -548,7 +577,7 @@ export class Store {
     return (
       this.db
         .prepare(
-          'SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(total_tokens) AS total_tokens FROM cpa_usage WHERE ts >= ? AND ts <= ? GROUP BY email, model'
+          'SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens, SUM(total_tokens) AS total_tokens FROM cpa_usage WHERE ts >= ? AND ts <= ? GROUP BY email, model'
         )
         .all(sinceMs, untilMs) as any[]
     ).map((r) => ({
@@ -558,6 +587,8 @@ export class Store {
       failed: Number(r.failed),
       inputTokens: Number(r.input_tokens),
       outputTokens: Number(r.output_tokens),
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
+      cacheCreationTokens: Number(r.cache_creation_tokens) || 0,
       totalTokens: Number(r.total_tokens),
     }));
   }
@@ -1124,6 +1155,7 @@ export class Store {
     failed: number;
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens: number;
     totalTokens: number;
   }> {
     return (
@@ -1134,6 +1166,7 @@ export class Store {
                   COALESCE(SUM(failed), 0) AS failed,
                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                   COALESCE(SUM(total_tokens), 0) AS total_tokens
            FROM cpa_usage
            WHERE ts >= ? AND ts <= ?
@@ -1147,6 +1180,7 @@ export class Store {
       failed: Number(r.failed) || 0,
       inputTokens: Number(r.input_tokens) || 0,
       outputTokens: Number(r.output_tokens) || 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
       totalTokens: Number(r.total_tokens) || 0,
     }));
   }
@@ -1231,6 +1265,7 @@ export class Store {
           `SELECT model, COUNT(*) AS requests, COALESCE(SUM(failed), 0) AS failed,
                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                   COALESCE(SUM(total_tokens), 0) AS total_tokens
            FROM cpa_usage
            WHERE email = ? AND ts >= ? AND ts <= ?
@@ -1244,7 +1279,7 @@ export class Store {
       failed: Number(r.failed) || 0,
       inputTokens: Number(r.input_tokens) || 0,
       outputTokens: Number(r.output_tokens) || 0,
-      cacheReadTokens: 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
       totalTokens: Number(r.total_tokens) || 0,
       estimatedCostUsd: 0,
     }));
@@ -1253,7 +1288,7 @@ export class Store {
       failed: rows.reduce((s, r) => s + r.failed, 0),
       inputTokens: rows.reduce((s, r) => s + r.inputTokens, 0),
       outputTokens: rows.reduce((s, r) => s + r.outputTokens, 0),
-      cacheReadTokens: 0,
+      cacheReadTokens: rows.reduce((s, r) => s + r.cacheReadTokens, 0),
       totalTokens: rows.reduce((s, r) => s + r.totalTokens, 0),
       estimatedCostUsd: 0,
       models: rows,
