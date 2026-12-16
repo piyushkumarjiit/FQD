@@ -791,10 +791,11 @@ function collectLocalUsage(provider, state, hookCtx) {
         if (evt?.payload?.model) latestModel = String(evt.payload.model);
         const tu = evt?.payload?.info?.last_token_usage || evt?.payload?.token_usage;
         if (!tu || typeof tu !== 'object') continue;
-        const inputTokens = Number(tu.input_tokens || 0);
+        const rawInputTokens = Number(tu.input_tokens || 0);
         const outputTokens = Number(tu.output_tokens || 0);
         const cacheReadTokens = Number(tu.cached_input_tokens || 0);
-        const totalTokens = Number(tu.total_tokens || inputTokens + outputTokens);
+        const inputTokens = Math.max(0, rawInputTokens - cacheReadTokens);
+        const totalTokens = Number(tu.total_tokens || inputTokens + cacheReadTokens + outputTokens);
         if (totalTokens <= 0) continue;
         const ts = Date.parse(evt.timestamp || evt.created_at || '') || Date.now();
         events.push({
@@ -821,9 +822,10 @@ function collectLocalUsage(provider, state, hookCtx) {
         const ts = Date.parse(m?.timestamp || m?.created_at || '') || Date.now();
         if (ts <= sinceTs) continue;
         const model = String(m?.model || 'gemini').trim();
-        const inputTokens = Number(u.input ?? u.promptTokenCount ?? 0);
+        const rawInputTokens = Number(u.input ?? u.promptTokenCount ?? 0);
         const outputTokens = Number(u.output ?? u.candidatesTokenCount ?? 0);
         const cacheReadTokens = Number(u.cached ?? u.cachedContentTokenCount ?? 0);
+        const inputTokens = Math.max(0, rawInputTokens - cacheReadTokens);
         const totalTokens = Number(u.total ?? u.totalTokenCount ?? inputTokens + outputTokens + cacheReadTokens);
         if (totalTokens <= 0) continue;
         events.push({

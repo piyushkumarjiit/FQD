@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { setParams, type Route } from '../../route';
 import { useUsage, USAGE_RANGE_LABEL, type UsageRangeKey } from './useUsage';
 import { modelFamily } from '../../../../src/services/liteLlmUsage';
-import { ContextBar, Dot, familyOf, fmtCompact, fmtNum, fmtSpend, providerColor, providerName, type PanelData } from '../common/bits';
+import { ContextBar, Dot, familyColor, familyOf, fmtCompact, fmtNum, fmtSpend, providerColor, providerName, type PanelData } from '../common/bits';
 import type { UnifiedAccountRow } from '../../api';
 import { AllowancesCharts } from './AllowancesCharts';
 
@@ -40,15 +40,6 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
   const report = useUsage(range, refreshKey);
   const [open, setOpen] = useState<Record<string, boolean>>({});
 
-  const familyColor = (f: string) => {
-    const a = data.accounts.find((x) => familyOf(x) === f);
-    if (a) return providerColor(a.providerType);
-    if (f === 'Anthropic') return providerColor('claude');
-    if (f === 'Google') return providerColor('gemini');
-    if (f === 'OpenAI') return providerColor('chatgpt');
-    return 'var(--muted)';
-  };
-
   const unified = report?.unified;
   const allAccounts = unified?.accounts ?? [];
   const directAliases = unified?.directModels ?? [];
@@ -78,10 +69,28 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
     source: 'cliproxy' | 'local_linux' | 'litellm';
     requests: number;
     failed: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
     tokens: number;
+    cacheHitSupported: boolean;
+    cacheHitPct: number | null;
     spend: number | null;
-    accounts: Array<{ accountId: string | null; label: string; requests: number; tokens: number; spend: number | null }>;
+    accounts: Array<{
+      accountId: string | null;
+      label: string;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      tokens: number;
+      cacheHitSupported: boolean;
+      spend: number | null;
+    }>;
   };
+
+  const calcCacheHit = (inTok: number, cacheTok: number, supported: boolean): number | null =>
+    supported && inTok + cacheTok > 0 ? Math.round((cacheTok / (inTok + cacheTok)) * 100) : null;
 
   const modelGroups: UnifiedModelGroup[] = [];
   if (groupBy === 'models') {
@@ -97,11 +106,19 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
               accountId: ac.accountId,
               label: ac.accountId ? (data.accounts.find((x) => x.id === ac.accountId)?.name ?? ac.email) : ac.email,
               requests: ac.requests,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
               tokens: ac.tokens,
+              cacheHitSupported: false,
               spend: null,
             });
           }
         }
+        const inT = a.inputTokens ?? 0;
+        const outT = a.outputTokens ?? 0;
+        const cacheT = a.cacheReadTokens ?? 0;
+        const supported = Boolean(a.cacheHitSupported);
         modelGroups.push({
           key: `litellm:${a.alias}`,
           name: a.alias,
@@ -109,7 +126,12 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           source: 'litellm',
           requests: a.requests,
           failed: a.failed,
+          inputTokens: inT,
+          outputTokens: outT,
+          cacheReadTokens: cacheT,
           tokens: a.tokens,
+          cacheHitSupported: supported,
+          cacheHitPct: calcCacheHit(inT, cacheT, supported),
           spend: a.spend,
           accounts: accs.sort((x, y) => y.requests - x.requests),
         });
@@ -118,6 +140,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
     if (!src || src === 'cliproxy' || src === 'local_linux') {
       const byModel = new Map<string, UnifiedModelGroup>();
       for (const acc of filteredAccounts) {
+        const accCacheSup = acc.cacheHitSupported ?? acc.source === 'local_linux';
         for (const m of acc.models) {
           const gKey = `${acc.source}:${m.model}`;
           let g = byModel.get(gKey);
@@ -129,7 +152,12 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
               source: acc.source,
               requests: 0,
               failed: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
               tokens: 0,
+              cacheHitSupported: accCacheSup,
+              cacheHitPct: null,
               spend: null,
               accounts: [],
             };
@@ -137,18 +165,31 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           }
           g.requests += m.requests;
           g.failed += m.failed;
+          g.inputTokens += m.inputTokens;
+          g.outputTokens += m.outputTokens;
+          g.cacheReadTokens += m.cacheReadTokens;
           g.tokens += m.totalTokens;
+          if (accCacheSup) g.cacheHitSupported = true;
           if (m.estimatedCostUsd !== null) g.spend = (g.spend ?? 0) + m.estimatedCostUsd;
+          const accLabel =
+            acc.source === 'local_linux' && acc.linuxUser && acc.linuxHost
+              ? `${acc.linuxUser}@${acc.linuxHost}`
+              : acc.name;
           g.accounts.push({
             accountId: acc.accountId,
-            label: acc.name,
+            label: accLabel,
             requests: m.requests,
+            inputTokens: m.inputTokens,
+            outputTokens: m.outputTokens,
+            cacheReadTokens: m.cacheReadTokens,
             tokens: m.totalTokens,
+            cacheHitSupported: accCacheSup,
             spend: m.estimatedCostUsd,
           });
         }
       }
       for (const g of byModel.values()) {
+        g.cacheHitPct = calcCacheHit(g.inputTokens, g.cacheReadTokens, g.cacheHitSupported);
         g.accounts.sort((x, y) => y.tokens - x.tokens || y.requests - x.requests);
         modelGroups.push(g);
       }
@@ -159,22 +200,47 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
   // Compute KPI totals for the active filter selection
   const kpi =
     groupBy === 'models' && src === 'litellm'
-      ? {
-          requests: modelGroups.reduce((s, m) => s + m.requests, 0),
-          failed: modelGroups.reduce((s, m) => s + m.failed, 0),
-          tokens: modelGroups.reduce((s, m) => s + m.tokens, 0),
-          spend: modelGroups.reduce((s, m) => s + (m.spend ?? 0), 0),
-          countLabel: 'Models / aliases',
-          count: modelGroups.length,
-        }
-      : {
-          requests: filteredAccounts.reduce((s, a) => s + a.requests, 0) + filteredDirect.reduce((s, d) => s + d.requests, 0),
-          failed: filteredAccounts.reduce((s, a) => s + a.failed, 0) + filteredDirect.reduce((s, d) => s + d.failed, 0),
-          tokens: filteredAccounts.reduce((s, a) => s + a.totalTokens, 0) + filteredDirect.reduce((s, d) => s + d.tokens, 0),
-          spend: filteredAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) + filteredDirect.reduce((s, d) => s + d.spend, 0),
-          countLabel: groupBy === 'models' ? 'Models / aliases' : 'Active accounts',
-          count: groupBy === 'models' ? modelGroups.length : filteredAccounts.length + filteredDirect.length,
-        };
+      ? (() => {
+          const inT = modelGroups.reduce((s, m) => s + m.inputTokens, 0);
+          const outT = modelGroups.reduce((s, m) => s + m.outputTokens, 0);
+          const cacheT = modelGroups.reduce((s, m) => s + m.cacheReadTokens, 0);
+          const supRows = modelGroups.filter((m) => m.cacheHitSupported);
+          const supIn = supRows.reduce((s, m) => s + m.inputTokens, 0);
+          const supCache = supRows.reduce((s, m) => s + m.cacheReadTokens, 0);
+          return {
+            requests: modelGroups.reduce((s, m) => s + m.requests, 0),
+            failed: modelGroups.reduce((s, m) => s + m.failed, 0),
+            inputTokens: inT,
+            outputTokens: outT,
+            cacheReadTokens: cacheT,
+            tokens: modelGroups.reduce((s, m) => s + m.tokens, 0),
+            cacheHitPct: calcCacheHit(supIn, supCache, supRows.length > 0),
+            spend: modelGroups.reduce((s, m) => s + (m.spend ?? 0), 0),
+            countLabel: 'Models / aliases',
+            count: modelGroups.length,
+          };
+        })()
+      : (() => {
+          const supAccs = filteredAccounts.filter((a) => a.cacheHitSupported ?? a.source === 'local_linux');
+          const supDirect = filteredDirect.filter((d) => d.cacheHitSupported);
+          const supIn = supAccs.reduce((s, a) => s + a.inputTokens, 0) + supDirect.reduce((s, d) => s + (d.inputTokens ?? 0), 0);
+          const supCache = supAccs.reduce((s, a) => s + a.cacheReadTokens, 0) + supDirect.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0);
+          const totalToks = filteredAccounts.reduce((s, a) => s + a.totalTokens, 0) + filteredDirect.reduce((s, d) => s + d.tokens, 0);
+          const supToks = supAccs.reduce((s, a) => s + a.totalTokens, 0) + supDirect.reduce((s, d) => s + d.tokens, 0);
+          const showBlended = (supAccs.length > 0 || supDirect.length > 0) && (totalToks === 0 || supToks >= totalToks * 0.25);
+          return {
+            requests: filteredAccounts.reduce((s, a) => s + a.requests, 0) + filteredDirect.reduce((s, d) => s + d.requests, 0),
+            failed: filteredAccounts.reduce((s, a) => s + a.failed, 0) + filteredDirect.reduce((s, d) => s + d.failed, 0),
+            inputTokens: filteredAccounts.reduce((s, a) => s + a.inputTokens, 0) + filteredDirect.reduce((s, d) => s + (d.inputTokens ?? 0), 0),
+            outputTokens: filteredAccounts.reduce((s, a) => s + a.outputTokens, 0) + filteredDirect.reduce((s, d) => s + (d.outputTokens ?? 0), 0),
+            cacheReadTokens: filteredAccounts.reduce((s, a) => s + a.cacheReadTokens, 0) + filteredDirect.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0),
+            tokens: totalToks,
+            cacheHitPct: showBlended ? calcCacheHit(supIn, supCache, true) : null,
+            spend: filteredAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) + filteredDirect.reduce((s, d) => s + d.spend, 0),
+            countLabel: groupBy === 'models' ? 'Models / aliases' : 'Active accounts',
+            count: groupBy === 'models' ? modelGroups.length : filteredAccounts.length + filteredDirect.length,
+          };
+        })();
 
   const tile = (lbl: string, val: React.ReactNode, sub: string, color?: string) => (
     <div className="card tile">
@@ -242,8 +308,22 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
         <>
           <div className="tiles">
             {tile('Requests / Turns', fmtNum(kpi.requests), `${fmtNum(Math.max(0, kpi.requests - kpi.failed))} succeeded`)}
-            {tile('Total Tokens', fmtCompact(kpi.tokens), `${USAGE_RANGE_LABEL[range]} across selected sources`)}
-            {tile('Est. Value / Spend', fmtSpend(kpi.spend), 'OpenRouter rates & LiteLLM spend')}
+            {tile(
+              'Total Tokens',
+              fmtCompact(kpi.tokens),
+              kpi.cacheHitPct !== null
+                ? `In ${fmtCompact(kpi.inputTokens)} · Cache ${fmtCompact(kpi.cacheReadTokens)} (${kpi.cacheHitPct}% hit) · Out ${fmtCompact(kpi.outputTokens)}`
+                : kpi.inputTokens + kpi.outputTokens > 0
+                  ? `In ${fmtCompact(kpi.inputTokens)} · Out ${fmtCompact(kpi.outputTokens)} · ${USAGE_RANGE_LABEL[range]}`
+                  : `${USAGE_RANGE_LABEL[range]} across selected sources`
+            )}
+            {tile(
+              'Est. Value / Spend',
+              fmtSpend(kpi.spend),
+              kpi.tokens > 0
+                ? `${fmtSpend((kpi.spend / kpi.tokens) * 1_000_000)}/1M eff. · OpenRouter & LiteLLM`
+                : 'OpenRouter rates & LiteLLM spend'
+            )}
             {tile(
               'Failed Calls',
               fmtNum(kpi.failed),
@@ -251,6 +331,48 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
               kpi.failed ? 'var(--warn)' : 'var(--ok)'
             )}
           </div>
+
+          {(range === '7d' || range === '30d') && (unified?.dailySeries?.length ?? 0) > 0 && !fam && !src && (
+            <div className="card" style={{ marginBottom: 16 }}>
+              <div className="section-head" style={{ marginBottom: 4 }}>
+                <h2>Daily token mix ({range === '7d' ? '7d' : '30d'} UTC)</h2>
+                <div className="legend">
+                  <span><Dot color="var(--cool)" />Input</span>
+                  <span><Dot color="var(--ok)" />Cache Read</span>
+                  <span><Dot color="var(--warn)" />Output</span>
+                </div>
+              </div>
+              {(() => {
+                const pts = unified!.dailySeries!;
+                const maxTok = Math.max(1, ...pts.map((p) => p.totalTokens));
+                return (
+                  <div className="bars-daily">
+                    {pts.map((pt) => {
+                      const hPx = Math.max(4, Math.round((pt.totalTokens / maxTok) * 64));
+                      const denom = Math.max(1, pt.inputTokens + pt.cacheReadTokens + pt.outputTokens);
+                      const inP = Math.round((pt.inputTokens / denom) * 100);
+                      const cP = Math.round((pt.cacheReadTokens / denom) * 100);
+                      const oP = Math.max(0, 100 - inP - cP);
+                      return (
+                        <div
+                          className="day-col"
+                          key={pt.date}
+                          title={`${pt.date} UTC · ${fmtNum(pt.requests)} req · ${fmtCompact(pt.totalTokens)} tok (In ${fmtCompact(pt.inputTokens)} · Cache ${fmtCompact(pt.cacheReadTokens)} · Out ${fmtCompact(pt.outputTokens)})`}
+                        >
+                          <div className="day-stack" style={{ height: `${hPx}px` }}>
+                            <div className="mix-out" style={{ height: `${oP}%` }} />
+                            <div className="mix-cache" style={{ height: `${cP}%` }} />
+                            <div className="mix-in" style={{ height: `${inP}%` }} />
+                          </div>
+                          <span className="day-lbl">{pt.date.slice(5)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           <section className="section">
             <div className="section-head">
@@ -273,7 +395,8 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                       <th className="num">Requests</th>
                       <th className="num">Failed</th>
                       <th className="num">Last 1h</th>
-                      <th className="num">Tokens</th>
+                      <th className="num">In / Out</th>
+                      <th className="num">Cache Hit</th>
                       <th className="num">Est. value</th>
                       <th />
                     </tr>
@@ -282,6 +405,9 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                     {filteredAccounts.map((a: UnifiedAccountRow) => {
                       const isOpen = Boolean(open[a.accountId]);
                       const toggle = () => setOpen((o) => ({ ...o, [a.accountId]: !o[a.accountId] }));
+                      const cacheSup = a.cacheHitSupported ?? a.source === 'local_linux';
+                      const cachePct = a.cacheHitPct ?? calcCacheHit(a.inputTokens, a.cacheReadTokens, cacheSup);
+                      const effRate = a.totalTokens > 0 && a.estimatedCostUsd !== null ? (a.estimatedCostUsd / a.totalTokens) * 1_000_000 : null;
                       return (
                         <React.Fragment key={a.accountId}>
                           <tr
@@ -302,8 +428,10 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                               >
                                 {a.name}
                               </button>
-                              {a.email && a.email !== a.name && (
-                                <div className="muted small">{a.email}</div>
+                              {a.source === 'local_linux' && a.linuxUser && a.linuxHost ? (
+                                <div className="muted small">{a.linuxUser}@{a.linuxHost}</div>
+                              ) : (
+                                a.email && a.email !== a.name && <div className="muted small">{a.email}</div>
                               )}
                             </td>
                             <td>
@@ -317,8 +445,24 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                               {fmtNum(a.failed)}
                             </td>
                             <td className="num">{a.source === 'cliproxy' ? fmtNum(a.requestsLastHour) : '—'}</td>
-                            <td className="num"><strong>{fmtCompact(a.totalTokens)}</strong></td>
-                            <td className="num">{fmtCost(a.estimatedCostUsd)}</td>
+                            <td className="num">
+                              <div><strong>{fmtCompact(a.inputTokens)}</strong> / {fmtCompact(a.outputTokens)}</div>
+                              <div className="muted small">Total {fmtCompact(a.totalTokens)}</div>
+                            </td>
+                            <td className="num">
+                              {cachePct !== null ? (
+                                <>
+                                  <span className={cachePct >= 50 ? 'badge-ok' : 'badge-muted'}>{cachePct}%</span>
+                                  <div className="muted small">{fmtCompact(a.cacheReadTokens)}</div>
+                                </>
+                              ) : (
+                                <span className="muted small" title={cacheSup ? 'No input/cache tokens' : 'Not reported by proxy'}>—</span>
+                              )}
+                            </td>
+                            <td className="num">
+                              <div>{fmtCost(a.estimatedCostUsd)}</div>
+                              {effRate !== null && <div className="muted small">{fmtSpend(effRate)}/1M</div>}
+                            </td>
                             <td className="toggle-txt">
                               <button
                                 className="link"
@@ -335,7 +479,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                           </tr>
                           {isOpen && (
                             <tr className="alias-split">
-                              <td colSpan={9}>
+                              <td colSpan={10}>
                                 {a.models.length === 0 ? (
                                   <div className="muted small">
                                     No per-model records in this {USAGE_RANGE_LABEL[range].toLowerCase()} window
@@ -344,12 +488,37 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                                 ) : (
                                   a.models.map((m) => {
                                     const share = a.totalTokens ? Math.round((m.totalTokens / a.totalTokens) * 100) : 0;
+                                    const mDenom = m.inputTokens + m.cacheReadTokens + m.outputTokens;
+                                    const mInP = mDenom > 0 ? Math.round((m.inputTokens / mDenom) * 100) : 0;
+                                    const mCacheP = mDenom > 0 ? Math.round((m.cacheReadTokens / mDenom) * 100) : 0;
+                                    const mOutP = mDenom > 0 ? Math.max(0, 100 - mInP - mCacheP) : 0;
+                                    const mCacheHit = calcCacheHit(m.inputTokens, m.cacheReadTokens, cacheSup);
+                                    const mRate = m.totalTokens > 0 && m.estimatedCostUsd !== null ? (m.estimatedCostUsd / m.totalTokens) * 1_000_000 : null;
                                     return (
                                       <div className="split-row" key={m.model}>
                                         <code>{m.model}</code>
-                                        <div className="split-bar"><i style={{ width: `${share}%` }} /></div>
+                                        <div>
+                                          {mDenom > 0 ? (
+                                            <>
+                                              <div className="mix-bar">
+                                                <div className="mix-in" style={{ width: `${mInP}%` }} />
+                                                <div className="mix-cache" style={{ width: `${mCacheP}%` }} />
+                                                <div className="mix-out" style={{ width: `${mOutP}%` }} />
+                                              </div>
+                                              <div className="mix-lbl">
+                                                <span>
+                                                  In {fmtCompact(m.inputTokens)}
+                                                  {cacheSup ? ` · Cache ${fmtCompact(m.cacheReadTokens)}${mCacheHit !== null ? ` (${mCacheHit}%)` : ''}` : ''}
+                                                </span>
+                                                <span>Out {fmtCompact(m.outputTokens)}</span>
+                                              </div>
+                                            </>
+                                          ) : (
+                                            <div className="split-bar"><i style={{ width: `${share}%` }} /></div>
+                                          )}
+                                        </div>
                                         <span className="num">
-                                          {fmtNum(m.requests)} req · {fmtCompact(m.totalTokens)} tok · {fmtCost(m.estimatedCostUsd)} ({share}%)
+                                          {fmtNum(m.requests)} req · {fmtCost(m.estimatedCostUsd)}{mRate !== null ? ` (${fmtSpend(mRate)}/1M)` : ''} · {share}%
                                         </span>
                                       </div>
                                     );
@@ -362,19 +531,48 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                       );
                     })}
 
-                    {filteredDirect.map((d) => (
-                      <tr key={`direct:${d.alias}`}>
-                        <td><strong>{d.alias}</strong></td>
-                        <td><span className="badge">LiteLLM Direct</span></td>
-                        <td><Dot color={familyColor(d.family)} /> {d.family}</td>
-                        <td className="num">{fmtNum(d.requests)}</td>
-                        <td className="num" style={{ color: d.failed ? 'var(--warn)' : undefined }}>{fmtNum(d.failed)}</td>
-                        <td className="num">—</td>
-                        <td className="num"><strong>{fmtCompact(d.tokens)}</strong></td>
-                        <td className="num">{fmtSpend(d.spend)}</td>
-                        <td className="muted small">Direct API</td>
-                      </tr>
-                    ))}
+                    {filteredDirect.map((d) => {
+                      const dIn = d.inputTokens ?? 0;
+                      const dOut = d.outputTokens ?? 0;
+                      const dCache = d.cacheReadTokens ?? 0;
+                      const dCachePct = calcCacheHit(dIn, dCache, Boolean(d.cacheHitSupported));
+                      const dRate = d.tokens > 0 ? (d.spend / d.tokens) * 1_000_000 : null;
+                      return (
+                        <tr key={`direct:${d.alias}`}>
+                          <td><strong>{d.alias}</strong></td>
+                          <td><span className="badge">LiteLLM Direct</span></td>
+                          <td><Dot color={familyColor(d.family)} /> {d.family}</td>
+                          <td className="num">{fmtNum(d.requests)}</td>
+                          <td className="num" style={{ color: d.failed ? 'var(--warn)' : undefined }}>{fmtNum(d.failed)}</td>
+                          <td className="num">—</td>
+                          <td className="num">
+                            {dIn + dOut > 0 ? (
+                              <>
+                                <div><strong>{fmtCompact(dIn)}</strong> / {fmtCompact(dOut)}</div>
+                                <div className="muted small">Total {fmtCompact(d.tokens)}</div>
+                              </>
+                            ) : (
+                              <strong>{fmtCompact(d.tokens)}</strong>
+                            )}
+                          </td>
+                          <td className="num">
+                            {dCachePct !== null ? (
+                              <>
+                                <span className={dCachePct >= 50 ? 'badge-ok' : 'badge-muted'}>{dCachePct}%</span>
+                                <div className="muted small">{fmtCompact(dCache)}</div>
+                              </>
+                            ) : (
+                              <span className="muted small">—</span>
+                            )}
+                          </td>
+                          <td className="num">
+                            <div>{fmtSpend(d.spend)}</div>
+                            {dRate !== null && <div className="muted small">{fmtSpend(dRate)}/1M</div>}
+                          </td>
+                          <td className="muted small">Direct API</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
                 {filteredAccounts.length === 0 && filteredDirect.length === 0 && (
@@ -391,7 +589,8 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                       <th>Provider</th>
                       <th className="num">Requests</th>
                       <th className="num">Failed</th>
-                      <th className="num">Tokens</th>
+                      <th className="num">In / Out</th>
+                      <th className="num">Cache Hit</th>
                       <th className="num">Est. value / Spend</th>
                       <th />
                     </tr>
@@ -400,6 +599,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                     {modelGroups.map((g) => {
                       const isOpen = Boolean(open[g.key]);
                       const toggle = () => setOpen((o) => ({ ...o, [g.key]: !o[g.key] }));
+                      const gRate = g.tokens > 0 && g.spend !== null ? (g.spend / g.tokens) * 1_000_000 : null;
                       return (
                         <React.Fragment key={g.key}>
                           <tr
@@ -414,17 +614,44 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                             <td><Dot color={familyColor(g.family)} /> {g.family}</td>
                             <td className="num">{fmtNum(g.requests)}</td>
                             <td className="num" style={{ color: g.failed ? 'var(--warn)' : undefined }}>{fmtNum(g.failed)}</td>
-                            <td className="num"><strong>{fmtCompact(g.tokens)}</strong></td>
-                            <td className="num">{fmtCost(g.spend)}</td>
+                            <td className="num">
+                              {g.inputTokens + g.outputTokens > 0 ? (
+                                <>
+                                  <div><strong>{fmtCompact(g.inputTokens)}</strong> / {fmtCompact(g.outputTokens)}</div>
+                                  <div className="muted small">Total {fmtCompact(g.tokens)}</div>
+                                </>
+                              ) : (
+                                <strong>{fmtCompact(g.tokens)}</strong>
+                              )}
+                            </td>
+                            <td className="num">
+                              {g.cacheHitPct !== null ? (
+                                <>
+                                  <span className={g.cacheHitPct >= 50 ? 'badge-ok' : 'badge-muted'}>{g.cacheHitPct}%</span>
+                                  <div className="muted small">{fmtCompact(g.cacheReadTokens)}</div>
+                                </>
+                              ) : (
+                                <span className="muted small">—</span>
+                              )}
+                            </td>
+                            <td className="num">
+                              <div>{fmtCost(g.spend)}</div>
+                              {gRate !== null && <div className="muted small">{fmtSpend(gRate)}/1M</div>}
+                            </td>
                             <td className="toggle-txt">{g.accounts.length > 0 ? (isOpen ? 'Hide accounts' : 'Accounts') : ''}</td>
                           </tr>
                           {isOpen && g.accounts.length > 0 && (
                             <tr className="alias-split">
-                              <td colSpan={8}>
+                              <td colSpan={9}>
                                 {g.accounts.map((ac, idx) => {
                                   const denom = g.tokens > 0 ? g.tokens : g.requests;
                                   const num = g.tokens > 0 ? ac.tokens : ac.requests;
                                   const share = denom ? Math.round((num / denom) * 100) : 0;
+                                  const aDenom = ac.inputTokens + ac.cacheReadTokens + ac.outputTokens;
+                                  const aInP = aDenom > 0 ? Math.round((ac.inputTokens / aDenom) * 100) : 0;
+                                  const aCacheP = aDenom > 0 ? Math.round((ac.cacheReadTokens / aDenom) * 100) : 0;
+                                  const aOutP = aDenom > 0 ? Math.max(0, 100 - aInP - aCacheP) : 0;
+                                  const aCacheHit = calcCacheHit(ac.inputTokens, ac.cacheReadTokens, ac.cacheHitSupported);
                                   return (
                                     <div className="split-row" key={`${g.key}:${ac.accountId ?? ac.label}:${idx}`}>
                                       {ac.accountId ? (
@@ -434,7 +661,26 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                                       ) : (
                                         <span>{ac.label}</span>
                                       )}
-                                      <div className="split-bar"><i style={{ width: `${share}%` }} /></div>
+                                      <div>
+                                        {aDenom > 0 ? (
+                                          <>
+                                            <div className="mix-bar">
+                                              <div className="mix-in" style={{ width: `${aInP}%` }} />
+                                              <div className="mix-cache" style={{ width: `${aCacheP}%` }} />
+                                              <div className="mix-out" style={{ width: `${aOutP}%` }} />
+                                            </div>
+                                            <div className="mix-lbl">
+                                              <span>
+                                                In {fmtCompact(ac.inputTokens)}
+                                                {ac.cacheHitSupported ? ` · Cache ${fmtCompact(ac.cacheReadTokens)}${aCacheHit !== null ? ` (${aCacheHit}%)` : ''}` : ''}
+                                              </span>
+                                              <span>Out {fmtCompact(ac.outputTokens)}</span>
+                                            </div>
+                                          </>
+                                        ) : (
+                                          <div className="split-bar"><i style={{ width: `${share}%` }} /></div>
+                                        )}
+                                      </div>
                                       <span className="num">
                                         {fmtNum(ac.requests)} req · {fmtCompact(ac.tokens)} tok · {share}%
                                       </span>

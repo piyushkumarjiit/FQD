@@ -20,6 +20,10 @@ export interface UsageMetrics {
   failed: number;
   tokens: number;
   spend: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheHitSupported?: boolean;
 }
 
 export interface AliasAccountUsage {
@@ -64,6 +68,17 @@ export interface LocalUsageSummaryRow {
   estimatedCostUsd: number;
 }
 
+export interface LiteLlmDailyPoint {
+  date: string;
+  requests: number;
+  failed: number;
+  tokens: number;
+  spend: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+}
+
 export interface UsageReport {
   connected: boolean;
   days: number;
@@ -72,6 +87,7 @@ export interface UsageReport {
   totals: UsageMetrics & { successful: number; cacheReadTokens: number };
   aliases: AliasUsage[];
   families: FamilyUsage[];
+  dailyByAlias?: Record<string, LiteLlmDailyPoint[]>;
   localUsage?: LocalUsageSummaryRow[];
   notes: string[];
   fetchedAt: string;
@@ -115,18 +131,34 @@ export function modelKey(model: string): string {
   return (model.toLowerCase().split('/').pop() ?? '').trim();
 }
 
-const metricsOf = (m: any): UsageMetrics => ({
-  requests: Number(m?.api_requests) || 0,
-  failed: Number(m?.failed_requests) || 0,
-  tokens: Number(m?.total_tokens) || 0,
-  spend: Number(m?.spend) || 0,
-});
+const metricsOf = (m: any): UsageMetrics => {
+  const hasPrompt = m?.prompt_tokens !== undefined || m?.input_tokens !== undefined;
+  const hasCache = m?.cache_read_input_tokens !== undefined || m?.cache_read_tokens !== undefined;
+  const rawPrompt = Number(m?.prompt_tokens ?? m?.input_tokens) || 0;
+  const outputTokens = Number(m?.completion_tokens ?? m?.output_tokens) || 0;
+  const cacheReadTokens = Number(m?.cache_read_input_tokens ?? m?.cache_read_tokens) || 0;
+  const inputTokens = hasPrompt ? Math.max(0, rawPrompt - cacheReadTokens) : 0;
+  return {
+    requests: Number(m?.api_requests) || 0,
+    failed: Number(m?.failed_requests) || 0,
+    tokens: Number(m?.total_tokens) || 0,
+    spend: Number(m?.spend) || 0,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheHitSupported: hasPrompt && hasCache,
+  };
+};
 
 const addInto = (t: UsageMetrics, m: UsageMetrics) => {
   t.requests += m.requests;
   t.failed += m.failed;
   t.tokens += m.tokens;
   t.spend += m.spend;
+  t.inputTokens = (t.inputTokens ?? 0) + (m.inputTokens ?? 0);
+  t.outputTokens = (t.outputTokens ?? 0) + (m.outputTokens ?? 0);
+  t.cacheReadTokens = (t.cacheReadTokens ?? 0) + (m.cacheReadTokens ?? 0);
+  if (m.cacheHitSupported) t.cacheHitSupported = true;
 };
 
 /** Builds the report from LiteLLM responses; pure so it can be tested without a server. */
@@ -180,17 +212,41 @@ export function summarizeLiteLlm(
 
   const aliasTotals = new Map<string, UsageMetrics>();
   const familyTotals = new Map<string, UsageMetrics>();
+  const dailyByAliasMap = new Map<string, Map<string, LiteLlmDailyPoint>>();
   const totals = { requests: 0, failed: 0, tokens: 0, spend: 0, successful: 0, cacheReadTokens: 0 };
   for (const day of Array.isArray(activity?.results) ? activity.results : []) {
+    const dateStr = typeof day?.date === 'string' ? day.date.slice(0, 10) : '';
     const b = day?.breakdown ?? {};
     for (const [alias, v] of Object.entries<any>(b.model_groups ?? {})) {
-      const t = aliasTotals.get(alias) ?? { requests: 0, failed: 0, tokens: 0, spend: 0 };
-      addInto(t, metricsOf(v?.metrics));
+      const m = metricsOf(v?.metrics);
+      const t = aliasTotals.get(alias) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitSupported: false };
+      addInto(t, m);
       aliasTotals.set(alias, t);
+      if (dateStr) {
+        const byDate = dailyByAliasMap.get(alias) ?? dailyByAliasMap.set(alias, new Map()).get(alias)!;
+        const pt = byDate.get(dateStr) ?? {
+          date: dateStr,
+          requests: 0,
+          failed: 0,
+          tokens: 0,
+          spend: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+        };
+        pt.requests += m.requests;
+        pt.failed += m.failed;
+        pt.tokens += m.tokens;
+        pt.spend += m.spend;
+        pt.inputTokens += m.inputTokens ?? 0;
+        pt.outputTokens += m.outputTokens ?? 0;
+        pt.cacheReadTokens += m.cacheReadTokens ?? 0;
+        byDate.set(dateStr, pt);
+      }
     }
     for (const [model, v] of Object.entries<any>(b.models ?? {})) {
       const fam = familyOfModel(model);
-      const t = familyTotals.get(fam) ?? { requests: 0, failed: 0, tokens: 0, spend: 0 };
+      const t = familyTotals.get(fam) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitSupported: false };
       addInto(t, metricsOf(v?.metrics));
       familyTotals.set(fam, t);
     }
@@ -226,7 +282,12 @@ export function summarizeLiteLlm(
     .map(([family, t]) => ({ family, ...t, aliases: aliases.filter((a) => a.family === family).map((a) => a.alias) }))
     .sort((x, y) => y.spend - x.spend || y.requests - x.requests);
 
-  return { ...range, totals, aliases, families };
+  const dailyByAlias: Record<string, LiteLlmDailyPoint[]> = {};
+  for (const [alias, byDate] of dailyByAliasMap.entries()) {
+    dailyByAlias[alias] = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  return { ...range, totals, aliases, families, dailyByAlias };
 }
 
 export const USAGE_RANGES = [1, 7, 30] as const;

@@ -64,6 +64,16 @@ export const providerColor = (p: ProviderType | string): string => {
   return r + g + b < 150 ? 'var(--muted)' : hex;
 };
 
+/** Brand colour for a provider family (e.g. Google, Anthropic, DeepSeek, OpenAI). */
+export const familyColor = (family: string): string => {
+  const f = family.trim().toLowerCase();
+  if (f === 'google') return providerColor('gemini');
+  if (f === 'anthropic') return providerColor('claude');
+  if (f === 'openai') return providerColor('chatgpt');
+  if (f === 'deepseek') return providerColor('deepseek');
+  return providerColor(f);
+};
+
 /** The window that decides status, and its reset time. */
 export function bindingOf(a: Account): { label: string; remaining: number; resetsAt: string | null } | null {
   const b = quotaWindows(a).binding;

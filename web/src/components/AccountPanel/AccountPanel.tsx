@@ -260,6 +260,13 @@ export const AccountPanel: React.FC<{
                   </>
                 )}
 
+                {a.readOnly && a.linuxUser && a.linuxHost && (
+                  <div className="kv">
+                    <span className="muted">Local node</span>
+                    <b><code>{a.linuxUser}@{a.linuxHost}</code></b>
+                  </div>
+                )}
+
                 {hasDbUsage && spanData ? (
                   <>
                     <div className="kv">
@@ -268,8 +275,45 @@ export const AccountPanel: React.FC<{
                     </div>
                     <div className="kv">
                       <span className="muted">Tokens ({usageSpan})</span>
-                      <b>{fmtCompact(spanData.totalTokens)}</b>
+                      <b>
+                        {fmtCompact(spanData.totalTokens)}
+                        {spanData.inputTokens + spanData.outputTokens > 0 && (
+                          <span className="muted small" style={{ fontWeight: 500 }}>
+                            {' '}· In {fmtCompact(spanData.inputTokens)} / Out {fmtCompact(spanData.outputTokens)}
+                          </span>
+                        )}
+                      </b>
                     </div>
+                    <div className="kv">
+                      <span className="muted">Cache hit ({usageSpan})</span>
+                      <b>
+                        {spanData.cacheHitSupported === false ? (
+                          <span className="muted small" style={{ fontWeight: 500 }}>Cache N/A (proxy)</span>
+                        ) : typeof spanData.cacheHitPct === 'number' ? (
+                          <span className={spanData.cacheHitPct >= 50 ? 'badge-ok' : 'badge-muted'}>
+                            {spanData.cacheHitPct}% ({fmtCompact(spanData.cacheReadTokens)})
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </b>
+                    </div>
+                    {(() => {
+                      const denom = spanData.inputTokens + spanData.cacheReadTokens + spanData.outputTokens;
+                      if (denom <= 0) return null;
+                      const inP = Math.round((spanData.inputTokens / denom) * 100);
+                      const cP = Math.round((spanData.cacheReadTokens / denom) * 100);
+                      const oP = Math.max(0, 100 - inP - cP);
+                      return (
+                        <div style={{ margin: '4px 0 8px' }}>
+                          <div className="mix-bar">
+                            <div className="mix-in" style={{ width: `${inP}%` }} />
+                            <div className="mix-cache" style={{ width: `${cP}%` }} />
+                            <div className="mix-out" style={{ width: `${oP}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="kv">
                       <span className="muted">Est. value ({usageSpan})</span>
                       <b>{spanData.estimatedCostUsd !== null ? fmtSpend(spanData.estimatedCostUsd) : '—'}</b>

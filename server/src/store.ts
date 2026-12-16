@@ -1040,7 +1040,15 @@ export class Store {
         .prepare(
           `SELECT account_id, linux_user, linux_host, provider, model,
                   COUNT(*) AS requests,
-                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(
+                    CASE
+                      WHEN provider IN ('chatgpt', 'codex', 'gemini')
+                           AND cache_read_tokens > 0
+                           AND input_tokens + output_tokens = total_tokens
+                      THEN MAX(0, input_tokens - cache_read_tokens)
+                      ELSE input_tokens
+                    END
+                  ), 0) AS input_tokens,
                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -1063,6 +1071,83 @@ export class Store {
       cacheReadTokens: Number(r.cache_read_tokens) || 0,
       totalTokens: Number(r.total_tokens) || 0,
       estimatedCostUsd: Number(r.estimated_cost_usd) || 0,
+    }));
+  }
+
+  localUsageDailySeries(sinceMs: number, untilMs: number = Date.now() + 86_400_000): Array<{
+    date: string;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch') AS date,
+                  COUNT(*) AS requests,
+                  COALESCE(SUM(
+                    CASE
+                      WHEN provider IN ('chatgpt', 'codex', 'gemini')
+                           AND cache_read_tokens > 0
+                           AND input_tokens + output_tokens = total_tokens
+                      THEN MAX(0, input_tokens - cache_read_tokens)
+                      ELSE input_tokens
+                    END
+                  ), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+           FROM local_usage
+           WHERE ts >= ? AND ts <= ?
+           GROUP BY date
+           ORDER BY date ASC`
+        )
+        .all(sinceMs, untilMs) as Array<any>
+    ).map((r) => ({
+      date: String(r.date),
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      cacheReadTokens: Number(r.cache_read_tokens) || 0,
+      totalTokens: Number(r.total_tokens) || 0,
+      estimatedCostUsd: Number(r.estimated_cost_usd) || 0,
+    }));
+  }
+
+  cpaUsageDailySeries(sinceMs: number, untilMs: number = Date.now() + 86_400_000): Array<{
+    date: string;
+    requests: number;
+    failed: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch') AS date,
+                  COUNT(*) AS requests,
+                  COALESCE(SUM(failed), 0) AS failed,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens
+           FROM cpa_usage
+           WHERE ts >= ? AND ts <= ?
+           GROUP BY date
+           ORDER BY date ASC`
+        )
+        .all(sinceMs, untilMs) as Array<any>
+    ).map((r) => ({
+      date: String(r.date),
+      requests: Number(r.requests) || 0,
+      failed: Number(r.failed) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      totalTokens: Number(r.total_tokens) || 0,
     }));
   }
 
@@ -1095,7 +1180,15 @@ export class Store {
         this.db
           .prepare(
             `SELECT model, COUNT(*) AS requests,
-                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(
+                      CASE
+                        WHEN provider IN ('chatgpt', 'codex', 'gemini')
+                             AND cache_read_tokens > 0
+                             AND input_tokens + output_tokens = total_tokens
+                        THEN MAX(0, input_tokens - cache_read_tokens)
+                        ELSE input_tokens
+                      END
+                    ), 0) AS input_tokens,
                     COALESCE(SUM(output_tokens), 0) AS output_tokens,
                     COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                     COALESCE(SUM(total_tokens), 0) AS total_tokens,

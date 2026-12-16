@@ -296,13 +296,25 @@ export function effectiveSnapshot(account: Account, nowMs: number = Date.now()) 
 }
 
 /** The 5-hour and weekly windows of an account, each null when the provider does not report it. */
-export function quotaWindows(account: Account): { fiveHour: RingWindow | null; weekly: RingWindow | null; binding: RingWindow | null } {
-  const ring = dualRingData(effectiveSnapshot(account));
+export function quotaWindows(account: Account): {
+  fiveHour: RingWindow | null;
+  weekly: RingWindow | null;
+  binding: RingWindow | null;
+  isStale5h: boolean;
+  extras: RingWindow[];
+} {
+  const snap = effectiveSnapshot(account);
+  const ring = dualRingData(snap);
   const all = [ring.outer, ring.inner].filter((w): w is RingWindow => Boolean(w));
+  const isStale5h = Boolean(
+    snap?.buckets?.some((b) => b.windowType === 'session_5h' && (b.remainingPercent === null || b.details?.stale === true))
+  );
   return {
     fiveHour: all.find((w) => w.short === '5h') ?? null,
     weekly: all.find((w) => w.short === '7d') ?? null,
     binding: ring.binding,
+    isStale5h,
+    extras: ring.extras ?? [],
   };
 }
 

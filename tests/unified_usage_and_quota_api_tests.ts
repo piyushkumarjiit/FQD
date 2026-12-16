@@ -144,6 +144,44 @@ function runTests() {
     const recClaude = recommendQuotaAccount(view, { model: 'claude-sonnet-4', minRemainingPct: 50 }, now);
     assert.equal(recClaude.recommended, null);
 
+    // 4. Historical Codex/Gemini uncached input normalization & dailySeries
+    const codexAcc: ServerAccount = {
+      ...acc,
+      id: 'local:192.168.2.162:piyush:chatgpt',
+      name: 'piyush@192.168.2.162 (codex)',
+      providerType: 'chatgpt',
+      linuxUser: 'piyush',
+      linuxHost: '192.168.2.162',
+    };
+    store.upsertAccount(codexAcc);
+    store.recordLocalUsage([
+      {
+        requestId: 'codex-hist-1',
+        ts: now - 3600_000,
+        accountId: codexAcc.id,
+        linuxUser: 'piyush',
+        linuxHost: '192.168.2.162',
+        provider: 'chatgpt',
+        model: 'gpt-5-codex',
+        inputTokens: 1000, // historical OpenAI/Codex raw input includes 800 cacheRead
+        outputTokens: 200,
+        cacheReadTokens: 800,
+        totalTokens: 1200,
+        estimatedCostUsd: 0.01,
+      },
+    ]);
+    const codexTotals = store.accountUsageTotals(codexAcc, now - 86_400_000, now + 1000);
+    assert.equal(codexTotals.inputTokens, 200, 'Historical Codex inputTokens normalized to uncached (1000 - 800)');
+    assert.equal(codexTotals.cacheReadTokens, 800);
+    assert.equal(codexTotals.outputTokens, 200);
+    assert.equal(
+      codexTotals.inputTokens + codexTotals.cacheReadTokens + codexTotals.outputTokens,
+      codexTotals.totalTokens,
+      'Normalized In + Cache + Out equals totalTokens'
+    );
+    const daily = store.localUsageDailySeries(now - 7 * 86_400_000, now + 1000);
+    assert.equal(daily.reduce((s, d) => s + d.totalTokens, 0) >= 1200, true, 'localUsageDailySeries includes Codex turn');
+
     console.log('✓ All unified usage & agent quota API tests passed!');
   } finally {
     store.close();

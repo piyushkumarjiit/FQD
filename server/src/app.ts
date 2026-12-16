@@ -714,8 +714,18 @@ async function handleApi(
     if (accountParam) q.account = accountParam;
     const emailParam = url.searchParams.get('email');
     if (emailParam) q.email = emailParam;
-    const linuxUserParam = url.searchParams.get('linuxUser');
-    if (linuxUserParam) q.linuxUser = linuxUserParam;
+    const linuxUserParams = url.searchParams
+      .getAll('linuxUser')
+      .flatMap((s) => s.split(','))
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (linuxUserParams.length > 0) q.linuxUser = linuxUserParams;
+    const excludeLinuxUserParams = url.searchParams
+      .getAll('excludeLinuxUser')
+      .flatMap((s) => s.split(','))
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (excludeLinuxUserParams.length > 0) q.excludeLinuxUser = excludeLinuxUserParams;
     const linuxHostParam = url.searchParams.get('linuxHost');
     if (linuxHostParam) q.linuxHost = linuxHostParam;
     const modelParam = url.searchParams.get('model');
@@ -727,6 +737,14 @@ async function handleApi(
         return { error: 'Invalid minRemainingPct. Must be a number between 0 and 100.' };
       }
       q.minRemainingPct = n;
+    }
+    const maxAgeParam = url.searchParams.get('maxAgeSeconds');
+    if (maxAgeParam !== null && maxAgeParam !== '') {
+      const n = Number(maxAgeParam);
+      if (!Number.isInteger(n) || n < 0) {
+        return { error: 'Invalid maxAgeSeconds. Must be a non-negative integer.' };
+      }
+      q.maxAgeSeconds = n;
     }
     return { q };
   };
@@ -775,9 +793,8 @@ async function handleApi(
     const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
     const { view, etag } = cache.get(q);
 
-    const hasTargetedFilter = Boolean(q.account || q.email || q.linuxUser || q.linuxHost || q.model || q.minRemainingPct !== undefined);
     const clientETag = req.headers['if-none-match'];
-    if (!hasTargetedFilter && clientETag && clientETag === etag) {
+    if (clientETag && clientETag === etag) {
       res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
       res.end();
       return;
@@ -788,6 +805,37 @@ async function handleApi(
       accounts: view.accounts.map(attachCurrentWindowUsage),
     };
     return send(res, 200, enrichedView, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+  }
+
+  if (path === '/api/quota/providers' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
+    if (!ok) return;
+    const { q, error } = parseQuotaQuery();
+    if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
+    if (q.minRemainingPct !== undefined) {
+      return send(res, 400, { error: 'minRemainingPct is not supported on /api/quota/providers.' });
+    }
+
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const { view, etag } = cache.get(q);
+
+    const clientETag = req.headers['if-none-match'];
+    if (clientETag && clientETag === etag) {
+      res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, max-age=15' });
+      res.end();
+      return;
+    }
+
+    return send(
+      res,
+      200,
+      {
+        version: 1,
+        generatedAt: view.generatedAt,
+        providers: view.providers ?? [],
+      },
+      { 'ETag': etag, 'Cache-Control': 'private, max-age=15' }
+    );
   }
 
   if (path === '/api/quota/recommend' && method === 'GET') {
@@ -1495,6 +1543,8 @@ async function handleApi(
       provider: string;
       family: string;
       source: 'cliproxy' | 'local_linux';
+      linuxUser: string | null;
+      linuxHost: string | null;
       requests: number;
       failed: number;
       requestsLastHour: number;
@@ -1505,6 +1555,8 @@ async function handleApi(
       outputTokens: number;
       cacheReadTokens: number;
       totalTokens: number;
+      cacheHitSupported: boolean;
+      cacheHitPct: number | null;
       estimatedCostUsd: number | null;
       models: UnifiedModelRow[];
     };
@@ -1514,7 +1566,15 @@ async function handleApi(
 
     const addAccountModel = (
       accId: string,
-      meta: { name: string; email: string | null; provider: string; family: string; source: 'cliproxy' | 'local_linux' },
+      meta: {
+        name: string;
+        email: string | null;
+        provider: string;
+        family: string;
+        source: 'cliproxy' | 'local_linux';
+        linuxUser?: string | null;
+        linuxHost?: string | null;
+      },
       m: UnifiedModelRow
     ) => {
       servedModelKeys.add(modelKey(m.model));
@@ -1528,6 +1588,8 @@ async function handleApi(
           provider: meta.provider,
           family: meta.family,
           source: meta.source,
+          linuxUser: meta.linuxUser ?? null,
+          linuxHost: meta.linuxHost ?? null,
           requests: 0,
           failed: 0,
           requestsLastHour: t?.requestsLastHour ?? 0,
@@ -1538,6 +1600,8 @@ async function handleApi(
           outputTokens: 0,
           cacheReadTokens: 0,
           totalTokens: 0,
+          cacheHitSupported: meta.source === 'local_linux',
+          cacheHitPct: null,
           estimatedCostUsd: null,
           models: [],
         };
@@ -1596,6 +1660,8 @@ async function handleApi(
           provider: r.provider,
           family: accountFamily(r.provider),
           source: 'local_linux',
+          linuxUser: r.linuxUser,
+          linuxHost: r.linuxHost,
         },
         {
           model: r.model,
@@ -1622,6 +1688,8 @@ async function handleApi(
         provider: acc.providerType,
         family: accountFamily(acc.providerType),
         source: 'cliproxy',
+        linuxUser: null,
+        linuxHost: null,
         requests: 0,
         failed: 0,
         requestsLastHour: t.requestsLastHour ?? 0,
@@ -1632,6 +1700,8 @@ async function handleApi(
         outputTokens: 0,
         cacheReadTokens: 0,
         totalTokens: 0,
+        cacheHitSupported: false,
+        cacheHitPct: null,
         estimatedCostUsd: null,
         models: [],
       });
@@ -1640,6 +1710,9 @@ async function handleApi(
     const unifiedAccounts = [...unifiedMap.values()].sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
     for (const u of unifiedAccounts) {
       u.models.sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
+      if (u.cacheHitSupported && u.inputTokens + u.cacheReadTokens > 0) {
+        u.cacheHitPct = Math.round((u.cacheReadTokens / (u.inputTokens + u.cacheReadTokens)) * 100);
+      }
     }
 
     // Direct-only LiteLLM aliases (not routed through CLIProxy/local, so zero double-counting)
@@ -1648,12 +1721,70 @@ async function handleApi(
       return !al.models.some((m) => servedModelKeys.has(modelKey(m.model)));
     });
 
+    // Deduplicated UTC daily series built from the same 3 sources (cpa_usage + local_usage + directModels)
+    type DailySeriesPoint = {
+      date: string;
+      requests: number;
+      failed: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      totalTokens: number;
+      spend: number;
+    };
+    const dailyMap = new Map<string, DailySeriesPoint>();
+    const dayBucket = (date: string): DailySeriesPoint =>
+      dailyMap.get(date) ??
+      dailyMap
+        .set(date, {
+          date,
+          requests: 0,
+          failed: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: 0,
+          spend: 0,
+        })
+        .get(date)!;
+
+    for (const d of store.localUsageDailySeries(sinceMs, now)) {
+      const b = dayBucket(d.date);
+      b.requests += d.requests;
+      b.inputTokens += d.inputTokens;
+      b.outputTokens += d.outputTokens;
+      b.cacheReadTokens += d.cacheReadTokens;
+      b.totalTokens += d.totalTokens;
+      b.spend += d.estimatedCostUsd;
+    }
+    for (const d of store.cpaUsageDailySeries(sinceMs, now)) {
+      const b = dayBucket(d.date);
+      b.requests += d.requests;
+      b.failed += d.failed;
+      b.inputTokens += d.inputTokens;
+      b.outputTokens += d.outputTokens;
+      b.totalTokens += d.totalTokens;
+    }
+    for (const dm of directModels) {
+      for (const d of baseUsage.dailyByAlias?.[dm.alias] ?? []) {
+        const b = dayBucket(d.date);
+        b.requests += d.requests;
+        b.failed += d.failed;
+        b.inputTokens += d.inputTokens;
+        b.outputTokens += d.outputTokens;
+        b.cacheReadTokens += d.cacheReadTokens;
+        b.totalTokens += d.tokens;
+        b.spend += d.spend;
+      }
+    }
+    const dailySeries = [...dailyMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+
     const unifiedTotals = {
       requests: unifiedAccounts.reduce((s, a) => s + a.requests, 0) + directModels.reduce((s, d) => s + d.requests, 0),
       failed: unifiedAccounts.reduce((s, a) => s + a.failed, 0) + directModels.reduce((s, d) => s + d.failed, 0),
-      inputTokens: unifiedAccounts.reduce((s, a) => s + a.inputTokens, 0),
-      outputTokens: unifiedAccounts.reduce((s, a) => s + a.outputTokens, 0),
-      cacheReadTokens: unifiedAccounts.reduce((s, a) => s + a.cacheReadTokens, 0),
+      inputTokens: unifiedAccounts.reduce((s, a) => s + a.inputTokens, 0) + directModels.reduce((s, d) => s + (d.inputTokens ?? 0), 0),
+      outputTokens: unifiedAccounts.reduce((s, a) => s + a.outputTokens, 0) + directModels.reduce((s, d) => s + (d.outputTokens ?? 0), 0),
+      cacheReadTokens: unifiedAccounts.reduce((s, a) => s + a.cacheReadTokens, 0) + directModels.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0),
       totalTokens: unifiedAccounts.reduce((s, a) => s + a.totalTokens, 0) + directModels.reduce((s, d) => s + d.tokens, 0),
       spend:
         unifiedAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) +
@@ -1669,6 +1800,7 @@ async function handleApi(
         untilMs: now,
         accounts: unifiedAccounts,
         directModels,
+        dailySeries,
         totals: unifiedTotals,
       },
     });
@@ -1863,7 +1995,12 @@ async function handleApi(
       const models = priceModels(t.models);
       const pricedSum = models.reduce((s, m) => s + (m.estimatedCostUsd ?? 0), 0);
       const hasAnyPriced = models.some((m) => m.estimatedCostUsd !== null);
-      return { ...t, estimatedCostUsd: hasAnyPriced ? pricedSum : null, models };
+      const cacheHitSupported = Boolean(acc.readOnly);
+      const cacheHitPct =
+        cacheHitSupported && t.inputTokens + t.cacheReadTokens > 0
+          ? Math.round((t.cacheReadTokens / (t.inputTokens + t.cacheReadTokens)) * 100)
+          : null;
+      return { ...t, cacheHitSupported, cacheHitPct, estimatedCostUsd: hasAnyPriced ? pricedSum : null, models };
     };
 
     const currentResetWindows = (acc.latestSnapshot?.buckets ?? [])

@@ -30,6 +30,8 @@ export interface UnifiedAccountRow {
   provider: string;
   family: string;
   source: 'cliproxy' | 'local_linux';
+  linuxUser?: string | null;
+  linuxHost?: string | null;
   requests: number;
   failed: number;
   requestsLastHour: number;
@@ -40,8 +42,21 @@ export interface UnifiedAccountRow {
   outputTokens: number;
   cacheReadTokens: number;
   totalTokens: number;
+  cacheHitSupported?: boolean;
+  cacheHitPct?: number | null;
   estimatedCostUsd: number | null;
   models: UnifiedModelRow[];
+}
+
+export interface UnifiedDailyPoint {
+  date: string;
+  requests: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  spend: number;
 }
 
 export interface UnifiedUsage {
@@ -50,6 +65,7 @@ export interface UnifiedUsage {
   untilMs: number;
   accounts: UnifiedAccountRow[];
   directModels: UsageReport['aliases'];
+  dailySeries?: UnifiedDailyPoint[];
   totals: {
     requests: number;
     failed: number;
@@ -68,6 +84,8 @@ export interface AccountUsageSpan {
   outputTokens: number;
   cacheReadTokens: number;
   totalTokens: number;
+  cacheHitSupported?: boolean;
+  cacheHitPct?: number | null;
   estimatedCostUsd: number | null;
   models: UnifiedModelRow[];
 }

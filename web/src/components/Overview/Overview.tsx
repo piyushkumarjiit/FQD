@@ -15,6 +15,7 @@ import {
   STATUS_COLOR,
   accountFamily,
   bindingOf,
+  familyColor,
   familyOf,
   fmtCompact,
   fmtSpend,
@@ -109,16 +110,37 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
     } catch {}
   };
 
-  // One row per provider family seen in accounts, LiteLLM usage, or local CLI/AGY usage.
+  // Build Pooled Quota Providers (accounts.length > 0) and API Endpoints (unified.directModels grouped by family).
   const families = new Map<
     string,
-    { accounts: Account[]; requests: number; spend: number; localRequests: number; localTokens: number; localSpend: number }
+    {
+      accounts: Account[];
+      requests: number;
+      spend: number;
+      localRequests: number;
+      localTokens: number;
+      localSpend: number;
+      cacheIn: number;
+      cacheRead: number;
+    }
   >();
   const fam = (f: string) =>
     families.get(f) ??
-    families.set(f, { accounts: [], requests: 0, spend: 0, localRequests: 0, localTokens: 0, localSpend: 0 }).get(f)!;
+    families
+      .set(f, {
+        accounts: [],
+        requests: 0,
+        spend: 0,
+        localRequests: 0,
+        localTokens: 0,
+        localSpend: 0,
+        cacheIn: 0,
+        cacheRead: 0,
+      })
+      .get(f)!;
   for (const a of accounts) fam(familyOf(a)).accounts.push(a);
   for (const f of usage?.connected ? usage.families : []) {
+    if (!families.has(f.family) && !(usage?.unified?.directModels ?? []).some((d) => d.family === f.family)) continue;
     const g = fam(f.family);
     g.requests = f.requests;
     g.spend = f.spend;
@@ -128,14 +150,60 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
     g.localRequests += r.requests;
     g.localTokens += r.totalTokens;
     g.localSpend += r.estimatedCostUsd;
+    g.cacheIn += r.inputTokens;
+    g.cacheRead += r.cacheReadTokens;
   }
-  const groups = [...families.entries()].sort(
-    ([an, a], [bn, b]) =>
-      b.accounts.length - a.accounts.length ||
-      b.spend + b.localSpend - (a.spend + a.localSpend) ||
-      b.localRequests - a.localRequests ||
-      an.localeCompare(bn)
-  );
+  const pooledGroups = [...families.entries()]
+    .filter(([, g]) => g.accounts.length > 0)
+    .sort(
+      ([an, a], [bn, b]) =>
+        b.accounts.length - a.accounts.length ||
+        b.spend + b.localSpend - (a.spend + a.localSpend) ||
+        b.localRequests - a.localRequests ||
+        an.localeCompare(bn)
+    );
+
+  // Direct-only LiteLLM API endpoints grouped by family (works for mixed families too)
+  const directByFamily = new Map<
+    string,
+    {
+      family: string;
+      aliases: string[];
+      requests: number;
+      failed: number;
+      tokens: number;
+      spend: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheHitSupported: boolean;
+    }
+  >();
+  for (const d of usage?.unified?.directModels ?? []) {
+    const cur = directByFamily.get(d.family) ?? {
+      family: d.family,
+      aliases: [],
+      requests: 0,
+      failed: 0,
+      tokens: 0,
+      spend: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheHitSupported: false,
+    };
+    cur.aliases.push(d.alias);
+    cur.requests += d.requests;
+    cur.failed += d.failed;
+    cur.tokens += d.tokens;
+    cur.spend += d.spend;
+    cur.inputTokens += d.inputTokens ?? 0;
+    cur.outputTokens += d.outputTokens ?? 0;
+    cur.cacheReadTokens += d.cacheReadTokens ?? 0;
+    if (d.cacheHitSupported) cur.cacheHitSupported = true;
+    directByFamily.set(d.family, cur);
+  }
+  const directGroups = [...directByFamily.values()].sort((a, b) => b.spend - a.spend || b.requests - a.requests);
 
   const attention = accounts
     .filter((a) => {
@@ -147,7 +215,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const operationalCount = accounts.filter((a) => status(a) === 'healthy').length;
   const claudeCount = accounts.filter((a) => a.providerType === 'claude').length;
   const tosCount = tosAccounts.length;
-  const famCounts = groups.filter(([, g]) => g.accounts.length).map(([n, g]) => `${g.accounts.length} ${n}`).join(' · ');
+  const famCounts = pooledGroups.map(([n, g]) => `${g.accounts.length} ${n}`).join(' · ');
   const accountsSub = accounts.length
     ? `${operationalCount} operational · ${claudeCount ? `${claudeCount} Claude · ` : ''}${tosCount ? `${tosCount} TOS` : famCounts}`
     : 'No accounts yet';
@@ -261,11 +329,18 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           const localRows = usage?.localUsage ?? [];
           const localReqs = localRows.reduce((s, r) => s + r.requests, 0);
           const localSpend = localRows.reduce((s, r) => s + r.estimatedCostUsd, 0);
+          const cacheRows = (usage?.unified?.accounts ?? []).filter((a) => a.cacheHitSupported);
+          const cacheIn = cacheRows.reduce((s, a) => s + a.inputTokens, 0);
+          const cacheRead = cacheRows.reduce((s, a) => s + a.cacheReadTokens, 0);
+          const totalToks = usage?.unified?.totals.totalTokens ?? 0;
+          const cacheReportingToks = cacheRows.reduce((s, a) => s + a.totalTokens, 0);
+          const showBlendedCache = cacheIn + cacheRead > 0 && (totalToks === 0 || cacheReportingToks >= totalToks * 0.25);
+          const cachePct = showBlendedCache ? Math.round((cacheRead / (cacheIn + cacheRead)) * 100) : null;
           if (usage?.connected) {
             return tile(
               'Usage · 7 days',
               `${fmtCompact(usage.totals.requests + localReqs)} req`,
-              `${fmtSpend(usage.totals.spend)} API · ${localReqs ? `${fmtCompact(localReqs)} local turns` : `${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`}`,
+              `${fmtSpend(usage.totals.spend)} API${cachePct !== null ? ` · ${cachePct}% cache hit` : ''} · ${localReqs ? `${fmtCompact(localReqs)} local turns` : `${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`}`,
               href('usage', { range: 7, from: 'overview' })
             );
           }
@@ -273,7 +348,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
             return tile(
               'Local CLI · 7 days',
               `${fmtCompact(localReqs)} turns`,
-              localSpend > 0 ? `Est. ${fmtSpend(localSpend)} API-equiv value` : 'Native OAuth CLI / AGY sessions',
+              `${localSpend > 0 ? `Est. ${fmtSpend(localSpend)} API-equiv` : 'Native OAuth CLI / AGY'}${cachePct !== null ? ` · ${cachePct}% cache hit` : ''}`,
               href('usage', { range: 7, from: 'overview' })
             );
           }
@@ -288,21 +363,31 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
             {(['healthy', 'exhausted', 'cooldown', 'tos'] as const).map((s) => (
               <span key={s}><Dot color={STATUS_COLOR[s]} />{s === 'tos' ? 'TOS' : s[0].toUpperCase() + s.slice(1)}</span>
             ))}
-            <span>· bar = tightest limit</span>
+            <span>· fill = 7d · line = 5h</span>
           </div>
         </div>
-        {groups.length === 0 && <div className="card muted small">Headroom appears here once accounts report quota.</div>}
-        {groups.map(([name, g]) => {
+        {pooledGroups.length === 0 && <div className="card muted small">Headroom appears here once accounts report quota.</div>}
+        {pooledGroups.map(([name, g]) => {
           const accs = g.accounts;
           const open = Boolean(expanded[name]) && accs.length > 0;
-          const h = avg(accs.filter((a) => !isInactiveStatus(status(a))).map((a) => bindingOf(a)?.remaining).filter((v): v is number => typeof v === 'number'));
+          const opAccs = accs.filter((a) => !isInactiveStatus(status(a)));
+          const h = avg(opAccs.map((a) => bindingOf(a)?.remaining).filter((v): v is number => typeof v === 'number'));
+          const h5 = avg(
+            opAccs
+              .filter((a) => !win(a).isStale5h)
+              .map((a) => win(a).fiveHour?.remaining)
+              .filter((v): v is number => typeof v === 'number')
+          );
+          const h7 = avg(opAccs.map((a) => win(a).weekly?.remaining).filter((v): v is number => typeof v === 'number'));
+          const healthyCount = accs.filter((a) => status(a) === 'healthy').length;
           const attn = accs.filter((a) => {
             const st = status(a);
             return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'reauth';
           }).length;
-          const color = accs[0] ? providerColor(accs[0].providerType) : 'var(--muted)';
+          const color = familyColor(name);
+          const famCachePct = g.cacheIn + g.cacheRead > 0 ? Math.round((g.cacheRead / (g.cacheIn + g.cacheRead)) * 100) : null;
           const usageLink = href('usage', { family: name, range: 7, from: 'overview' });
-          const onRow = () => (accs.length ? setExpanded((e) => ({ ...e, [name]: !e[name] })) : go('usage', { family: name, from: 'overview' }));
+          const onRow = () => setExpanded((e) => ({ ...e, [name]: !e[name] }));
           return (
             <div className="prov" key={name}>
               <div className="prov-head" role="button" tabIndex={0} onClick={onRow} onKeyDown={(e) => (e.key === 'Enter' ? onRow() : undefined)}>
@@ -311,7 +396,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                   <div>
                     <strong>{name}</strong>
                     <div className="muted small">
-                      {accs.length ? `${accs.length} account${accs.length > 1 ? 's' : ''}` : 'usage only'}
+                      {accs.length} account{accs.length > 1 ? 's' : ''} · {healthyCount} healthy
                       {attn > 0 && <span style={{ color: 'var(--warn)' }}> · {attn} need{attn > 1 ? '' : 's'} attention</span>}
                     </div>
                   </div>
@@ -321,34 +406,65 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                   style={{ color: h !== null ? levelColor(h, pro) : undefined }}
                   title={h !== null ? "Average remaining in each account's tightest window" : undefined}
                 >
-                  {h !== null ? `${h}%` : ''}
+                  <span>{h !== null ? `${h}%` : ''}</span>
+                  {(h5 !== null || h7 !== null) && (
+                    <span className="win-split">
+                      {h5 !== null ? <>5h <b>{h5}%</b></> : null}
+                      {h5 !== null && h7 !== null ? ' · ' : ''}
+                      {h7 !== null ? <>7d <b>{h7}%</b></> : null}
+                    </span>
+                  )}
                 </div>
-                {accs.length ? (
-                  <div className="segs">
-                    {accs.map((a) => {
-                      const b = bindingOf(a);
-                      const st = status(a);
-                      const rem = b?.remaining ?? 0;
-                      const fillColor = getBatteryColor(st, rem);
-                      return (
-                        <button
-                          key={a.id}
-                          className="seg"
-                          title={`${a.name} · ${st}${b ? ` · ${b.label} ${b.remaining}%` : ''}`}
-                          aria-label={`Open ${a.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openAccount(a.id);
-                          }}
-                        >
-                          <i style={{ height: `${Math.max(rem, 6)}%`, background: fillColor }} />
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <span className="muted small">No FQD accounts · routed directly by LiteLLM</span>
-                )}
+                <div className="segs">
+                  {accs.map((a) => {
+                    const b = bindingOf(a);
+                    const w = win(a);
+                    const st = status(a);
+                    const hasWeekly = Boolean(w.weekly);
+                    const hasFive = Boolean(w.fiveHour) && !w.isStale5h;
+                    const fillRem = Math.round(w.weekly?.remaining ?? b?.remaining ?? 0);
+                    const worstExtra = (w.extras ?? []).reduce<number | null>(
+                      (min, ex) => (min === null || ex.remaining < min ? ex.remaining : min),
+                      null
+                    );
+                    const extraDepleted = worstExtra !== null && worstExtra <= 20;
+                    const effectiveColorRem = worstExtra !== null ? Math.min(fillRem, Math.round(worstExtra)) : fillRem;
+                    const fillColor = getBatteryColor(st, effectiveColorRem);
+                    const fiveRem = w.fiveHour ? Math.round(w.fiveHour.remaining) : null;
+                    const showTick = hasWeekly && hasFive && fiveRem !== null;
+                    const tickBottom = fiveRem !== null ? Math.max(4, Math.min(94, fiveRem)) : 0;
+                    const labelParts = [
+                      a.name,
+                      st,
+                      w.weekly ? `7d ${Math.round(w.weekly.remaining)}%` : b ? `${b.label} ${b.remaining}%` : null,
+                      w.isStale5h ? '5h stale' : fiveRem !== null ? `5h ${fiveRem}%` : null,
+                      extraDepleted ? `extra ${Math.round(worstExtra!)}%` : null,
+                    ].filter(Boolean);
+                    const labelText = labelParts.join(' · ');
+                    return (
+                      <button
+                        key={a.id}
+                        className={`seg${extraDepleted ? ' seg-extra-warn' : ''}`}
+                        title={labelText}
+                        aria-label={`Open ${labelText}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openAccount(a.id);
+                        }}
+                      >
+                        <span className="seg-inner">
+                          <i style={{ height: `${Math.max(fillRem, 6)}%`, background: fillColor }} />
+                        </span>
+                        {showTick && (
+                          <span
+                            className={`seg-lvl${fiveRem! <= 20 ? ' low' : ''}`}
+                            style={{ bottom: `calc(${tickBottom}% - 1px)` }}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
                 <div className="prov-usage">
                   {g.requests || g.localRequests ? (
                     <>
@@ -357,13 +473,15 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                           ? `${fmtCompact(g.requests)} req · ${fmtSpend(g.spend)}${g.localRequests ? ` + ${fmtCompact(g.localRequests)} local` : ''}`
                           : `${fmtCompact(g.localRequests)} turns · ${g.localSpend > 0 ? `${fmtSpend(g.localSpend)} est.` : `${fmtCompact(g.localTokens)} tok`}`}
                       </a>
-                      <div className="muted small">last 7 days</div>
+                      <div className="muted small">
+                        {famCachePct !== null ? `${famCachePct}% cache · ` : ''}last 7 days
+                      </div>
                     </>
                   ) : (
                     <span className="muted small">no usage</span>
                   )}
                 </div>
-                <span className="toggle-txt">{accs.length ? (open ? 'Hide' : 'Show') : 'Usage'}</span>
+                <span className="toggle-txt">{open ? 'Hide' : 'Show'}</span>
               </div>
               {open && (
                 <div className="prov-body">
@@ -388,6 +506,82 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           );
         })}
       </section>
+
+      {directGroups.length > 0 && (
+        <section className="section">
+          <div className="section-head">
+            <h2>API Endpoints (LiteLLM Direct)</h2>
+            <div className="legend">
+              <span><Dot color="var(--cool)" />Input</span>
+              <span><Dot color="var(--ok)" />Cache</span>
+              <span><Dot color="var(--warn)" />Output</span>
+            </div>
+          </div>
+          {directGroups.map((dg) => {
+            const color = familyColor(dg.family);
+            const usageLink = href('usage', { family: dg.family, source: 'litellm', range: 7, from: 'overview' });
+            const mixDenom = dg.inputTokens + dg.cacheReadTokens + dg.outputTokens;
+            const inPct = mixDenom > 0 ? Math.round((dg.inputTokens / mixDenom) * 100) : 0;
+            const cachePct =
+              dg.cacheHitSupported && dg.inputTokens + dg.cacheReadTokens > 0
+                ? Math.round((dg.cacheReadTokens / (dg.inputTokens + dg.cacheReadTokens)) * 100)
+                : null;
+            const cacheBarPct = mixDenom > 0 ? Math.round((dg.cacheReadTokens / mixDenom) * 100) : 0;
+            const outPct = mixDenom > 0 ? Math.max(0, 100 - inPct - cacheBarPct) : 0;
+            const failPct = dg.requests > 0 ? (dg.failed / dg.requests) * 100 : 0;
+            const effRate = dg.tokens > 0 ? (dg.spend / dg.tokens) * 1_000_000 : null;
+            return (
+              <div className="prov" key={`direct:${dg.family}`}>
+                <div
+                  className="prov-head api-row"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => go('usage', { family: dg.family, source: 'litellm', from: 'overview' })}
+                  onKeyDown={(e) => (e.key === 'Enter' ? go('usage', { family: dg.family, source: 'litellm', from: 'overview' }) : undefined)}
+                >
+                  <div className="prov-name">
+                    <Dot color={color} />
+                    <div>
+                      <strong>{dg.family}</strong>
+                      <div className="muted small">
+                        LiteLLM API · {dg.aliases.length} model{dg.aliases.length > 1 ? 's' : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="api-mid">
+                    <div className="api-models">
+                      {dg.aliases.slice(0, 3).map((al) => (
+                        <span className="chip" key={al}>{al}</span>
+                      ))}
+                      {dg.aliases.length > 3 && <span className="muted small">+{dg.aliases.length - 3}</span>}
+                      {cachePct !== null && (
+                        <span className={cachePct >= 50 ? 'badge-ok' : 'badge-muted'}>{cachePct}% cache hit</span>
+                      )}
+                      {dg.failed > 0 && <span className="badge-warn">{failPct.toFixed(1)}% failed</span>}
+                    </div>
+                    {mixDenom > 0 && (
+                      <div className="mix-bar" title={`In ${fmtCompact(dg.inputTokens)} · Cache ${fmtCompact(dg.cacheReadTokens)} · Out ${fmtCompact(dg.outputTokens)}`}>
+                        <div className="mix-in" style={{ width: `${inPct}%` }} />
+                        <div className="mix-cache" style={{ width: `${cacheBarPct}%` }} />
+                        <div className="mix-out" style={{ width: `${outPct}%` }} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="prov-usage">
+                    <a href={usageLink} onClick={(e) => e.stopPropagation()}>
+                      {fmtCompact(dg.requests)} req · {fmtSpend(dg.spend)}
+                    </a>
+                    <div className="muted small">
+                      {fmtCompact(dg.tokens)} tok{effRate !== null ? ` · ${fmtSpend(effRate)}/1M` : ''}
+                    </div>
+                  </div>
+                  <span className="toggle-txt">Usage</span>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
 
       <section className="section">
         <div className="section-head">

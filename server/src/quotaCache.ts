@@ -7,6 +7,7 @@ import { dualRingData } from '../../src/services/capacity';
 import { forecastWindow, type StatPoint } from '../../src/services/stats';
 import type { CpaLink } from '../../src/services/cpa/reconcile';
 import type { CpaSyncStatus } from './cpaSync';
+import { accountFamily } from '../../src/services/liteLlmUsage';
 import {
   canonicalProvider,
   resolveAdvisoryConfig,
@@ -44,10 +45,12 @@ export interface QuotaQuery {
   source?: 'cpa' | 'native' | 'local_linux' | 'all';
   account?: string;
   email?: string;
-  linuxUser?: string;
+  linuxUser?: string | string[];
+  excludeLinuxUser?: string | string[];
   linuxHost?: string;
   model?: string;
   minRemainingPct?: number;
+  maxAgeSeconds?: number;
 }
 
 export interface QuotaWindowItem {
@@ -118,6 +121,8 @@ export interface QuotaAccountItem {
   };
   guidance?: LocalGuidance;
   guidanceReason?: string | null;
+  operational?: boolean;
+  nonOperationalReason?: string | null;
   windows: QuotaWindowItem[];
   availableModels?: AvailableModelInfo[];
   routing: QuotaRoutingAccountInfo;
@@ -240,6 +245,38 @@ export function computeLocalAdvisory(
   return { guidance: 'normal', guidanceReason: null };
 }
 
+export interface QuotaProviderBucketSummary {
+  key: string;
+  windowType: string;
+  sampleCount: number;
+  avgRemainingPct: number | null;
+  minRemainingPct: number | null;
+  maxRemainingPct: number | null;
+  exhaustedCount: number;
+  earliestResetAt: string | null;
+  earliestResetInSec: number | null;
+}
+
+export interface QuotaProviderSummary {
+  family: string;
+  providerTypes: string[];
+  sources: { cpa: number; native: number; local_linux: number };
+  accountsTotal: number;
+  accountsOperational: number;
+  accountsExhausted: number;
+  accountsAttention: number;
+  stale5hCount: number;
+  tightestAvgRemainingPct: number | null;
+  fiveHourAvgRemainingPct: number | null;
+  sevenDayAvgRemainingPct: number | null;
+  maxRemainingPct: number | null;
+  bestAccountId: string | null;
+  earliestResetAt: string | null;
+  oldestFetchedAt: string | null;
+  maxAgeSeconds: number | null;
+  buckets: QuotaProviderBucketSummary[];
+}
+
 export interface QuotaView {
   version: 1;
   generatedAt: string;
@@ -252,6 +289,7 @@ export interface QuotaView {
     routingBlocked: string | null;
   };
   accounts: QuotaAccountItem[];
+  providers?: QuotaProviderSummary[];
 }
 
 /**
@@ -511,7 +549,7 @@ export function buildQuotaView(
     const cooldown = routingPlan ? routingPlan.cooldown : (routingState?.cooldown ?? false);
     const reason = routingPlan ? routingPlan.reason : (routingState?.reason ?? (cooldown ? 'exhausted' : 'headroom'));
 
-    accountItems.push({
+    const baseItem: QuotaAccountItem = {
       id: acc.id,
       name: acc.name,
       provider,
@@ -548,7 +586,9 @@ export function buildQuotaView(
         cooldown,
         reason,
       },
-    });
+    };
+    const op = evaluateAccountOperational(baseItem, t);
+    accountItems.push({ ...baseItem, operational: op.operational, nonOperationalReason: op.nonOperationalReason });
   }
 
   return {
@@ -613,6 +653,235 @@ export function matchModelWindows(account: QuotaAccountItem, model: string): Quo
   return account.windows;
 }
 
+function hasTosIndicator(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    /\btos\b/.test(lower) ||
+    lower.includes('tos_violation') ||
+    lower.includes('terms of service') ||
+    lower.includes('has been disabled') ||
+    lower.includes('only authorized for use with claude code') ||
+    (lower.includes('403') &&
+      (lower.includes('restriction') ||
+        lower.includes('violation') ||
+        lower.includes('appeal') ||
+        lower.includes('disabled')))
+  );
+}
+
+/** Shared server-side operational eligibility & TOS classification. */
+export function evaluateAccountOperational(
+  account: QuotaAccountItem,
+  now: number = Date.now(),
+  maxAgeSeconds?: number
+): { operational: boolean; nonOperationalReason: string | null } {
+  const errText = account.error || '';
+  if (account.status === 'quarantined') {
+    return { operational: false, nonOperationalReason: hasTosIndicator(errText) ? 'tos' : 'quarantined' };
+  }
+  if (account.hold && (!account.hold.expiresAt || Date.parse(account.hold.expiresAt) > now)) {
+    if (account.hold.holdType === 'quarantine') {
+      const holdText = `${account.hold.reason || ''} ${errText}`;
+      return { operational: false, nonOperationalReason: hasTosIndicator(holdText) ? 'tos' : 'quarantined' };
+    }
+    return { operational: false, nonOperationalReason: 'hold' };
+  }
+  if (account.isActive === false || account.status === 'paused') {
+    return { operational: false, nonOperationalReason: 'paused' };
+  }
+  if (account.status === 'reauth_required') {
+    return { operational: false, nonOperationalReason: 'reauth_required' };
+  }
+  if (account.status === 'logged_out') {
+    return { operational: false, nonOperationalReason: 'logged_out' };
+  }
+  if (account.advisoryCooldown && Date.parse(account.advisoryCooldown.until) > now) {
+    return { operational: false, nonOperationalReason: 'advisory_cooldown' };
+  }
+  if (account.routing.cooldown || account.routing.applied === 0) {
+    return { operational: false, nonOperationalReason: 'routing_cooldown' };
+  }
+  if (account.stale) {
+    return { operational: false, nonOperationalReason: 'stale' };
+  }
+  if (typeof maxAgeSeconds === 'number' && Number.isFinite(maxAgeSeconds) && account.ageSeconds > maxAgeSeconds) {
+    return { operational: false, nonOperationalReason: 'max_age_exceeded' };
+  }
+  if (account.status === 'rate_limited') {
+    return { operational: false, nonOperationalReason: 'rate_limited' };
+  }
+  if (account.status === 'error' || account.status === 'not_configured') {
+    return { operational: false, nonOperationalReason: 'error' };
+  }
+  if (account.guidance === 'cooldown') {
+    return { operational: false, nonOperationalReason: 'advisory_cooldown' };
+  }
+  const rem = account.modelRemainingPct ?? account.effectiveRemainingPct;
+  const windows = account.modelWindows ?? account.windows;
+  if ((typeof rem === 'number' && rem <= 0) || windows.some((w) => w.exhausted)) {
+    return { operational: false, nonOperationalReason: 'exhausted' };
+  }
+  return { operational: true, nonOperationalReason: null };
+}
+
+function normalizeUserList(raw?: string | string[]): string[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  return items
+    .flatMap((s) => s.split(','))
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Aggregates per-provider remaining quota summaries over an already-filtered list of accounts. */
+export function buildProviderSummaries(
+  accounts: QuotaAccountItem[],
+  now: number = Date.now()
+): QuotaProviderSummary[] {
+  const byFamily = new Map<string, QuotaAccountItem[]>();
+  for (const a of accounts) {
+    const fam = accountFamily(a.provider);
+    const list = byFamily.get(fam) ?? [];
+    list.push(a);
+    byFamily.set(fam, list);
+  }
+
+  const avgInt = (vals: number[]): number | null =>
+    vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : null;
+
+  const summaries: QuotaProviderSummary[] = [];
+  for (const [family, accs] of byFamily.entries()) {
+    const providerTypes = [...new Set(accs.map((a) => a.provider))].sort();
+    const sources = { cpa: 0, native: 0, local_linux: 0 };
+    let accountsOperational = 0;
+    let accountsExhausted = 0;
+    let accountsAttention = 0;
+    let stale5hCount = 0;
+    let earliestResetMs: number | null = null;
+    let oldestFetchedMs: number | null = null;
+    let maxAgeSeconds: number | null = null;
+
+    const attentionReasons = new Set(['exhausted', 'rate_limited', 'tos', 'quarantined', 'reauth_required']);
+    const bucketAgg = new Map<
+      string,
+      {
+        windowType: string;
+        vals: number[];
+        exhaustedCount: number;
+        earliestResetMs: number | null;
+      }
+    >();
+
+    for (const a of accs) {
+      sources[a.source]++;
+      const op = a.operational !== undefined ? { operational: a.operational, nonOperationalReason: a.nonOperationalReason ?? null } : evaluateAccountOperational(a, now);
+      if (op.operational) accountsOperational++;
+      const windows = a.modelWindows ?? a.windows;
+      if (op.nonOperationalReason === 'exhausted' || op.nonOperationalReason === 'rate_limited' || windows.some((w) => w.exhausted)) {
+        accountsExhausted++;
+      }
+      if (op.nonOperationalReason && attentionReasons.has(op.nonOperationalReason)) {
+        accountsAttention++;
+      }
+      if (windows.some((w) => w.type === 'session_5h' && w.stale)) {
+        stale5hCount++;
+      }
+      if (a.fetchedAt) {
+        const fms = Date.parse(a.fetchedAt);
+        if (Number.isFinite(fms) && (oldestFetchedMs === null || fms < oldestFetchedMs)) {
+          oldestFetchedMs = fms;
+        }
+        maxAgeSeconds = maxAgeSeconds === null ? a.ageSeconds : Math.max(maxAgeSeconds, a.ageSeconds);
+      }
+
+      for (const w of windows) {
+        let b = bucketAgg.get(w.id);
+        if (!b) {
+          b = { windowType: w.type, vals: [], exhaustedCount: 0, earliestResetMs: null };
+          bucketAgg.set(w.id, b);
+        }
+        if (typeof w.remainingPct === 'number' && Number.isFinite(w.remainingPct) && !w.stale) {
+          b.vals.push(w.remainingPct);
+        }
+        if (w.exhausted) {
+          b.exhaustedCount++;
+        }
+        if (w.resetsAt && (w.resetInSec === null || w.resetInSec > 0)) {
+          const rms = Date.parse(w.resetsAt);
+          if (Number.isFinite(rms) && rms > now) {
+            if (b.earliestResetMs === null || rms < b.earliestResetMs) b.earliestResetMs = rms;
+            if (earliestResetMs === null || rms < earliestResetMs) earliestResetMs = rms;
+          }
+        }
+      }
+    }
+
+    const opAccs = accs.filter((a) => (a.operational !== undefined ? a.operational : evaluateAccountOperational(a, now).operational));
+    const tightestVals: number[] = [];
+    const fiveHourVals: number[] = [];
+    const sevenDayVals: number[] = [];
+    let maxRemainingPct: number | null = null;
+    let bestAccountId: string | null = null;
+
+    for (const a of opAccs) {
+      const rem = a.modelRemainingPct ?? a.effectiveRemainingPct;
+      if (typeof rem === 'number' && Number.isFinite(rem)) {
+        tightestVals.push(rem);
+        if (maxRemainingPct === null || rem > maxRemainingPct) {
+          maxRemainingPct = rem;
+          bestAccountId = a.id;
+        }
+      }
+      const windows = a.modelWindows ?? a.windows;
+      const f5 = windows
+        .filter((w) => w.type === 'session_5h' && !w.stale && typeof w.remainingPct === 'number' && Number.isFinite(w.remainingPct))
+        .map((w) => w.remainingPct as number);
+      if (f5.length) fiveHourVals.push(Math.min(...f5));
+
+      const f7 = windows
+        .filter((w) => w.type === 'weekly_7d' && !w.stale && typeof w.remainingPct === 'number' && Number.isFinite(w.remainingPct))
+        .map((w) => w.remainingPct as number);
+      if (f7.length) sevenDayVals.push(Math.min(...f7));
+    }
+
+    const buckets: QuotaProviderBucketSummary[] = [...bucketAgg.entries()]
+      .sort(([ka], [kb]) => ka.localeCompare(kb))
+      .map(([key, b]) => ({
+        key,
+        windowType: b.windowType,
+        sampleCount: b.vals.length,
+        avgRemainingPct: avgInt(b.vals),
+        minRemainingPct: b.vals.length ? Math.round(Math.min(...b.vals)) : null,
+        maxRemainingPct: b.vals.length ? Math.round(Math.max(...b.vals)) : null,
+        exhaustedCount: b.exhaustedCount,
+        earliestResetAt: b.earliestResetMs !== null ? new Date(b.earliestResetMs).toISOString() : null,
+        earliestResetInSec: b.earliestResetMs !== null ? Math.max(1, Math.round((b.earliestResetMs - now) / 1000)) : null,
+      }));
+
+    summaries.push({
+      family,
+      providerTypes,
+      sources,
+      accountsTotal: accs.length,
+      accountsOperational,
+      accountsExhausted,
+      accountsAttention,
+      stale5hCount,
+      tightestAvgRemainingPct: avgInt(tightestVals),
+      fiveHourAvgRemainingPct: avgInt(fiveHourVals),
+      sevenDayAvgRemainingPct: avgInt(sevenDayVals),
+      maxRemainingPct: maxRemainingPct !== null ? Math.round(maxRemainingPct) : null,
+      bestAccountId,
+      earliestResetAt: earliestResetMs !== null ? new Date(earliestResetMs).toISOString() : null,
+      oldestFetchedAt: oldestFetchedMs !== null ? new Date(oldestFetchedMs).toISOString() : null,
+      maxAgeSeconds,
+      buckets,
+    });
+  }
+
+  return summaries.sort((a, b) => b.accountsTotal - a.accountsTotal || a.family.localeCompare(b.family));
+}
+
 export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: number): QuotaView {
   const t = now ?? Date.now();
   let accounts = view.accounts.map((a) => {
@@ -648,9 +917,16 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     accounts = accounts.filter((a) => (a.email || '').toLowerCase() === target);
   }
 
-  if (query?.linuxUser) {
-    const target = query.linuxUser.trim().toLowerCase();
-    accounts = accounts.filter((a) => (a.linuxUser || '').toLowerCase() === target);
+  const includeUsers = normalizeUserList(query?.linuxUser);
+  if (includeUsers.length > 0) {
+    const allowedUsers = new Set(includeUsers);
+    accounts = accounts.filter((a) => allowedUsers.has((a.linuxUser || '').toLowerCase()));
+  }
+
+  const excludeUsers = normalizeUserList(query?.excludeLinuxUser);
+  if (excludeUsers.length > 0) {
+    const excludedUsers = new Set(excludeUsers);
+    accounts = accounts.filter((a) => !excludedUsers.has((a.linuxUser || '').toLowerCase()));
   }
 
   if (query?.linuxHost) {
@@ -679,6 +955,11 @@ export function filterQuotaView(view: QuotaView, query?: QuotaQuery, now?: numbe
     });
   }
 
+  accounts = accounts.map((a) => {
+    const op = evaluateAccountOperational(a, t, query?.maxAgeSeconds);
+    return { ...a, operational: op.operational, nonOperationalReason: op.nonOperationalReason };
+  });
+
   return {
     ...view,
     accounts,
@@ -692,22 +973,11 @@ export function recommendQuotaAccount(
   now?: number
 ): { recommended: QuotaAccountItem | null; candidates: QuotaAccountItem[] } {
   const filtered = filterQuotaView(view, query, now);
-  const blocked = new Set(['paused', 'quarantined', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out']);
-  const allowLocalLinux = Boolean(query?.source === 'local_linux' || query?.linuxHost || query?.linuxUser);
+  const allowLocalLinux = Boolean(query?.source === 'local_linux' || query?.linuxHost || normalizeUserList(query?.linuxUser).length > 0);
   const t = now ?? Date.now();
   const eligible = filtered.accounts.filter((a) => {
-    if (a.isActive === false) return false;
     if (a.source === 'local_linux' && !allowLocalLinux) return false;
-    if (a.hold && (!a.hold.expiresAt || Date.parse(a.hold.expiresAt) > t)) return false;
-    if (a.advisoryCooldown && Date.parse(a.advisoryCooldown.until) > t) return false;
-    if (a.routing.cooldown || a.routing.applied === 0) return false;
-    if (a.stale) return false;
-    if (blocked.has(a.status) || a.guidance === 'cooldown') return false;
-    const rem = a.modelRemainingPct ?? a.effectiveRemainingPct;
-    if (typeof rem === 'number' && rem <= 0) return false;
-    const windows = a.modelWindows ?? a.windows;
-    if (windows.some((w) => w.exhausted)) return false;
-    return true;
+    return evaluateAccountOperational(a, t, query?.maxAgeSeconds).operational;
   });
 
   const guidanceRank = (g?: LocalGuidance): number => (g === 'maximize' ? 0 : g === 'normal' || !g ? 1 : g === 'conserve' ? 2 : 3);
@@ -828,12 +1098,36 @@ export class QuotaCache {
   }
 
   get(query?: QuotaQuery, now?: number): { view: QuotaView; version: number; etag: string } {
-    const base = this.getView(now);
-    const filtered = filterQuotaView(base.view, query, now);
+    const t = now ?? Date.now();
+    const base = this.getView(t);
+    const filtered = filterQuotaView(base.view, query, t);
+    const providers = buildProviderSummaries(filtered.accounts, t);
+    const viewWithProviders: QuotaView = { ...filtered, providers };
+
+    const qKey = query
+      ? JSON.stringify({
+          provider: query.provider ? [...query.provider].sort() : undefined,
+          source: query.source,
+          account: query.account,
+          email: query.email,
+          linuxUser: normalizeUserList(query.linuxUser).sort(),
+          excludeLinuxUser: normalizeUserList(query.excludeLinuxUser).sort(),
+          linuxHost: query.linuxHost,
+          model: query.model,
+          minRemainingPct: query.minRemainingPct,
+          maxAgeSeconds: query.maxAgeSeconds,
+        })
+      : '';
+    const stateSig = filtered.accounts
+      .map((a) => `${a.id}:${a.stale ? 1 : 0}:${a.operational ? 1 : 0}:${a.nonOperationalReason || ''}`)
+      .join(',');
+    const timeBucket = Math.floor(t / 15_000);
+    const hash = createHash('sha1').update(`${this.version}|${qKey}|${timeBucket}|${stateSig}`).digest('hex').slice(0, 12);
+
     return {
-      view: filtered,
+      view: viewWithProviders,
       version: this.version,
-      etag: this.getETag(),
+      etag: `W/"${this.version}-${hash}"`,
     };
   }
 
