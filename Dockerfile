@@ -1,6 +1,6 @@
 # ---------- Stage 1: build ----------
 # node:24-alpine
-FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -17,7 +17,7 @@ RUN npm run build:web && npm run build:server && node --check server/dist/server
 
 # ---------- Stage 2: runtime ----------
 # node:24-alpine
-FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runner
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS runner
 LABEL org.opencontainers.image.title="FQD - Fleet Quota Display" \
       org.opencontainers.image.description="Unified observability deck for AI subscription fleets, proxy pools, and API keys" \
       org.opencontainers.image.source="https://github.com/piyushkumarjiit/FQD" \
