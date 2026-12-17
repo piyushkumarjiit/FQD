@@ -24,6 +24,9 @@ export function toUsageRow(r: any): CpaUsageRow | null {
     ) || 0;
   const cacheCreationTokens =
     Number(r.token_breakdown?.input?.cache_write_tokens ?? r.tokens?.cache_creation_tokens) || 0;
+  const ttftMs = Math.max(0, Math.round(Number(r.ttft_ms) || 0));
+  const latencyMs = Math.max(0, Math.round(Number(r.latency_ms) || 0));
+  const statusCode = Math.max(0, Math.round(Number(r.fail?.status_code ?? r.status_code) || 0));
   return {
     requestId,
     ts: Number.isFinite(ts) ? ts : Date.now(),
@@ -33,6 +36,9 @@ export function toUsageRow(r: any): CpaUsageRow | null {
     outputTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    ttftMs,
+    latencyMs,
+    statusCode,
     totalTokens: Number(r.tokens?.total_tokens) || 0,
     failed: r.failed === true,
   };

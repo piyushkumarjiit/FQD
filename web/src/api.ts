@@ -16,11 +16,16 @@ export interface UnifiedModelRow {
   model: string;
   requests: number;
   failed: number;
+  err429?: number;
+  err5xx?: number;
+  avgTtftMs?: number | null;
+  avgLatencyMs?: number | null;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   totalTokens: number;
   estimatedCostUsd: number | null;
+  cacheSavingsUsd?: number;
 }
 
 export interface UnifiedAccountRow {
@@ -34,6 +39,10 @@ export interface UnifiedAccountRow {
   linuxHost?: string | null;
   requests: number;
   failed: number;
+  err429?: number;
+  err5xx?: number;
+  avgTtftMs?: number | null;
+  avgLatencyMs?: number | null;
   requestsLastHour: number;
   failedLastHour: number;
   sinceStartOk: number | null;
@@ -45,6 +54,7 @@ export interface UnifiedAccountRow {
   cacheHitSupported?: boolean;
   cacheHitPct?: number | null;
   estimatedCostUsd: number | null;
+  cacheSavingsUsd?: number;
   models: UnifiedModelRow[];
 }
 
@@ -69,11 +79,14 @@ export interface UnifiedUsage {
   totals: {
     requests: number;
     failed: number;
+    err429?: number;
+    err5xx?: number;
     inputTokens: number;
     outputTokens: number;
     cacheReadTokens: number;
     totalTokens: number;
     spend: number;
+    cacheSavingsUsd?: number;
   };
 }
 

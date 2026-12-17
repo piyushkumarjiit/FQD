@@ -55,7 +55,7 @@ import {
 } from './quotaCache';
 import { renderMetrics } from './metrics';
 import { TelemetryService } from './telemetry';
-import { ModelPricingService, computeEstimatedCostUsd } from './modelPricing';
+import { ModelPricingService, computeCacheSavingsUsd, computeEstimatedCostUsd } from './modelPricing';
 import { accountFamily, modelFamily, modelKey } from '../../src/services/liteLlmUsage';
 import { sendTelegram } from './notify';
 
@@ -1530,11 +1530,16 @@ async function handleApi(
       model: string;
       requests: number;
       failed: number;
+      err429?: number;
+      err5xx?: number;
+      avgTtftMs?: number | null;
+      avgLatencyMs?: number | null;
       inputTokens: number;
       outputTokens: number;
       cacheReadTokens: number;
       totalTokens: number;
       estimatedCostUsd: number | null;
+      cacheSavingsUsd?: number;
     };
     type UnifiedAccountRow = {
       accountId: string;
@@ -1547,6 +1552,10 @@ async function handleApi(
       linuxHost: string | null;
       requests: number;
       failed: number;
+      err429: number;
+      err5xx: number;
+      avgTtftMs: number | null;
+      avgLatencyMs: number | null;
       requestsLastHour: number;
       failedLastHour: number;
       sinceStartOk: number | null;
@@ -1558,10 +1567,12 @@ async function handleApi(
       cacheHitSupported: boolean;
       cacheHitPct: number | null;
       estimatedCostUsd: number | null;
+      cacheSavingsUsd: number;
       models: UnifiedModelRow[];
     };
 
     const unifiedMap = new Map<string, UnifiedAccountRow>();
+    const latAggMap = new Map<string, { ttftSum: number; ttftCnt: number; latSum: number; latCnt: number }>();
     const servedModelKeys = new Set<string>();
 
     const addAccountModel = (
@@ -1575,7 +1586,8 @@ async function handleApi(
         linuxUser?: string | null;
         linuxHost?: string | null;
       },
-      m: UnifiedModelRow
+      m: UnifiedModelRow,
+      lat?: { ttftMs: number | null; ttftCount: number; latMs: number | null; latCount: number }
     ) => {
       servedModelKeys.add(modelKey(m.model));
       let entry = unifiedMap.get(accId);
@@ -1592,6 +1604,10 @@ async function handleApi(
           linuxHost: meta.linuxHost ?? null,
           requests: 0,
           failed: 0,
+          err429: 0,
+          err5xx: 0,
+          avgTtftMs: null,
+          avgLatencyMs: null,
           requestsLastHour: t?.requestsLastHour ?? 0,
           failedLastHour: t?.failedLastHour ?? 0,
           sinceStartOk: meta.source === 'cliproxy' && t ? (t.successCount ?? 0) : null,
@@ -1603,16 +1619,34 @@ async function handleApi(
           cacheHitSupported: meta.source === 'local_linux',
           cacheHitPct: null,
           estimatedCostUsd: null,
+          cacheSavingsUsd: 0,
           models: [],
         };
         unifiedMap.set(accId, entry);
       }
       entry.requests += m.requests;
       entry.failed += m.failed;
+      entry.err429 += m.err429 ?? 0;
+      entry.err5xx += m.err5xx ?? 0;
       entry.inputTokens += m.inputTokens;
       entry.outputTokens += m.outputTokens;
       entry.cacheReadTokens += m.cacheReadTokens;
       entry.totalTokens += m.totalTokens;
+      entry.cacheSavingsUsd += m.cacheSavingsUsd ?? 0;
+      if (lat) {
+        const la = latAggMap.get(accId) ?? { ttftSum: 0, ttftCnt: 0, latSum: 0, latCnt: 0 };
+        if (lat.ttftMs !== null && lat.ttftCount > 0) {
+          la.ttftSum += lat.ttftMs * lat.ttftCount;
+          la.ttftCnt += lat.ttftCount;
+        }
+        if (lat.latMs !== null && lat.latCount > 0) {
+          la.latSum += lat.latMs * lat.latCount;
+          la.latCnt += lat.latCount;
+        }
+        latAggMap.set(accId, la);
+        entry.avgTtftMs = la.ttftCnt > 0 ? Math.round(la.ttftSum / la.ttftCnt) : null;
+        entry.avgLatencyMs = la.latCnt > 0 ? Math.round(la.latSum / la.latCnt) : null;
+      }
       if (m.estimatedCostUsd !== null) {
         entry.estimatedCostUsd = (entry.estimatedCostUsd ?? 0) + m.estimatedCostUsd;
       }
@@ -1630,6 +1664,7 @@ async function handleApi(
         { model: c.model, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens },
         rates
       );
+      const savings = computeCacheSavingsUsd({ model: c.model, cacheReadTokens: c.cacheReadTokens }, rates);
       addAccountModel(
         accId,
         {
@@ -1643,12 +1678,18 @@ async function handleApi(
           model: c.model,
           requests: c.requests,
           failed: c.failed,
+          err429: c.err429,
+          err5xx: c.err5xx,
+          avgTtftMs: c.avgTtftMs,
+          avgLatencyMs: c.avgLatencyMs,
           inputTokens: c.inputTokens,
           outputTokens: c.outputTokens,
           cacheReadTokens: c.cacheReadTokens,
           totalTokens: c.totalTokens,
           estimatedCostUsd: est,
-        }
+          cacheSavingsUsd: savings,
+        },
+        { ttftMs: c.avgTtftMs, ttftCount: c.ttftCount, latMs: c.avgLatencyMs, latCount: c.latencyCount }
       );
       const entry = unifiedMap.get(accId);
       if (entry && (c.cacheReadTokens > 0 || c.cacheCreationTokens > 0)) {
@@ -1659,6 +1700,7 @@ async function handleApi(
     for (const r of rawLocal) {
       const acc = allAccounts.find((a) => a.id === r.accountId);
       const est = computeEstimatedCostUsd(r, rates);
+      const savings = computeCacheSavingsUsd(r, rates);
       addAccountModel(
         r.accountId,
         {
@@ -1679,6 +1721,7 @@ async function handleApi(
           cacheReadTokens: r.cacheReadTokens,
           totalTokens: r.totalTokens,
           estimatedCostUsd: est,
+          cacheSavingsUsd: savings,
         }
       );
     }
@@ -1699,6 +1742,10 @@ async function handleApi(
         linuxHost: null,
         requests: 0,
         failed: 0,
+        err429: 0,
+        err5xx: 0,
+        avgTtftMs: null,
+        avgLatencyMs: null,
         requestsLastHour: t.requestsLastHour ?? 0,
         failedLastHour: t.failedLastHour ?? 0,
         sinceStartOk: t.successCount ?? 0,
@@ -1710,6 +1757,7 @@ async function handleApi(
         cacheHitSupported: false,
         cacheHitPct: null,
         estimatedCostUsd: null,
+        cacheSavingsUsd: 0,
         models: [],
       });
     }
@@ -1790,6 +1838,8 @@ async function handleApi(
     const unifiedTotals = {
       requests: unifiedAccounts.reduce((s, a) => s + a.requests, 0) + directModels.reduce((s, d) => s + d.requests, 0),
       failed: unifiedAccounts.reduce((s, a) => s + a.failed, 0) + directModels.reduce((s, d) => s + d.failed, 0),
+      err429: unifiedAccounts.reduce((s, a) => s + a.err429, 0),
+      err5xx: unifiedAccounts.reduce((s, a) => s + a.err5xx, 0),
       inputTokens: unifiedAccounts.reduce((s, a) => s + a.inputTokens, 0) + directModels.reduce((s, d) => s + (d.inputTokens ?? 0), 0),
       outputTokens: unifiedAccounts.reduce((s, a) => s + a.outputTokens, 0) + directModels.reduce((s, d) => s + (d.outputTokens ?? 0), 0),
       cacheReadTokens: unifiedAccounts.reduce((s, a) => s + a.cacheReadTokens, 0) + directModels.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0),
@@ -1797,6 +1847,9 @@ async function handleApi(
       spend:
         unifiedAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) +
         directModels.reduce((s, d) => s + d.spend, 0),
+      cacheSavingsUsd:
+        unifiedAccounts.reduce((s, a) => s + a.cacheSavingsUsd, 0) +
+        directModels.reduce((s, d) => s + (d.cacheSavingsUsd ?? 0), 0),
     };
 
     return send(res, 200, {

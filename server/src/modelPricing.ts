@@ -78,6 +78,19 @@ export function computeEstimatedCostUsd(
   return est > 0 ? est : null;
 }
 
+/** Estimates USD saved by prompt caching (`cacheReadTokens * (inputRate - cacheReadRate)`). */
+export function computeCacheSavingsUsd(
+  row: { model: string; cacheReadTokens?: number },
+  rates: Map<string, TokenRate>
+): number {
+  const cacheRead = row.cacheReadTokens ?? 0;
+  if (cacheRead <= 0) return 0;
+  const rate = lookupModelRate(rates, row.model);
+  if (!rate) return 0;
+  const delta = rate.input - rate.cacheRead;
+  return delta > 0 ? cacheRead * delta : 0;
+}
+
 /**
  * Ensures OpenRouter model rates are cached in SQLite (refreshes at most once every 24h).
  * Never throws; gracefully falls back to whatever is already in SQLite.

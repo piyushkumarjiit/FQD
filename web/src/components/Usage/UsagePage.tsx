@@ -7,7 +7,7 @@ import type { UnifiedAccountRow } from '../../api';
 import { AllowancesCharts } from './AllowancesCharts';
 
 type SourceFilter = '' | 'cliproxy' | 'local_linux' | 'litellm';
-type GroupBy = 'accounts' | 'models' | 'allowances';
+type GroupBy = 'accounts' | 'models' | 'keys' | 'allowances';
 
 const RANGE_KEYS: UsageRangeKey[] = ['5h', '24h', '7d', '30d'];
 
@@ -35,7 +35,13 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
   const src: SourceFilter = ['cliproxy', 'local_linux', 'litellm'].includes(srcParam) ? srcParam : '';
   const groupParam = p.get('group');
   const groupBy: GroupBy =
-    groupParam === 'models' ? 'models' : groupParam === 'allowances' ? 'allowances' : 'accounts';
+    groupParam === 'models'
+      ? 'models'
+      : groupParam === 'keys'
+        ? 'keys'
+        : groupParam === 'allowances'
+          ? 'allowances'
+          : 'accounts';
 
   const report = useUsage(range, refreshKey);
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -198,8 +204,30 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
   }
 
   // Compute KPI totals for the active filter selection
+  const apiKeys = report?.apiKeys ?? [];
   const kpi =
-    groupBy === 'models' && src === 'litellm'
+    groupBy === 'keys'
+      ? (() => {
+          const supRows = apiKeys.filter((k) => k.cacheHitSupported);
+          const supIn = supRows.reduce((s, k) => s + (k.inputTokens ?? 0), 0);
+          const supCache = supRows.reduce((s, k) => s + (k.cacheReadTokens ?? 0), 0);
+          return {
+            requests: apiKeys.reduce((s, k) => s + k.requests, 0),
+            failed: apiKeys.reduce((s, k) => s + k.failed, 0),
+            err429: 0,
+            err5xx: 0,
+            inputTokens: apiKeys.reduce((s, k) => s + (k.inputTokens ?? 0), 0),
+            outputTokens: apiKeys.reduce((s, k) => s + (k.outputTokens ?? 0), 0),
+            cacheReadTokens: apiKeys.reduce((s, k) => s + (k.cacheReadTokens ?? 0), 0),
+            tokens: apiKeys.reduce((s, k) => s + k.tokens, 0),
+            cacheHitPct: calcCacheHit(supIn, supCache, supRows.length > 0),
+            spend: apiKeys.reduce((s, k) => s + k.spend, 0),
+            cacheSavingsUsd: apiKeys.reduce((s, k) => s + (k.cacheSavingsUsd ?? 0), 0),
+            countLabel: 'Virtual keys',
+            count: apiKeys.length,
+          };
+        })()
+      : groupBy === 'models' && src === 'litellm'
       ? (() => {
           const inT = modelGroups.reduce((s, m) => s + m.inputTokens, 0);
           const outT = modelGroups.reduce((s, m) => s + m.outputTokens, 0);
@@ -210,12 +238,15 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           return {
             requests: modelGroups.reduce((s, m) => s + m.requests, 0),
             failed: modelGroups.reduce((s, m) => s + m.failed, 0),
+            err429: 0,
+            err5xx: 0,
             inputTokens: inT,
             outputTokens: outT,
             cacheReadTokens: cacheT,
             tokens: modelGroups.reduce((s, m) => s + m.tokens, 0),
             cacheHitPct: calcCacheHit(supIn, supCache, supRows.length > 0),
             spend: modelGroups.reduce((s, m) => s + (m.spend ?? 0), 0),
+            cacheSavingsUsd: 0,
             countLabel: 'Models / aliases',
             count: modelGroups.length,
           };
@@ -231,12 +262,15 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           return {
             requests: filteredAccounts.reduce((s, a) => s + a.requests, 0) + filteredDirect.reduce((s, d) => s + d.requests, 0),
             failed: filteredAccounts.reduce((s, a) => s + a.failed, 0) + filteredDirect.reduce((s, d) => s + d.failed, 0),
+            err429: filteredAccounts.reduce((s, a) => s + (a.err429 ?? 0), 0),
+            err5xx: filteredAccounts.reduce((s, a) => s + (a.err5xx ?? 0), 0),
             inputTokens: filteredAccounts.reduce((s, a) => s + a.inputTokens, 0) + filteredDirect.reduce((s, d) => s + (d.inputTokens ?? 0), 0),
             outputTokens: filteredAccounts.reduce((s, a) => s + a.outputTokens, 0) + filteredDirect.reduce((s, d) => s + (d.outputTokens ?? 0), 0),
             cacheReadTokens: filteredAccounts.reduce((s, a) => s + a.cacheReadTokens, 0) + filteredDirect.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0),
             tokens: totalToks,
             cacheHitPct: showBlended ? calcCacheHit(supIn, supCache, true) : null,
             spend: filteredAccounts.reduce((s, a) => s + (a.estimatedCostUsd ?? 0), 0) + filteredDirect.reduce((s, d) => s + d.spend, 0),
+            cacheSavingsUsd: filteredAccounts.reduce((s, a) => s + (a.cacheSavingsUsd ?? 0), 0) + filteredDirect.reduce((s, d) => s + (d.cacheSavingsUsd ?? 0), 0),
             countLabel: groupBy === 'models' ? 'Models / aliases' : 'Active accounts',
             count: groupBy === 'models' ? modelGroups.length : filteredAccounts.length + filteredDirect.length,
           };
@@ -282,6 +316,11 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           <button className={groupBy === 'models' ? 'on' : ''} onClick={() => setParams({ group: 'models' })}>
             By model / alias
           </button>
+          {apiKeys.length > 0 && (
+            <button className={groupBy === 'keys' ? 'on' : ''} onClick={() => setParams({ group: 'keys' })}>
+              By LiteLLM key
+            </button>
+          )}
           <button className={groupBy === 'allowances' ? 'on' : ''} onClick={() => setParams({ group: 'allowances' })}>
             Quota allowances
           </button>
@@ -320,14 +359,20 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
             {tile(
               'Est. Value / Spend',
               fmtSpend(kpi.spend),
-              kpi.tokens > 0
-                ? `${fmtSpend((kpi.spend / kpi.tokens) * 1_000_000)}/1M eff. · OpenRouter & LiteLLM`
-                : 'OpenRouter rates & LiteLLM spend'
+              kpi.cacheSavingsUsd >= 0.01
+                ? `+${fmtSpend(kpi.cacheSavingsUsd)} saved by cache${kpi.tokens > 0 ? ` · ${fmtSpend((kpi.spend / kpi.tokens) * 1_000_000)}/1M eff.` : ''}`
+                : kpi.tokens > 0
+                  ? `${fmtSpend((kpi.spend / kpi.tokens) * 1_000_000)}/1M eff. · OpenRouter & LiteLLM`
+                  : 'OpenRouter rates & LiteLLM spend'
             )}
             {tile(
               'Failed Calls',
               fmtNum(kpi.failed),
-              kpi.requests ? `${((kpi.failed / kpi.requests) * 100).toFixed(1)}% · ${kpi.count} ${kpi.countLabel.toLowerCase()}` : `${kpi.count} ${kpi.countLabel.toLowerCase()}`,
+              kpi.err429 > 0 || kpi.err5xx > 0
+                ? `${kpi.requests ? `${((kpi.failed / kpi.requests) * 100).toFixed(1)}% · ` : ''}${kpi.err429 ? `${fmtNum(kpi.err429)}× 429` : ''}${kpi.err429 && kpi.err5xx ? ' · ' : ''}${kpi.err5xx ? `${fmtNum(kpi.err5xx)}× 5xx` : ''}`
+                : kpi.requests
+                  ? `${((kpi.failed / kpi.requests) * 100).toFixed(1)}% · ${kpi.count} ${kpi.countLabel.toLowerCase()}`
+                  : `${kpi.count} ${kpi.countLabel.toLowerCase()}`,
               kpi.failed ? 'var(--warn)' : 'var(--ok)'
             )}
           </div>
@@ -376,15 +421,87 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
 
           <section className="section">
             <div className="section-head">
-              <h2>{groupBy === 'accounts' ? 'Unified account usage' : 'Unified model & alias usage'}</h2>
+              <h2>
+                {groupBy === 'accounts'
+                  ? 'Unified account usage'
+                  : groupBy === 'keys'
+                    ? 'LiteLLM virtual key usage'
+                    : 'Unified model & alias usage'}
+              </h2>
               <span className="muted small">
                 {groupBy === 'accounts'
                   ? 'All CLIProxy, Local CLI/AGY, and direct LiteLLM traffic in one view (deduplicated).'
-                  : 'All models and LiteLLM aliases across your fleet.'}
+                  : groupBy === 'keys'
+                    ? 'Per-key spend, cache efficiency, and average response latency from LiteLLM.'
+                    : 'All models and LiteLLM aliases across your fleet.'}
               </span>
             </div>
 
-            {groupBy === 'accounts' ? (
+            {groupBy === 'keys' ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Key Alias</th>
+                      <th className="num">Requests</th>
+                      <th className="num">Failed</th>
+                      <th className="num">In / Out</th>
+                      <th className="num">Cache Hit</th>
+                      <th className="num">Avg Lat</th>
+                      <th className="num">Spend / Saved</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {apiKeys.map((k) => {
+                      const kIn = k.inputTokens ?? 0;
+                      const kOut = k.outputTokens ?? 0;
+                      const kCache = k.cacheReadTokens ?? 0;
+                      const kCachePct = calcCacheHit(kIn, kCache, Boolean(k.cacheHitSupported));
+                      const avgLatMs =
+                        k.timedRequests && k.timedRequests > 0 && k.totalResponseTimeMs
+                          ? Math.round(k.totalResponseTimeMs / k.timedRequests)
+                          : null;
+                      return (
+                        <tr key={k.keyId}>
+                          <td>
+                            <strong><code>{k.keyAlias}</code></strong>
+                            {k.keyAlias !== k.keyId && <div className="muted small">{k.keyId.slice(0, 12)}…</div>}
+                          </td>
+                          <td className="num">{fmtNum(k.requests)}</td>
+                          <td className="num" style={{ color: k.failed ? 'var(--warn)' : undefined }}>
+                            {fmtNum(k.failed)}
+                          </td>
+                          <td className="num">
+                            <div><strong>{fmtCompact(kIn)}</strong> / {fmtCompact(kOut)}</div>
+                            <div className="muted small">Total {fmtCompact(k.tokens)}</div>
+                          </td>
+                          <td className="num">
+                            {kCachePct !== null ? (
+                              <>
+                                <span className={kCachePct >= 50 ? 'badge-ok' : 'badge-muted'}>{kCachePct}%</span>
+                                <div className="muted small">{fmtCompact(kCache)}</div>
+                              </>
+                            ) : (
+                              <span className="muted small">—</span>
+                            )}
+                          </td>
+                          <td className="num">{avgLatMs !== null ? `${(avgLatMs / 1000).toFixed(2)}s` : '—'}</td>
+                          <td className="num">
+                            <div><b>{fmtSpend(k.spend)}</b></div>
+                            {(k.cacheSavingsUsd ?? 0) >= 0.01 && (
+                              <div className="small" style={{ color: 'var(--ok)' }}>+{fmtSpend(k.cacheSavingsUsd!)} saved</div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {apiKeys.length === 0 && (
+                  <div className="empty">No LiteLLM virtual key metrics recorded in this range.</div>
+                )}
+              </div>
+            ) : groupBy === 'accounts' ? (
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -442,9 +559,19 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                             </td>
                             <td className="num">{fmtNum(a.requests)}</td>
                             <td className="num" style={{ color: a.failed ? 'var(--warn)' : undefined }}>
-                              {fmtNum(a.failed)}
+                              <div>{fmtNum(a.failed)}</div>
+                              {((a.err429 ?? 0) > 0 || (a.err5xx ?? 0) > 0) && (
+                                <div className="muted small">
+                                  {a.err429 ? `${fmtNum(a.err429)}×429` : ''}
+                                  {a.err429 && a.err5xx ? ' ' : ''}
+                                  {a.err5xx ? `${fmtNum(a.err5xx)}×5xx` : ''}
+                                </div>
+                              )}
                             </td>
-                            <td className="num">{a.source === 'cliproxy' ? fmtNum(a.requestsLastHour) : '—'}</td>
+                            <td className="num">
+                              <div>{a.source === 'cliproxy' ? fmtNum(a.requestsLastHour) : '—'}</div>
+                              {a.avgTtftMs != null && <div className="muted small">TTFT {a.avgTtftMs}ms</div>}
+                            </td>
                             <td className="num">
                               <div><strong>{fmtCompact(a.inputTokens)}</strong> / {fmtCompact(a.outputTokens)}</div>
                               <div className="muted small">Total {fmtCompact(a.totalTokens)}</div>
@@ -461,7 +588,11 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
                             </td>
                             <td className="num">
                               <div>{fmtCost(a.estimatedCostUsd)}</div>
-                              {effRate !== null && <div className="muted small">{fmtSpend(effRate)}/1M</div>}
+                              {(a.cacheSavingsUsd ?? 0) >= 0.01 ? (
+                                <div className="small" style={{ color: 'var(--ok)' }}>+{fmtSpend(a.cacheSavingsUsd!)} saved</div>
+                              ) : (
+                                effRate !== null && <div className="muted small">{fmtSpend(effRate)}/1M</div>
+                              )}
                             </td>
                             <td className="toggle-txt">
                               <button

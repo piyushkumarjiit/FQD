@@ -23,7 +23,15 @@ export interface UsageMetrics {
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
+  cacheSavingsUsd?: number;
+  totalResponseTimeMs?: number;
+  timedRequests?: number;
   cacheHitSupported?: boolean;
+}
+
+export interface LiteLlmApiKeyUsage extends UsageMetrics {
+  keyId: string;
+  keyAlias: string;
 }
 
 export interface AliasAccountUsage {
@@ -87,6 +95,7 @@ export interface UsageReport {
   totals: UsageMetrics & { successful: number; cacheReadTokens: number };
   aliases: AliasUsage[];
   families: FamilyUsage[];
+  apiKeys?: LiteLlmApiKeyUsage[];
   dailyByAlias?: Record<string, LiteLlmDailyPoint[]>;
   localUsage?: LocalUsageSummaryRow[];
   notes: string[];
@@ -146,6 +155,9 @@ const metricsOf = (m: any): UsageMetrics => {
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    cacheSavingsUsd: Number(m?.prompt_caching_savings_spend) || 0,
+    totalResponseTimeMs: Number(m?.total_response_time_ms) || 0,
+    timedRequests: Number(m?.timed_requests) || 0,
     cacheHitSupported: hasPrompt && hasCache,
   };
 };
@@ -158,6 +170,9 @@ const addInto = (t: UsageMetrics, m: UsageMetrics) => {
   t.inputTokens = (t.inputTokens ?? 0) + (m.inputTokens ?? 0);
   t.outputTokens = (t.outputTokens ?? 0) + (m.outputTokens ?? 0);
   t.cacheReadTokens = (t.cacheReadTokens ?? 0) + (m.cacheReadTokens ?? 0);
+  t.cacheSavingsUsd = (t.cacheSavingsUsd ?? 0) + (m.cacheSavingsUsd ?? 0);
+  t.totalResponseTimeMs = (t.totalResponseTimeMs ?? 0) + (m.totalResponseTimeMs ?? 0);
+  t.timedRequests = (t.timedRequests ?? 0) + (m.timedRequests ?? 0);
   if (m.cacheHitSupported) t.cacheHitSupported = true;
 };
 
@@ -212,6 +227,7 @@ export function summarizeLiteLlm(
 
   const aliasTotals = new Map<string, UsageMetrics>();
   const familyTotals = new Map<string, UsageMetrics>();
+  const apiKeyTotals = new Map<string, LiteLlmApiKeyUsage>();
   const dailyByAliasMap = new Map<string, Map<string, LiteLlmDailyPoint>>();
   const totals = { requests: 0, failed: 0, tokens: 0, spend: 0, successful: 0, cacheReadTokens: 0 };
   for (const day of Array.isArray(activity?.results) ? activity.results : []) {
@@ -219,7 +235,7 @@ export function summarizeLiteLlm(
     const b = day?.breakdown ?? {};
     for (const [alias, v] of Object.entries<any>(b.model_groups ?? {})) {
       const m = metricsOf(v?.metrics);
-      const t = aliasTotals.get(alias) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitSupported: false };
+      const t = aliasTotals.get(alias) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheSavingsUsd: 0, totalResponseTimeMs: 0, timedRequests: 0, cacheHitSupported: false };
       addInto(t, m);
       aliasTotals.set(alias, t);
       if (dateStr) {
@@ -246,9 +262,32 @@ export function summarizeLiteLlm(
     }
     for (const [model, v] of Object.entries<any>(b.models ?? {})) {
       const fam = familyOfModel(model);
-      const t = familyTotals.get(fam) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitSupported: false };
+      const t = familyTotals.get(fam) ?? { requests: 0, failed: 0, tokens: 0, spend: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheSavingsUsd: 0, totalResponseTimeMs: 0, timedRequests: 0, cacheHitSupported: false };
       addInto(t, metricsOf(v?.metrics));
       familyTotals.set(fam, t);
+    }
+    for (const [keyId, v] of Object.entries<any>(b.api_keys ?? {})) {
+      const m = metricsOf(v?.metrics);
+      const keyAlias =
+        (typeof v?.metadata?.key_alias === 'string' && v.metadata.key_alias.trim()) ||
+        keyId;
+      const cur = apiKeyTotals.get(keyId) ?? {
+        keyId,
+        keyAlias,
+        requests: 0,
+        failed: 0,
+        tokens: 0,
+        spend: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheSavingsUsd: 0,
+        totalResponseTimeMs: 0,
+        timedRequests: 0,
+        cacheHitSupported: false,
+      };
+      addInto(cur, m);
+      apiKeyTotals.set(keyId, cur);
     }
   }
   const meta = activity?.metadata ?? {};
@@ -287,7 +326,11 @@ export function summarizeLiteLlm(
     dailyByAlias[alias] = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
   }
 
-  return { ...range, totals, aliases, families, dailyByAlias };
+  const apiKeys: LiteLlmApiKeyUsage[] = [...apiKeyTotals.values()]
+    .filter((k) => k.requests > 0)
+    .sort((x, y) => y.spend - x.spend || y.requests - x.requests);
+
+  return { ...range, totals, aliases, families, apiKeys, dailyByAlias };
 }
 
 export const USAGE_RANGES = [1, 7, 30] as const;

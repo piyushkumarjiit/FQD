@@ -93,6 +93,9 @@ export interface CpaUsageRow {
   outputTokens: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
+  ttftMs?: number;
+  latencyMs?: number;
+  statusCode?: number;
   totalTokens: number;
   failed: boolean;
 }
@@ -102,6 +105,12 @@ export interface CpaUsageSummaryRow {
   model: string;
   requests: number;
   failed: number;
+  err429: number;
+  err5xx: number;
+  avgTtftMs: number | null;
+  avgLatencyMs: number | null;
+  ttftCount: number;
+  latencyCount: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -228,6 +237,9 @@ export class Store {
         output_tokens INTEGER NOT NULL,
         cache_read_tokens INTEGER NOT NULL DEFAULT 0,
         cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+        ttft_ms INTEGER NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        status_code INTEGER NOT NULL DEFAULT 0,
         total_tokens INTEGER NOT NULL,
         failed INTEGER NOT NULL
       );
@@ -332,6 +344,15 @@ export class Store {
     }
     if (!cpaUsageCols.has('cache_creation_tokens')) {
       this.db.exec('ALTER TABLE cpa_usage ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cpaUsageCols.has('ttft_ms')) {
+      this.db.exec('ALTER TABLE cpa_usage ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cpaUsageCols.has('latency_ms')) {
+      this.db.exec('ALTER TABLE cpa_usage ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cpaUsageCols.has('status_code')) {
+      this.db.exec('ALTER TABLE cpa_usage ADD COLUMN status_code INTEGER NOT NULL DEFAULT 0');
     }
 
     this.deduplicateWindowHistory();
@@ -550,7 +571,7 @@ export class Store {
   /** Saves CLIProxy usage records once each (keyed by request id); returns how many were new. */
   addCpaUsage(rows: CpaUsageRow[]): number {
     const stmt = this.db.prepare(
-      'INSERT OR IGNORE INTO cpa_usage (request_id, ts, email, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT OR IGNORE INTO cpa_usage (request_id, ts, email, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, latency_ms, status_code, total_tokens, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     );
     let added = 0;
     for (const r of rows) {
@@ -564,6 +585,9 @@ export class Store {
           r.outputTokens,
           r.cacheReadTokens ?? 0,
           r.cacheCreationTokens ?? 0,
+          r.ttftMs ?? 0,
+          r.latencyMs ?? 0,
+          r.statusCode ?? 0,
           r.totalTokens,
           r.failed ? 1 : 0
         ).changes
@@ -577,20 +601,41 @@ export class Store {
     return (
       this.db
         .prepare(
-          'SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens, SUM(total_tokens) AS total_tokens FROM cpa_usage WHERE ts >= ? AND ts <= ? GROUP BY email, model'
+          `SELECT email, model, COUNT(*) AS requests, SUM(failed) AS failed,
+                  SUM(CASE WHEN failed = 1 AND status_code = 429 THEN 1 ELSE 0 END) AS err429,
+                  SUM(CASE WHEN failed = 1 AND status_code >= 500 THEN 1 ELSE 0 END) AS err5xx,
+                  SUM(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE 0 END) AS sum_ttft,
+                  SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END) AS cnt_ttft,
+                  SUM(CASE WHEN latency_ms > 0 THEN latency_ms ELSE 0 END) AS sum_lat,
+                  SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END) AS cnt_lat,
+                  SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                  SUM(total_tokens) AS total_tokens
+           FROM cpa_usage WHERE ts >= ? AND ts <= ? GROUP BY email, model`
         )
         .all(sinceMs, untilMs) as any[]
-    ).map((r) => ({
-      email: r.email,
-      model: r.model,
-      requests: Number(r.requests),
-      failed: Number(r.failed),
-      inputTokens: Number(r.input_tokens),
-      outputTokens: Number(r.output_tokens),
-      cacheReadTokens: Number(r.cache_read_tokens) || 0,
-      cacheCreationTokens: Number(r.cache_creation_tokens) || 0,
-      totalTokens: Number(r.total_tokens),
-    }));
+    ).map((r) => {
+      const cntTtft = Number(r.cnt_ttft) || 0;
+      const cntLat = Number(r.cnt_lat) || 0;
+      return {
+        email: r.email,
+        model: r.model,
+        requests: Number(r.requests),
+        failed: Number(r.failed),
+        err429: Number(r.err429) || 0,
+        err5xx: Number(r.err5xx) || 0,
+        avgTtftMs: cntTtft > 0 ? Math.round((Number(r.sum_ttft) || 0) / cntTtft) : null,
+        avgLatencyMs: cntLat > 0 ? Math.round((Number(r.sum_lat) || 0) / cntLat) : null,
+        ttftCount: cntTtft,
+        latencyCount: cntLat,
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        cacheReadTokens: Number(r.cache_read_tokens) || 0,
+        cacheCreationTokens: Number(r.cache_creation_tokens) || 0,
+        totalTokens: Number(r.total_tokens),
+      };
+    });
   }
 
   pruneCpaUsage(beforeMs: number): void {

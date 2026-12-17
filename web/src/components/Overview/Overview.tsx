@@ -336,11 +336,12 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           const cacheReportingToks = cacheRows.reduce((s, a) => s + a.totalTokens, 0);
           const showBlendedCache = cacheIn + cacheRead > 0 && (totalToks === 0 || cacheReportingToks >= totalToks * 0.25);
           const cachePct = showBlendedCache ? Math.round((cacheRead / (cacheIn + cacheRead)) * 100) : null;
+          const cacheSaved = usage?.unified?.totals.cacheSavingsUsd ?? 0;
           if (usage?.connected) {
             return tile(
               'Usage · 7 days',
               `${fmtCompact(usage.totals.requests + localReqs)} req`,
-              `${fmtSpend(usage.totals.spend)} API${cachePct !== null ? ` · ${cachePct}% cache hit` : ''} · ${localReqs ? `${fmtCompact(localReqs)} local turns` : `${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`}`,
+              `${fmtSpend(usage.totals.spend)} API${cachePct !== null ? ` · ${cachePct}% cache` : ''}${cacheSaved >= 1 ? ` · ~${fmtSpend(cacheSaved)} saved` : ''} · ${localReqs ? `${fmtCompact(localReqs)} local` : `${usage.totals.requests ? ((usage.totals.failed / usage.totals.requests) * 100).toFixed(1) : '0.0'}% failed`}`,
               href('usage', { range: 7, from: 'overview' })
             );
           }
@@ -360,10 +361,11 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
         <div className="section-head">
           <h2>Headroom by provider</h2>
           <div className="legend">
-            {(['healthy', 'exhausted', 'cooldown', 'tos'] as const).map((s) => (
-              <span key={s}><Dot color={STATUS_COLOR[s]} />{s === 'tos' ? 'TOS' : s[0].toUpperCase() + s.slice(1)}</span>
-            ))}
-            <span>· fill = 7d · line = 5h</span>
+            <span><Dot color="var(--warn)" />Low (&le;20%)</span>
+            <span><Dot color="var(--bad)" />Exhausted</span>
+            <span><Dot color="var(--cool)" />Cooldown</span>
+            <span><Dot color="var(--tos)" />TOS</span>
+            <span>· 5h | 7d (20%/block)</span>
           </div>
         </div>
         {pooledGroups.length === 0 && <div className="card muted small">Headroom appears here once accounts report quota.</div>}
@@ -422,29 +424,57 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                     const st = status(a);
                     const hasWeekly = Boolean(w.weekly);
                     const hasFive = Boolean(w.fiveHour) && !w.isStale5h;
-                    const fillRem = Math.round(w.weekly?.remaining ?? b?.remaining ?? 0);
                     const worstExtra = (w.extras ?? []).reduce<number | null>(
                       (min, ex) => (min === null || ex.remaining < min ? ex.remaining : min),
                       null
                     );
                     const extraDepleted = worstExtra !== null && worstExtra <= 20;
-                    const effectiveColorRem = worstExtra !== null ? Math.min(fillRem, Math.round(worstExtra)) : fillRem;
-                    const fillColor = getBatteryColor(st, effectiveColorRem);
-                    const fiveRem = w.fiveHour ? Math.round(w.fiveHour.remaining) : null;
-                    const showTick = hasWeekly && hasFive && fiveRem !== null;
-                    const tickBottom = fiveRem !== null ? Math.max(4, Math.min(94, fiveRem)) : 0;
+                    const fiveRem = hasFive && w.fiveHour ? Math.round(w.fiveHour.remaining) : null;
+                    const weekRem = hasWeekly && w.weekly ? Math.round(w.weekly.remaining) : null;
+                    const singleRem = fiveRem === null && weekRem === null ? (b ? Math.round(b.remaining) : 0) : null;
+
+                    const blockState = (pct: number): { cls: string; brand: boolean } => {
+                      if (st === 'tos' || st === 'quarantined') return { cls: 'tos', brand: false };
+                      if (st === 'cooldown' || st === 'paused') return { cls: 'cool', brand: false };
+                      if (st === 'reauth' || st === 'logged_out') return { cls: 'warn', brand: false };
+                      if (pct <= 0) return { cls: 'bad', brand: false };
+                      if (pct <= 20 || extraDepleted) return { cls: 'warn', brand: false };
+                      return { cls: '', brand: true };
+                    };
+
+                    const renderCol = (pct: number, keySuffix: string) => {
+                      const lit = pct <= 0 ? 0 : Math.max(1, Math.round(pct / 20));
+                      const { cls, brand } = blockState(pct);
+                      return (
+                        <span className="wcol" key={keySuffix}>
+                          {[1, 2, 3, 4, 5].map((idx) => {
+                            const isExhaustedCap = idx === 1 && pct <= 0;
+                            const isLit = idx <= lit || isExhaustedCap;
+                            const c = isExhaustedCap ? (cls || 'bad') : isLit ? cls : '';
+                            return (
+                              <span
+                                key={idx}
+                                className={`wblk${c ? ` ${c}` : ''}`}
+                                style={isLit && brand ? { background: color } : undefined}
+                              />
+                            );
+                          })}
+                        </span>
+                      );
+                    };
+
                     const labelParts = [
                       a.name,
                       st,
-                      w.weekly ? `7d ${Math.round(w.weekly.remaining)}%` : b ? `${b.label} ${b.remaining}%` : null,
                       w.isStale5h ? '5h stale' : fiveRem !== null ? `5h ${fiveRem}%` : null,
+                      weekRem !== null ? `7d ${weekRem}%` : singleRem !== null && b ? `${b.label} ${singleRem}%` : null,
                       extraDepleted ? `extra ${Math.round(worstExtra!)}%` : null,
                     ].filter(Boolean);
                     const labelText = labelParts.join(' · ');
                     return (
                       <button
                         key={a.id}
-                        className={`seg${extraDepleted ? ' seg-extra-warn' : ''}`}
+                        className={`waffle-pair${extraDepleted ? ' extra-warn' : ''}`}
                         title={labelText}
                         aria-label={`Open ${labelText}`}
                         onClick={(e) => {
@@ -452,15 +482,9 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                           openAccount(a.id);
                         }}
                       >
-                        <span className="seg-inner">
-                          <i style={{ height: `${Math.max(fillRem, 6)}%`, background: fillColor }} />
-                        </span>
-                        {showTick && (
-                          <span
-                            className={`seg-lvl${fiveRem! <= 20 ? ' low' : ''}`}
-                            style={{ bottom: `calc(${tickBottom}% - 1px)` }}
-                          />
-                        )}
+                        {fiveRem !== null && renderCol(fiveRem, '5h')}
+                        {weekRem !== null && renderCol(weekRem, '7d')}
+                        {singleRem !== null && renderCol(singleRem, 'single')}
                       </button>
                     );
                   })}

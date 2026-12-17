@@ -34,9 +34,9 @@ If you route coding agents through a pool of subscription accounts (Google Antig
   | Cooldown | Out of the CLIProxy pool, taken out by FQD's policy or by an operator |
 
 - **Routing control for CLIProxy.** In `enforce` mode FQD drains accounts that are running low and disables exhausted ones, then brings them back after their quota resets. See [Routing policy and enforce mode](#routing-policy-and-enforce-mode).
-- **Unified usage, allowances, and spend.** One deduplicated report across CLIProxy (`cpa_usage`), Local Linux CLI/AGY (`local_usage`), and LiteLLM (`litellm_daily_usage`), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
+- **Unified usage, cache savings, and spend.** One deduplicated report across CLIProxy (`cpa_usage`, including `cache_read_tokens`, `cache_creation_tokens`, `ttft_ms`, `latency_ms`, and `429`/`5xx` status breakdown), Local Linux CLI/AGY (`local_usage` with uncached input normalization), and LiteLLM (`prompt_caching_savings_spend`, virtual keys via `breakdown.api_keys`, and daily trends), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
 - **Alerts** in Telegram when an account gets tight or exhausted, recovers, or needs signing in again.
-- **Machine-readable output & pool control.** `GET /api/quota`, `GET /api/quota/recommend` (ranked candidate selection with optional IP allowlist or scoped Node Tokens), `POST /api/quota/report-error` (advisory TTL cooldowns), and `GET /metrics` (Prometheus).
+- **Machine-readable output & pool control.** `GET /api/quota`, `GET /api/quota/providers` (per-provider remaining %, `5h`/`7d` averages, per-bucket reset times, operational counts, and pool filtering via `linuxUser`/`excludeLinuxUser`/`maxAgeSeconds`), `GET /api/quota/recommend` (ranked candidate selection with optional IP allowlist or scoped Node Tokens), `POST /api/quota/report-error` (advisory TTL cooldowns), and `GET /metrics` (Prometheus).
 
 ### Data honesty
 
@@ -133,8 +133,9 @@ FQD has four pages. Start on **Overview**: it answers whether anything needs you
 ### Overview
 
 - **Exhausted warning.** The only banner FQD shows: accounts out of quota that are still in the pool, and when the next one comes back. Click it to see those accounts, or dismiss it until another account runs out.
-- **Four tiles.** Number of accounts, average 5-hour and weekly headroom (with the lowest account), and LiteLLM usage for the last 7 days. Each opens Accounts or Usage, sorted or filtered to match.
-- **Headroom by provider.** One row per provider family, built from your accounts and LiteLLM usage. Each bar is one account (its tightest window, coloured by status); click a bar to open that account, click the row to list its accounts in place, or click the request count to see that provider's usage. Providers that only exist in LiteLLM (for example a DeepSeek API key) open Usage directly.
+- **Four tiles.** Number of accounts, average 5-hour and weekly headroom (with the lowest account), and 7-day usage (requests, API spend, cache savings, and local turns). Each opens Accounts or Usage, sorted or filtered to match.
+- **Headroom by provider.** One row per pooled provider family, with provider signature colors (`#1a73e8` Google, `#d97757` Anthropic, `#10a37f` OpenAI), `5h` and `7d` pool averages, and **5-block stepped bars** (`Left = 5h`, `Right = 7d`, 20% per block; switching to amber/red/blue/pink on low, exhausted, cooldown, or TOS). Click a bar to open that account, click the row to expand its accounts inline, or click the usage summary to open Usage filtered to that provider.
+- **API Endpoints (LiteLLM Direct).** Dedicated rows for direct-only LiteLLM models (such as DeepSeek or direct OpenAI keys) showing active model chips, token mix bar (`Input / Cache / Output`), cache hit %, failure rate, and effective `$/1M` rate.
 - **Needs attention.** Exhausted accounts first, then tight ones, each with the reason and reset time in plain words.
 
 ### Accounts
@@ -160,10 +161,12 @@ Click any account to open it. The panel shows:
 
 <img src="docs/screenshots/usage.png" width="92%" alt="Unified Usage page with range, view, provider and source filters, summary tiles and deduplicated account table" />
 
-One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** with top-level filters for **Range** (`5 hours`, `Today (24h)`, `7 days`, `30 days`), **View** (`By account`, `By model / alias`, `Quota allowances`), **Provider**, and **Source** (`All sources`, `CLIProxy`, `Local CLI / AGY`, `LiteLLM`).
+One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** with top-level filters for **Range** (`5 hours`, `Today (24h)`, `7 days`, `30 days`), **View** (`By account`, `By model / alias`, `By LiteLLM key`, `Quota allowances`), **Provider**, and **Source** (`All sources`, `CLIProxy`, `Local CLI / AGY`, `LiteLLM`).
 
-- **By account:** Lists all CLIProxy and Local Linux accounts alongside direct-only LiteLLM models (such as DeepSeek, GLM, Kimi, Qwen) without double-counting `LiteLLM → CLIProxy` traffic. Click any row to expand its per-model breakdown or jump to its Account panel.
-- **By model / alias:** Shows every model and direct alias across the fleet with expandable per-account shares.
+- **Daily token mix (7d / 30d UTC):** Deduplicated stacked daily bar chart (`Input`, `Cache Read`, `Output`) across all three sources.
+- **By account:** Lists all CLIProxy and Local Linux accounts (`user@host`) alongside direct-only LiteLLM models without double-counting `LiteLLM → CLIProxy` traffic. Shows `In / Out`, `Cache Hit %`, `Est. value` + `+$ saved by cache`, `TTFT`, and `429`/`5xx` error counts. Click any row to expand its per-model `In / Cache / Out` mix bar or jump to its Account panel.
+- **By model / alias:** Shows every model and direct alias across the fleet with `In / Out`, `Cache Hit %`, `$/1M` effective rate, and expandable per-account shares.
+- **By LiteLLM key:** Breaks down spend, requests, failures, `In / Out`, `Cache Hit %`, average response latency, and cache savings per LiteLLM virtual API key (`breakdown.api_keys`).
 - **Quota allowances (charts):**
 
 <img src="docs/screenshots/usage-allowances.png" width="92%" alt="Quota allowances view showing Provider allowance comparison, Per-account quota allowance, and Cycle-over-cycle trend charts" />
@@ -282,11 +285,15 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |
 | `GET /metrics` | `METRICS_TOKEN`, or `API_TOKEN` if unset | Returns 404 when neither token is configured. Bearer only; cookies are rejected. |
 
-### `GET /api/quota` and `GET /api/quota/recommend`
+### `GET /api/quota`, `GET /api/quota/providers`, and `GET /api/quota/recommend`
 
-Agents can query FQD directly instead of polling upstream providers:
+Agents can query FQD directly instead of polling upstream providers (100% passive in-memory reads over `QuotaCache`):
 
 ```bash
+# Check per-provider remaining quota (excluding non-pool users, filtered to a model)
+curl -H "Authorization: Bearer $API_TOKEN" \
+  "http://localhost:1455/api/quota/providers?provider=antigravity&model=gemini-4-neon-medium&excludeLinuxUser=agentic"
+
 # Check a specific account + model (maps model to its exact window, e.g. gemini_5h/gemini_weekly)
 curl -H "Authorization: Bearer $API_TOKEN" \
   "http://localhost:1455/api/quota?email=alex.dev@example.com&model=gemini-2.5-pro"
