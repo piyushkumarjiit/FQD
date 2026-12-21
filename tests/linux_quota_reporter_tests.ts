@@ -726,6 +726,10 @@ async function run() {
     mkdirSync(goodLockDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(goodLockDir, 'live-query.lock'), '', { mode: 0o660 });
     writeFileSync(join(goodLockDir, 'last-live-query'), '0\n', { mode: 0o660 });
+    // Set modes explicitly: writeFileSync's mode is filtered by the process umask (022 on CI).
+    chmodSync(goodLockDir, 0o755);
+    chmodSync(join(goodLockDir, 'live-query.lock'), 0o660);
+    chmodSync(join(goodLockDir, 'last-live-query'), 0o660);
     const fd0660 = openSharedPoolFile(join(goodLockDir, 'live-query.lock'), 2 /* O_RDWR */);
     closeSync(fd0660);
     assert.equal(
