@@ -1239,6 +1239,7 @@ function extractActionUrl(text) {
 
 const AGY_ANCHOR_RE =
   /^\s*(?:[⎿│└✗✘•>*-]\s*)*(Error:|error:|Eligibility check failed|antigravity (?:exited|reported error)|rpc error: code =|\[agy\])/;
+const AGY_PROMPT_FOOTER_RE = /^\s*\? for shortcuts/;
 const AGY_CHROME_RE = /⚠\s*(?:Eligibility Check|Account (?:Suspended|Disabled)|Sign[- ]in Required)\s*$/;
 const TIER_A_TRANSIENT_RE =
   /(?<!:)\b50[234]\b|temporarily unavailable|deadline exceeded|econnreset|etimedout/i;
@@ -1280,13 +1281,28 @@ function classifyAgyExitTail(text, { interactive = false } = {}) {
 
   if (interactive) {
     const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
+    // Only agy's own startup region counts: after its first prompt-box footer and before
+    // the footer is redrawn for the first submitted turn. Without a footer, the header must
+    // be the first non-blank line; any text before it is worker output quoting the refusal.
+    const startupFooter = lines.findIndex((l) => AGY_PROMPT_FOOTER_RE.test(l));
+    let startupBegin;
+    let startupEnd;
+    if (startupFooter >= 0) {
+      startupBegin = startupFooter + 1;
+      startupEnd = lines.findIndex((l, idx) => idx > startupFooter && AGY_PROMPT_FOOTER_RE.test(l));
+      if (startupEnd < 0) startupEnd = lines.length;
+    } else {
+      startupBegin = lines.findIndex((l) => l.trim());
+      startupEnd = startupBegin + 1;
+    }
+    const anchorLimit = startupFooter >= 0 ? startupEnd - 1 : lines.length - 1;
+    for (let i = startupBegin; i < startupEnd; i++) {
       if (!AGY_CHROME_RE.test(lines[i])) continue;
-      for (let j = i + 1; j <= Math.min(lines.length - 1, i + 3); j++) {
+      for (let j = i + 1; j <= Math.min(anchorLimit, i + 3); j++) {
         if (!AGY_ANCHOR_RE.test(lines[j])) continue;
         const unwrapped = lines.slice(j, Math.min(lines.length, j + 12)).join(' ').replace(/\s+/g, ' ').trim();
         const res = classifyTierABlock(unwrapped, true);
-        if (res.status !== 'error') return res;
+        if (res.status !== 'error') return { ...res, reason: unwrapped.slice(0, 300) };
       }
     }
     return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
@@ -1313,7 +1329,9 @@ function classifyAgyExitTail(text, { interactive = false } = {}) {
   if (matched.length === 0 || lastMatchedIdx !== tailLines.length - 1) {
     return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
   }
-  return classifyTierABlock(matched.join(' '), false);
+  const block = matched.join(' ');
+  const res = classifyTierABlock(block, false);
+  return res.status === 'error' ? res : { ...res, reason: block.replace(/\s+/g, ' ').trim().slice(0, 300) };
 }
 
 function classifyAgyCliError(msg) {
@@ -2121,7 +2139,7 @@ async function runReportError({
   if (classified.status === 'reauth_required') {
     credMtimeMs = readUserOauthMtimeMs(linuxUser, execSyncFn);
   }
-  const errorMessage = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  const errorMessage = classified.reason || '';
   const resp = await postFn(
     `${cfg.baseUrl}/api/local/quota`,
     cfg.token,

@@ -559,6 +559,26 @@ async function run() {
     const healthyQuote = readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/healthy-quote.log'), 'utf8');
     // Note: in healthy-quote.log, the worker is quoting the error mid-log; non-interactive tail ends with "Done! All tests passed cleanly."
     assert.equal(classifyAgyExitTail(healthyQuote, { interactive: false }).status, 'error');
+    // Spec §2.1 N1: a healthy worker quoting the deepak error returns `error` in interactive mode too.
+    assert.equal(classifyAgyExitTail(healthyQuote, { interactive: true }).status, 'error');
+    // A healthy interactive session whose worker later prints a real refusal log (after agy's
+    // prompt footer is redrawn for the first turn) must not be flagged either.
+    const healthySession = [
+      '? for shortcuts\t\t  Gemini Hydrogen (Medium)',
+      '/home/worker/repo',
+      '',
+      '? for shortcutsGemini Hydrogen · medium',
+      sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
+    ].join('\n');
+    assert.equal(classifyAgyExitTail(healthySession, { interactive: true }).status, 'error');
+    // The matched refusal block (not the log head) is the reason text.
+    const gldmesRes = classifyAgyExitTail(
+      sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
+      { interactive: true }
+    );
+    assert.ok(gldmesRes.reason.startsWith('⎿ Eligibility check failed:'), `reason was: ${gldmesRes.reason}`);
+    assert.ok(/Verify your account to continue/.test(gldmesRes.reason));
+    assert.ok(!/Script started|sudo/.test(gldmesRes.reason));
 
     // 15. classifyAgyExitTail non-interactive strictness (B1, m2, m3, m-a, m-b, m-c)
     const nonInteractiveFalsePositives = [
@@ -619,6 +639,26 @@ async function run() {
     assert.equal(rcReportOk, 0);
     assert.equal(postedBody.status, 'needs_verification');
     assert.equal(postedBody.actionUrl, 'https://accounts.google.com/v3/signin/continue?plt=x');
+
+    // Interactive report stores the refusal block as errorMessage, not the script(1)/sudo log head.
+    let interactiveBody: any = null;
+    const rcInteractive = await runReportError({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      interactive: true,
+      message: sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/phyTFn.log'), 'utf8')),
+      poolConfPath: poolConf,
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_url: string, _tok: string, body: any) => {
+        interactiveBody = body;
+        return { ok: true, status: 200, json: { status: body.status } };
+      },
+    });
+    assert.equal(rcInteractive, 0);
+    assert.equal(interactiveBody.status, 'needs_verification');
+    assert.ok(/Verify your account to continue/.test(interactiveBody.errorMessage));
+    assert.ok(!/Script started|sudo/.test(interactiveBody.errorMessage));
+    assert.ok(interactiveBody.errorMessage.length <= 300);
 
     // Mismatched server response exits non-zero (B4)
     const rcReportMismatch = await runReportError({
