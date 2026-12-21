@@ -654,6 +654,35 @@ export class Store {
     };
   }
 
+  private mapIncidentRow(r: any) {
+    return {
+      id: Number(r.id),
+      accountId: String(r.account_id),
+      accountName: r.account_name ?? null,
+      provider: r.provider ?? null,
+      kind: String(r.kind),
+      reason: r.reason ?? null,
+      actionUrl: r.action_url ?? null,
+      credMtimeMs: r.cred_mtime_ms != null ? Number(r.cred_mtime_ms) : null,
+      startedAt: String(r.started_at),
+      clearedAt: r.cleared_at ?? null,
+      clearedReason: r.cleared_reason ?? null,
+    };
+  }
+
+  listOpenIncidents() {
+    const rows = this.db
+      .prepare(
+        `SELECT i.id, i.account_id, a.name AS account_name, a.provider_type AS provider, i.kind, i.reason, i.action_url, i.cred_mtime_ms, i.started_at, i.cleared_at, i.cleared_reason
+         FROM account_incidents i
+         LEFT JOIN accounts a ON a.id = i.account_id
+         WHERE i.cleared_at IS NULL
+         ORDER BY i.started_at DESC, i.id DESC`
+      )
+      .all() as any[];
+    return rows.map((r) => this.mapIncidentRow(r));
+  }
+
   listIncidents(opts?: { accountId?: string; limit?: number; openOnly?: boolean }): Array<{
     id: number;
     accountId: string;
@@ -689,19 +718,7 @@ export class Store {
          LIMIT ?`
       )
       .all(...params) as any[];
-    return rows.map((r) => ({
-      id: Number(r.id),
-      accountId: String(r.account_id),
-      accountName: r.account_name ?? null,
-      provider: r.provider ?? null,
-      kind: String(r.kind),
-      reason: r.reason ?? null,
-      actionUrl: r.action_url ?? null,
-      credMtimeMs: r.cred_mtime_ms != null ? Number(r.cred_mtime_ms) : null,
-      startedAt: String(r.started_at),
-      clearedAt: r.cleared_at ?? null,
-      clearedReason: r.cleared_reason ?? null,
-    }));
+    return rows.map((r) => this.mapIncidentRow(r));
   }
 
   private rowToCpaLink(r: any): CpaLink {

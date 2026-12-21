@@ -1991,6 +1991,9 @@ async function runProvider(provider, opts) {
         status: extracted.status || 'ok',
         errorMessage: extracted.errorMessage,
         ...(extracted.actionUrl ? { actionUrl: extracted.actionUrl } : {}),
+        ...(extracted.status === 'reauth_required' && idInfo.credMtime > 0
+          ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
+          : {}),
         ...(extracted.recoveryProbe ? { recoveryProbe: true } : {}),
         ...(extracted.source ? { source: extracted.source } : {}),
         activeAt: extracted.activeAt || new Date().toISOString(),
@@ -2148,7 +2151,7 @@ async function runRecoverBlocked({
   provider = 'antigravity',
   linuxUser = userInfo().username,
   priorStatus = 'needs_verification',
-  stateDir = resolveAgyStateDir(),
+  stateDir = process.env.FM_AGY_STATE_DIR || DEFAULT_POOL_STATE_DIR,
   withLock = withAgyLiveLock,
   postFn = fqdPostJson,
   cfg = loadConfig(),
@@ -2234,6 +2237,9 @@ async function runRecoverBlocked({
         status: classified.status,
         errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
         ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
+        ...(classified.status === 'reauth_required' && idInfo.credMtime > 0
+          ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
+          : {}),
         activeAt: new Date().toISOString(),
         buckets: [],
       },

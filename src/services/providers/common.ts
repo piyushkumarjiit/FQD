@@ -97,6 +97,8 @@ export function mergeWithPrevious(
     delete merged.actionUrl;
   } else if (fresh.actionUrl !== undefined) {
     merged.actionUrl = fresh.actionUrl;
+  } else if (fresh.status !== previous.status) {
+    delete merged.actionUrl;
   }
   return merged;
 }

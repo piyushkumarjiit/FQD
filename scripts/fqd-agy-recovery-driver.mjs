@@ -210,7 +210,13 @@ async function runRecoveryTick({
     } else if (status === 'reauth_required') {
       if (now < (cur.nextProbeAt || 0)) continue;
       const currentMtimeMs = readUserOauthMtimeMs(user, execSyncFn);
-      if (currentMtimeMs && currentMtimeMs > 0 && currentMtimeMs !== account.incidentCredMtimeMs) {
+      if (
+        typeof currentMtimeMs === 'number' &&
+        currentMtimeMs > 0 &&
+        typeof account.incidentCredMtimeMs === 'number' &&
+        account.incidentCredMtimeMs > 0 &&
+        currentMtimeMs !== account.incidentCredMtimeMs
+      ) {
         eligible.push({ user, status, lastProbeAt: cur.lastProbeAt || 0 });
       }
     }

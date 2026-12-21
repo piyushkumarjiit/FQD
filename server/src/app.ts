@@ -811,7 +811,7 @@ async function handleApi(
     const { q, error } = parseQuotaQuery();
     if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listOpenIncidents() }));
     const { view, etag } = cache.get(q);
 
     const clientETag = req.headers['if-none-match'];
@@ -837,7 +837,7 @@ async function handleApi(
       return send(res, 400, { error: 'minRemainingPct is not supported on /api/quota/providers.' });
     }
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listOpenIncidents() }));
     const { view, etag } = cache.get(q);
 
     const clientETag = req.headers['if-none-match'];
@@ -875,7 +875,7 @@ async function handleApi(
       limit = parsed;
     }
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listOpenIncidents() }));
     const { view } = cache.getView();
     const { recommended, candidates } = recommendQuotaAccount(view, q);
     const topCandidates = candidates.slice(0, limit).map(attachTargetMeta);
@@ -943,6 +943,16 @@ async function handleApi(
       statusCode,
       until: new Date(advisoryCooldowns.get(accountId)!.untilMs).toISOString(),
     });
+  }
+
+  if (path === '/api/incidents' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
+    if (!ok) return;
+    const accountId = url.searchParams.get('accountId')?.trim() || undefined;
+    const rawLimit = url.searchParams.get('limit');
+    const limit = rawLimit !== null ? Math.max(1, Math.min(200, Number(rawLimit) || 50)) : 50;
+    const openOnly = url.searchParams.get('openOnly') === 'true';
+    return send(res, 200, { incidents: store.listIncidents({ accountId, limit, openOnly }) });
   }
 
   if (/^Bearer\s+/i.test(req.headers.authorization || '')) {
@@ -2326,15 +2336,6 @@ async function handleApi(
   }
 
   if (path === '/api/alerts' && method === 'GET') return send(res, 200, { alerts: store.alerts(100) });
-  if (path === '/api/incidents' && method === 'GET') {
-    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
-    if (!ok) return;
-    const accountId = url.searchParams.get('accountId')?.trim() || undefined;
-    const rawLimit = url.searchParams.get('limit');
-    const limit = rawLimit !== null ? Math.max(1, Math.min(200, Number(rawLimit) || 50)) : 50;
-    const openOnly = url.searchParams.get('openOnly') === 'true';
-    return send(res, 200, { incidents: store.listIncidents({ accountId, limit, openOnly }) });
-  }
   if (path === '/api/telegram/test' && method === 'POST') {
     const result = await sendTelegram('FQD test message', 'Telegram alerts are configured correctly.');
     return send(res, result.ok ? 200 : 400, result.ok ? { ok: true } : { error: result.error });

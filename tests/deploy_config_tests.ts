@@ -198,18 +198,48 @@ if (!hasDocker) {
   }
 }
 
-// Recovery timer and service units (M3, m-d)
-const recoveryTimer = readFileSync(join(root, 'deploy/fqd-agy-recovery.timer'), 'utf8');
-assert(recoveryTimer.includes('OnBootSec='), 'fqd-agy-recovery.timer has OnBootSec=');
-assert(recoveryTimer.includes('OnUnitActiveSec='), 'fqd-agy-recovery.timer has OnUnitActiveSec=');
-assert(!recoveryTimer.includes('Persistent='), 'fqd-agy-recovery.timer has no Persistent=');
+function parseSystemdUnit(content: string): Record<string, Record<string, string[]>> {
+  const sections: Record<string, Record<string, string[]>> = {};
+  let currentSection = '';
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const secMatch = line.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      currentSection = secMatch[1].trim();
+      if (!sections[currentSection]) sections[currentSection] = {};
+      continue;
+    }
+    const eqIdx = line.indexOf('=');
+    if (eqIdx > 0 && currentSection) {
+      const key = line.slice(0, eqIdx).trim();
+      const val = line.slice(eqIdx + 1).trim();
+      if (!sections[currentSection][key]) sections[currentSection][key] = [];
+      sections[currentSection][key].push(val);
+    }
+  }
+  return sections;
+}
 
-const recoveryService = readFileSync(join(root, 'deploy/fqd-agy-recovery.service'), 'utf8');
-const timeoutMatch = recoveryService.match(/TimeoutStartSec=(\d+)/);
-assert(Boolean(timeoutMatch && Number(timeoutMatch[1]) >= 240), 'fqd-agy-recovery.service TimeoutStartSec >= 240');
+// Recovery timer and service units (M3, m-d)
+const recoveryTimer = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd-agy-recovery.timer'), 'utf8'));
+assert(Boolean(recoveryTimer['Timer']?.['OnBootSec']?.length), 'fqd-agy-recovery.timer [Timer] has OnBootSec=');
 assert(
-  recoveryService.includes('ExecStart=/usr/local/bin/node /usr/local/bin/fqd-agy-recovery-driver.mjs'),
-  'fqd-agy-recovery.service uses /usr/local/bin/node'
+  Boolean(recoveryTimer['Timer']?.['OnUnitActiveSec']?.length),
+  'fqd-agy-recovery.timer [Timer] has OnUnitActiveSec='
+);
+assert(!recoveryTimer['Timer']?.['Persistent'], 'fqd-agy-recovery.timer [Timer] has no Persistent=');
+
+const recoveryService = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd-agy-recovery.service'), 'utf8'));
+const timeoutVal = recoveryService['Service']?.['TimeoutStartSec']?.[0];
+assert(Boolean(timeoutVal && Number(timeoutVal) >= 240), 'fqd-agy-recovery.service [Service] TimeoutStartSec >= 240');
+assert(
+  Boolean(
+    recoveryService['Service']?.['ExecStart']?.includes(
+      '/usr/local/bin/node /usr/local/bin/fqd-agy-recovery-driver.mjs'
+    )
+  ),
+  'fqd-agy-recovery.service [Service] uses /usr/local/bin/node'
 );
 
 console.log(`\n${total - failed}/${total} passed`);
