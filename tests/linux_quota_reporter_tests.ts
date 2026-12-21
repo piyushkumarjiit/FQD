@@ -35,7 +35,7 @@ async function run() {
     main,
   } = mod;
   const driverMod: any = await import('../scripts/fqd-agy-recovery-driver.mjs' as string);
-  const { runRecoveryTick } = driverMod;
+  const { loadDriverConfig, runRecoveryTick } = driverMod;
 
   try {
     // 1. TSV parser: Gemini + 3p groups, remaining % -> usedPct conversion, CRLF
@@ -851,6 +851,58 @@ async function run() {
     });
     const stCleared = JSON.parse(readFileSync(recPath, 'utf8'));
     assert.equal(stCleared.worker1.exhausted7d, false);
+
+    // Driver config loading: matches FQD host conventions (8795 default, env/json files, URL suffix strip, CA fallback)
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS']) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      const fqdCfgDir = join(tmpHome, '.config', 'fqd');
+      mkdirSync(fqdCfgDir, { recursive: true });
+      const testSysOpts = {
+        systemEnvPath: join(fqdCfgDir, 'no-system.env'),
+        systemCaPath: join(fqdCfgDir, 'no-system.crt'),
+      };
+      const defaultCfg = loadDriverConfig(testSysOpts);
+      assert.equal(defaultCfg.baseUrl, 'http://127.0.0.1:8795');
+
+      const autoCaPath = join(fqdCfgDir, 'caddy-root.crt');
+      writeFileSync(autoCaPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n');
+      writeFileSync(
+        join(fqdCfgDir, 'ingest.env'),
+        'FQD_URL="https://fqd.internal:8443/api/local/quota/"\nLINUX_HOST="pool-host-1"\n'
+      );
+      const envFileCfg = loadDriverConfig(testSysOpts);
+      assert.equal(envFileCfg.baseUrl, 'https://fqd.internal:8443');
+      assert.equal(envFileCfg.hostLabel, 'pool-host-1');
+      assert.equal(envFileCfg.caCertPath, autoCaPath);
+
+      writeFileSync(
+        join(fqdCfgDir, 'reporter.json'),
+        JSON.stringify({
+          FQD_URL: 'https://fqd.json.local/api/local/usage',
+          FQD_HOST_LABEL: 'json-host',
+        })
+      );
+      const jsonFileCfg = loadDriverConfig(testSysOpts);
+      assert.equal(jsonFileCfg.baseUrl, 'https://fqd.json.local');
+      assert.equal(jsonFileCfg.hostLabel, 'json-host');
+
+      process.env.FQD_URL = 'https://env.override.local/api/local/quota';
+      process.env.FQD_HOST_LABEL = 'env-override-host';
+      process.env.NODE_EXTRA_CA_CERTS = '/etc/passwd';
+      const envOverrideCfg = loadDriverConfig(testSysOpts);
+      assert.equal(envOverrideCfg.baseUrl, 'https://env.override.local');
+      assert.equal(envOverrideCfg.hostLabel, 'env-override-host');
+      assert.equal(envOverrideCfg.caCertPath, '', 'disallowed CA path rejected');
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
 
     console.log('✓ All linux_quota_reporter_tests passed!');
   } finally {

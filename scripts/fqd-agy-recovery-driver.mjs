@@ -54,7 +54,7 @@ function resolveSafePath(rawPath, allowedRoots) {
   }
 }
 
-function validateBaseUrl(rawUrl, fallback = 'http://127.0.0.1:4317') {
+function validateBaseUrl(rawUrl, fallback = 'http://127.0.0.1:8795') {
   const candidate = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : fallback;
   let parsed;
   try {
@@ -89,25 +89,69 @@ function extractPemCertificates(pemText) {
   return blocks && blocks.length > 0 ? blocks.join('\n') : undefined;
 }
 
-function loadDriverConfig() {
-  const rawCfgPath = process.env.FQD_CONFIG_PATH || join(homedir(), '.config', 'fqd-reporter.json');
-  const safeCfgPath = resolveSafePath(rawCfgPath, getAllowedConfigRoots());
-  let fileCfg = {};
-  if (safeCfgPath) {
+function parseEnvFile(filePath, out, allowedRoots) {
+  const safePath = resolveSafePath(filePath, allowedRoots);
+  if (!safePath) return;
+  try {
+    const lines = readFileSync(safePath, 'utf8').split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq).trim();
+      let v = line.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      if (k) out[k] = v;
+    }
+  } catch {}
+}
+
+function loadDriverConfig({
+  systemEnvPath = '/etc/fqd/reporter.env',
+  systemCaPath = '/etc/fqd/caddy-root.crt',
+} = {}) {
+  const home = homedir();
+  const configRoots = getAllowedConfigRoots();
+  const caRoots = getAllowedCaRoots();
+  const cfg = Object.create(null);
+
+  parseEnvFile(systemEnvPath, cfg, configRoots);
+  parseEnvFile(join(home, '.config', 'fqd', 'ingest.env'), cfg, configRoots);
+
+  const safeJsonPath = resolveSafePath(join(home, '.config', 'fqd', 'reporter.json'), configRoots);
+  if (safeJsonPath) {
     try {
-      const parsed = JSON.parse(readFileSync(safeCfgPath, 'utf8'));
+      const parsed = JSON.parse(readFileSync(safeJsonPath, 'utf8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        fileCfg = parsed;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v !== undefined && v !== null) cfg[k] = String(v);
+        }
       }
     } catch {}
   }
-  const rawCaPath = process.env.FQD_CA_CERT || (typeof fileCfg.caCertPath === 'string' ? fileCfg.caCertPath : '');
-  const safeCaPath = rawCaPath ? resolveSafePath(rawCaPath, getAllowedCaRoots()) : null;
+
+  for (const k of ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS']) {
+    if (process.env[k]) cfg[k] = process.env[k];
+  }
+
+  let rawUrl = (cfg.FQD_URL || 'http://127.0.0.1:8795').trim().replace(/\/+$/, '');
+  rawUrl = rawUrl.replace(/\/api\/local\/(quota|usage)$/i, '');
+
+  const rawCaPath = (cfg.FQD_CA_CERT || cfg.NODE_EXTRA_CA_CERTS || '').trim();
+  let safeCaPath = rawCaPath ? resolveSafePath(rawCaPath, caRoots) : null;
+  if (!safeCaPath && !rawCaPath) {
+    for (const candidate of [join(home, '.config', 'fqd', 'caddy-root.crt'), systemCaPath]) {
+      safeCaPath = resolveSafePath(candidate, caRoots);
+      if (safeCaPath) break;
+    }
+  }
+
   return {
-    baseUrl: validateBaseUrl(process.env.FQD_BASE_URL || (typeof fileCfg.baseUrl === 'string' ? fileCfg.baseUrl : '')),
-    hostLabel: validateHostLabel(
-      process.env.FQD_HOST_LABEL || (typeof fileCfg.hostLabel === 'string' ? fileCfg.hostLabel : '')
-    ),
+    baseUrl: validateBaseUrl(rawUrl, 'http://127.0.0.1:8795'),
+    hostLabel: validateHostLabel(cfg.FQD_HOST_LABEL || cfg.LINUX_HOST || ''),
     caCertPath: safeCaPath || '',
   };
 }
@@ -354,7 +398,7 @@ async function runRecoveryTick({
   return { probedUser: chosen.user, code };
 }
 
-export { invokeRecoverProbe, loadRecoveryState, readUserOauthMtimeMs, runRecoveryTick, saveRecoveryState };
+export { invokeRecoverProbe, loadDriverConfig, loadRecoveryState, readUserOauthMtimeMs, runRecoveryTick, saveRecoveryState };
 
 const isMainModule =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
