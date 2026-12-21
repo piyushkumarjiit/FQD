@@ -1,0 +1,10 @@
+[Unit]
+Description=Run one FQD recovery probe tick for Antigravity pool
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=agentic
+Group=agents
+TimeoutStartSec=240
+ExecStart=/usr/local/bin/node /usr/local/bin/fqd-agy-recovery-driver.mjs

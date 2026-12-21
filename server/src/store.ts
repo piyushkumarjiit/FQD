@@ -211,6 +211,19 @@ export class Store {
         body TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS account_incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        reason TEXT,
+        action_url TEXT,
+        cred_mtime_ms INTEGER,
+        started_at TEXT NOT NULL,
+        cleared_at TEXT,
+        cleared_reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_account_incidents_acct ON account_incidents(account_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_account_incidents_open ON account_incidents(account_id, cleared_at);
       CREATE TABLE IF NOT EXISTS alert_state (
         account_id TEXT PRIMARY KEY,
         armed20 INTEGER NOT NULL DEFAULT 1,
@@ -553,6 +566,142 @@ export class Store {
     this.db.prepare('DELETE FROM cpa_manual_holds WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM local_usage WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM usage_window_history WHERE account_id = ?').run(id);
+    this.db.prepare('DELETE FROM account_incidents WHERE account_id = ?').run(id);
+  }
+
+  openOrUpdateIncident(
+    accountId: string,
+    kind: string,
+    reason: string | null | undefined,
+    actionUrl: string | null | undefined,
+    credMtimeMs: number | null | undefined,
+    serverNowIso: string
+  ): void {
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 300) : null;
+    const cleanUrl = typeof actionUrl === 'string' && actionUrl.trim() ? actionUrl.trim() : null;
+    const cleanMtime = typeof credMtimeMs === 'number' && Number.isFinite(credMtimeMs) && credMtimeMs > 0
+      ? Math.trunc(credMtimeMs)
+      : null;
+
+    const open = this.db
+      .prepare('SELECT id, kind, reason, action_url, cred_mtime_ms FROM account_incidents WHERE account_id = ? AND cleared_at IS NULL ORDER BY id DESC LIMIT 1')
+      .get(accountId) as { id: number; kind: string; reason: string | null; action_url: string | null; cred_mtime_ms: number | null } | undefined;
+
+    if (!open) {
+      this.db
+        .prepare(
+          'INSERT INTO account_incidents (account_id, kind, reason, action_url, cred_mtime_ms, started_at, cleared_at, cleared_reason) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)'
+        )
+        .run(accountId, kind, cleanReason, cleanUrl, cleanMtime, serverNowIso);
+      return;
+    }
+
+    if (open.kind === kind) {
+      const nextReason = cleanReason ?? open.reason;
+      const nextUrl = cleanUrl ?? open.action_url;
+      const nextMtime = cleanMtime ?? open.cred_mtime_ms;
+      if (nextReason !== open.reason || nextUrl !== open.action_url || nextMtime !== open.cred_mtime_ms) {
+        this.db
+          .prepare('UPDATE account_incidents SET reason = ?, action_url = ?, cred_mtime_ms = ? WHERE id = ?')
+          .run(nextReason, nextUrl, nextMtime, open.id);
+      }
+      return;
+    }
+
+    this.db
+      .prepare('UPDATE account_incidents SET cleared_at = ?, cleared_reason = ? WHERE id = ?')
+      .run(serverNowIso, kind, open.id);
+    this.db
+      .prepare(
+        'INSERT INTO account_incidents (account_id, kind, reason, action_url, cred_mtime_ms, started_at, cleared_at, cleared_reason) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)'
+      )
+      .run(accountId, kind, cleanReason, cleanUrl, cleanMtime, serverNowIso);
+  }
+
+  clearOpenIncidents(accountId: string, clearedReason: string, serverNowIso: string): void {
+    this.db
+      .prepare('UPDATE account_incidents SET cleared_at = ?, cleared_reason = ? WHERE account_id = ? AND cleared_at IS NULL')
+      .run(serverNowIso, clearedReason, accountId);
+  }
+
+  getLastClosedIncident(accountId: string, kind: string): {
+    id: number;
+    accountId: string;
+    kind: string;
+    reason: string | null;
+    actionUrl: string | null;
+    credMtimeMs: number | null;
+    startedAt: string;
+    clearedAt: string | null;
+    clearedReason: string | null;
+  } | undefined {
+    const r = this.db
+      .prepare(
+        'SELECT id, account_id, kind, reason, action_url, cred_mtime_ms, started_at, cleared_at, cleared_reason FROM account_incidents WHERE account_id = ? AND kind = ? AND cleared_at IS NOT NULL ORDER BY cleared_at DESC, id DESC LIMIT 1'
+      )
+      .get(accountId, kind) as any;
+    if (!r) return undefined;
+    return {
+      id: Number(r.id),
+      accountId: String(r.account_id),
+      kind: String(r.kind),
+      reason: r.reason ?? null,
+      actionUrl: r.action_url ?? null,
+      credMtimeMs: r.cred_mtime_ms != null ? Number(r.cred_mtime_ms) : null,
+      startedAt: String(r.started_at),
+      clearedAt: r.cleared_at ?? null,
+      clearedReason: r.cleared_reason ?? null,
+    };
+  }
+
+  listIncidents(opts?: { accountId?: string; limit?: number; openOnly?: boolean }): Array<{
+    id: number;
+    accountId: string;
+    accountName: string | null;
+    provider: string | null;
+    kind: string;
+    reason: string | null;
+    actionUrl: string | null;
+    credMtimeMs: number | null;
+    startedAt: string;
+    clearedAt: string | null;
+    clearedReason: string | null;
+  }> {
+    const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? 50) || 50));
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts?.accountId) {
+      clauses.push('i.account_id = ?');
+      params.push(opts.accountId);
+    }
+    if (opts?.openOnly) {
+      clauses.push('i.cleared_at IS NULL');
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT i.id, i.account_id, a.name AS account_name, a.provider_type AS provider, i.kind, i.reason, i.action_url, i.cred_mtime_ms, i.started_at, i.cleared_at, i.cleared_reason
+         FROM account_incidents i
+         LEFT JOIN accounts a ON a.id = i.account_id
+         ${where}
+         ORDER BY i.started_at DESC, i.id DESC
+         LIMIT ?`
+      )
+      .all(...params) as any[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      accountId: String(r.account_id),
+      accountName: r.account_name ?? null,
+      provider: r.provider ?? null,
+      kind: String(r.kind),
+      reason: r.reason ?? null,
+      actionUrl: r.action_url ?? null,
+      credMtimeMs: r.cred_mtime_ms != null ? Number(r.cred_mtime_ms) : null,
+      startedAt: String(r.started_at),
+      clearedAt: r.cleared_at ?? null,
+      clearedReason: r.cleared_reason ?? null,
+    }));
   }
 
   private rowToCpaLink(r: any): CpaLink {

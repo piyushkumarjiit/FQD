@@ -16,6 +16,8 @@ import {
   type InvariantViolation,
   deriveRoutingEnforcement,
   accountStatus,
+  ACCOUNT_STATUS_BADGE,
+  ACCOUNT_STATUS_LABEL,
   isTosAccount,
   attentionGroupHeader,
 } from '../web/src/components/common/cpaUiUtils';
@@ -423,6 +425,29 @@ console.log('\nSuite 7: Account Status & Attention Group Header Separation');
   assertEquals(claudeTosHdr.title, 'TOS Restriction', 'Claude TOS header title is TOS Restriction');
   assert(!claudeTosHdr.subtitle.includes('Google 403'), 'Non-Google TOS subtitle does NOT say Google 403');
   assert(claudeTosHdr.subtitle.includes('Provider TOS notice'), 'Non-Google TOS subtitle says Provider TOS notice');
+  // 6. needs_verification -> 'Verify', badge-warn, 'Verification Required'
+  const verifyAcc: Account = {
+    ...baseAccount,
+    id: 'acc-verify',
+    providerType: 'antigravity',
+    lastStatus: 'needs_verification',
+    lastError: 'VALIDATION_REQUIRED',
+    latestSnapshot: {
+      accountId: 'acc-verify',
+      providerType: 'antigravity',
+      planName: 'Pro',
+      status: 'needs_verification',
+      errorMessage: 'VALIDATION_REQUIRED',
+      actionUrl: 'https://accounts.google.com/v3/signin/continue?plt=123',
+      fetchedAt: new Date().toISOString(),
+      buckets: [],
+    },
+  };
+  assertEquals(accountStatus(verifyAcc), 'needs_verification', 'needs_verification maps to needs_verification');
+  assertEquals(ACCOUNT_STATUS_LABEL.needs_verification, 'Verify', 'needs_verification label is Verify');
+  assertEquals(ACCOUNT_STATUS_BADGE.needs_verification, 'badge-warn', 'needs_verification badge is badge-warn');
+  const verifyHdr = attentionGroupHeader('needs_verification', [verifyAcc]);
+  assertEquals(verifyHdr.title, 'Verification Required', 'needs_verification header title is Verification Required');
 }
 
 console.log('\n======================================================');

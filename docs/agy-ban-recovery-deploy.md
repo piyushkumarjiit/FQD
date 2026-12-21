@@ -1,0 +1,49 @@
+# Antigravity Ban / Verification Recovery Deployment & Rollback
+
+## Strict Deploy Order
+
+**FQD server MUST be upgraded before installing the updated reporter, recovery driver, or pool callout.**
+
+1. **Upgrade & verify FQD server (`192.168.2.184`) first:**
+   - Pull merged `origin/main` (record the commit SHA), run `npm run build`, and restart the `fqd` service (`account_incidents` table and indexes auto-create via `CREATE TABLE IF NOT EXISTS`).
+   - Verify unknown-status guard (`POST /api/local/quota` with `status: "bogus"` returns `400`) and `needs_verification` round-trip using a dummy `linuxUser`, then delete the dummy account (`DELETE /api/accounts/<id>`).
+
+2. **Pre-create shared pacing lock files on the pool host (`192.168.2.162`):**
+   ```bash
+   sudo touch /var/lib/firstmate/agy-pool/live-query.lock /var/lib/firstmate/agy-pool/last-live-query
+   sudo chown agentic:agents /var/lib/firstmate/agy-pool/live-query.lock /var/lib/firstmate/agy-pool/last-live-query
+   sudo chmod 0660 /var/lib/firstmate/agy-pool/live-query.lock /var/lib/firstmate/agy-pool/last-live-query
+   ```
+
+3. **Install updated reporter and recovery driver from a clean checkout at the merged `origin/main` SHA:**
+   ```bash
+   sudo install -m 0755 <checkout>/scripts/linux-quota-reporter.mjs /usr/local/bin/fqd-quota-reporter.mjs
+   sudo install -m 0755 <checkout>/scripts/fqd-agy-recovery-driver.mjs /usr/local/bin/fqd-agy-recovery-driver.mjs
+   ```
+
+4. **Deploy Firstmate pool callout & lock changes:**
+   - Keep `FM_AGY_FQD_MAX_AGE=0` unless the `load_fqd_snapshot` jq exemption for `.status != "ok"` is deployed.
+
+5. **Install & enable systemd recovery timer on `192.168.2.162`:**
+   ```bash
+   sudo install -m 0644 <checkout>/deploy/fqd-agy-recovery.service /etc/systemd/system/
+   sudo install -m 0644 <checkout>/deploy/fqd-agy-recovery.timer /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now fqd-agy-recovery.timer
+   ```
+
+## Rollback Procedure
+
+Before downgrading FQD to a version that does not know `needs_verification`:
+
+1. Stop and disable `fqd-agy-recovery.timer` on the pool host:
+   ```bash
+   sudo systemctl disable --now fqd-agy-recovery.timer
+   ```
+2. Convert all `needs_verification` accounts to `quarantined` so an older `evaluateAccountOperational()` never treats them as operational:
+   ```sql
+   UPDATE accounts
+   SET last_status = 'quarantined',
+       latest_snapshot = json_set(latest_snapshot, '$.status', 'quarantined')
+   WHERE last_status = 'needs_verification';
+   ```
+   (Alternatively, push `status: 'quarantined'` via `POST /api/local/quota` for each affected user.)

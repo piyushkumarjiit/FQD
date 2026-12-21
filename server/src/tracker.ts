@@ -484,10 +484,15 @@ export class Tracker {
     name?: string;
     snapshot: UsageSnapshot;
     activeAt?: string;
+    recoveryProbe?: boolean;
+    source?: string;
+    credMtimeMs?: number;
   }): Promise<ServerAccount> {
+    const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
     const accountId = `local:${input.linuxHost}:${input.linuxUser}:${input.providerType}`;
     const existing = this.store.getAccount(accountId);
     const nowIso = input.activeAt || new Date().toISOString();
+    const serverNowIso = new Date().toISOString();
     const isLoggedOut = input.snapshot.status === 'not_configured';
     const emailChanged = Boolean(
       existing?.email && input.email && existing.email.toLowerCase() !== input.email.toLowerCase()
@@ -498,11 +503,47 @@ export class Tracker {
       providerType: input.providerType,
       fetchedAt: input.snapshot.fetchedAt || nowIso,
     };
-    const mergedSnapshot =
-      isLoggedOut || emailChanged
-        ? snapshot
-        : mergeWithPrevious(snapshot, existing?.latestSnapshot);
-    const previousStatus = isLoggedOut || emailChanged ? 'idle' : (existing?.lastStatus ?? 'idle');
+
+    const stickyBlocked =
+      !isLoggedOut &&
+      !emailChanged &&
+      Boolean(existing?.lastStatus && BLOCK_STATUSES.has(existing.lastStatus)) &&
+      !BLOCK_STATUSES.has(snapshot.status) &&
+      input.recoveryProbe !== true;
+
+    let mergedSnapshot: UsageSnapshot;
+    let previousStatus: string;
+    if (stickyBlocked && existing) {
+      console.log(
+        `[tracker] ignoring non-block status ${snapshot.status} for blocked account ${accountId} (currently ${existing.lastStatus})`
+      );
+      const prevSnap = existing.latestSnapshot;
+      if (snapshot.status === 'ok' && snapshot.buckets.length > 0 && prevSnap) {
+        mergedSnapshot = {
+          ...prevSnap,
+          buckets: snapshot.buckets,
+          ...(snapshot.availableModels?.length ? { availableModels: snapshot.availableModels } : {}),
+          status: prevSnap.status,
+          errorMessage: prevSnap.errorMessage,
+          actionUrl: prevSnap.actionUrl,
+          isStale: true,
+        };
+      } else {
+        mergedSnapshot = prevSnap ?? {
+          ...snapshot,
+          status: existing.lastStatus as any,
+          errorMessage: existing.lastError,
+        };
+      }
+      previousStatus = existing.lastStatus;
+    } else {
+      mergedSnapshot =
+        isLoggedOut || emailChanged
+          ? snapshot
+          : mergeWithPrevious(snapshot, existing?.latestSnapshot);
+      previousStatus = isLoggedOut || emailChanged ? 'idle' : (existing?.lastStatus ?? 'idle');
+    }
+
     if (isLoggedOut || emailChanged) {
       this.store.setAlertState(accountId, { armed20: true, armed10: true, armed0: true });
     }
@@ -544,11 +585,25 @@ export class Tracker {
       email: nextEmail,
       plan: nextPlan,
     });
-    if (mergedSnapshot.status === 'ok' && !mergedSnapshot.isStale) {
-      this.recordHistory(accountId, mergedSnapshot);
-    }
-    if (account.isActive) {
-      await this.checkAlerts(account, mergedSnapshot, previousStatus);
+    if (!stickyBlocked) {
+      if (BLOCK_STATUSES.has(mergedSnapshot.status)) {
+        this.store.openOrUpdateIncident(
+          accountId,
+          mergedSnapshot.status,
+          mergedSnapshot.errorMessage,
+          mergedSnapshot.actionUrl,
+          input.credMtimeMs,
+          serverNowIso
+        );
+      } else if (existing?.lastStatus && BLOCK_STATUSES.has(existing.lastStatus)) {
+        this.store.clearOpenIncidents(accountId, mergedSnapshot.status, serverNowIso);
+      }
+      if (mergedSnapshot.status === 'ok' && !mergedSnapshot.isStale) {
+        this.recordHistory(accountId, mergedSnapshot);
+      }
+      if (account.isActive) {
+        await this.checkAlerts(account, mergedSnapshot, previousStatus);
+      }
     }
 
     for (const cb of this.onSyncedCallbacks) {
@@ -578,6 +633,33 @@ export class Tracker {
     if (snapshot.status === 'quarantined') {
       if (previousStatus !== 'quarantined') {
         await this.alert(account, 'reauth', 'Account quarantined', `${account.name}: terminal error (${snapshot.errorMessage || 'quarantined'}), polling halted.`);
+      }
+      return;
+    }
+    if (snapshot.status === 'needs_verification') {
+      if (previousStatus !== 'needs_verification') {
+        const lastClosed = this.store.getLastClosedIncident(account.id, 'needs_verification');
+        const within24h = Boolean(
+          lastClosed?.clearedAt && Date.now() - Date.parse(lastClosed.clearedAt) < 24 * 60 * 60 * 1000
+        );
+        const hostAndPath = (raw: string | null | undefined): string => {
+          if (!raw) return '';
+          try {
+            const u = new URL(raw);
+            return `${u.hostname.toLowerCase()}${u.pathname}`;
+          } catch {
+            return '';
+          }
+        };
+        const sameChallengeUrl = hostAndPath(lastClosed?.actionUrl) === hostAndPath(snapshot.actionUrl);
+        if (!(within24h && sameChallengeUrl)) {
+          await this.alert(
+            account,
+            'reauth',
+            'Account verification required',
+            `${account.name}: verification required (${snapshot.errorMessage || 'needs_verification'}).`
+          );
+        }
       }
       return;
     }

@@ -75,15 +75,30 @@ export function mergeWithPrevious(
   fresh: UsageSnapshot,
   previous: UsageSnapshot | undefined
 ): UsageSnapshot {
-  if (fresh.status === 'ok' || fresh.status === 'not_configured') return fresh;
-  if (!previous || !previous.buckets.length) return fresh;
-  return {
+  if (fresh.status === 'ok' || fresh.status === 'not_configured') {
+    const { actionUrl: _drop, ...rest } = fresh;
+    return rest;
+  }
+  if (!previous || !previous.buckets.length) {
+    if (fresh.status === 'rate_limited') {
+      const { actionUrl: _drop, ...rest } = fresh;
+      return rest;
+    }
+    return fresh;
+  }
+  const merged: UsageSnapshot = {
     ...previous,
     status: fresh.status,
     errorMessage: fresh.errorMessage,
     fetchedAt: previous.fetchedAt,
     isStale: true,
   };
+  if (fresh.status === 'rate_limited') {
+    delete merged.actionUrl;
+  } else if (fresh.actionUrl !== undefined) {
+    merged.actionUrl = fresh.actionUrl;
+  }
+  return merged;
 }
 
 /** The window that runs out first is the one that actually limits the account. */

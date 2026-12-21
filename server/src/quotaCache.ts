@@ -38,6 +38,7 @@ export interface QuotaContext {
     blockedReason?: string | null;
   };
   getHistory?: (accountId: string) => StatPoint[];
+  openIncidents?: Array<{ accountId: string; credMtimeMs: number | null }>;
 }
 
 export interface QuotaQuery {
@@ -108,6 +109,8 @@ export interface QuotaAccountItem {
   plan: string;
   status: string;
   error: string | null;
+  actionUrl?: string | null;
+  incidentCredMtimeMs?: number | null;
   fetchedAt: string | null;
   ageSeconds: number;
   stale: boolean;
@@ -192,15 +195,17 @@ export function computeLocalAdvisory(
   if (st === 'not_configured' || st === 'logged_out' || st === 'error' || st === 'idle') {
     return { guidance: 'normal', guidanceReason: null };
   }
-  if (!projected.isActive || st === 'paused' || st === 'quarantined' || st === 'reauth_required' || st === 'rate_limited') {
+  if (!projected.isActive || st === 'paused' || st === 'quarantined' || st === 'reauth_required' || st === 'needs_verification' || st === 'rate_limited') {
     const reason =
       !projected.isActive || st === 'paused'
         ? 'Account paused in FQD'
         : st === 'quarantined'
           ? 'Account quarantined'
-          : st === 'reauth_required'
-            ? 'Re-authentication required'
-            : 'Rate limited';
+          : st === 'needs_verification'
+            ? 'Account verification required'
+            : st === 'reauth_required'
+              ? 'Re-authentication required'
+              : 'Rate limited';
     return { guidance: 'cooldown', guidanceReason: reason };
   }
 
@@ -549,6 +554,7 @@ export function buildQuotaView(
     const cooldown = routingPlan ? routingPlan.cooldown : (routingState?.cooldown ?? false);
     const reason = routingPlan ? routingPlan.reason : (routingState?.reason ?? (cooldown ? 'exhausted' : 'headroom'));
 
+    const openIncident = ctx?.openIncidents?.find((inc) => inc.accountId === acc.id);
     const baseItem: QuotaAccountItem = {
       id: acc.id,
       name: acc.name,
@@ -571,6 +577,8 @@ export function buildQuotaView(
       plan: acc.plan || snapshot?.planName || '',
       status,
       error,
+      actionUrl: projectedSnapshot?.actionUrl ?? null,
+      incidentCredMtimeMs: openIncident?.credMtimeMs ?? null,
       fetchedAt,
       ageSeconds,
       stale,
@@ -689,6 +697,9 @@ export function evaluateAccountOperational(
   if (account.isActive === false || account.status === 'paused') {
     return { operational: false, nonOperationalReason: 'paused' };
   }
+  if (account.status === 'needs_verification') {
+    return { operational: false, nonOperationalReason: 'needs_verification' };
+  }
   if (account.status === 'reauth_required') {
     return { operational: false, nonOperationalReason: 'reauth_required' };
   }
@@ -761,7 +772,7 @@ export function buildProviderSummaries(
     let oldestFetchedMs: number | null = null;
     let maxAgeSeconds: number | null = null;
 
-    const attentionReasons = new Set(['exhausted', 'rate_limited', 'tos', 'quarantined', 'reauth_required']);
+    const attentionReasons = new Set(['exhausted', 'rate_limited', 'tos', 'quarantined', 'needs_verification', 'reauth_required']);
     const bucketAgg = new Map<
       string,
       {

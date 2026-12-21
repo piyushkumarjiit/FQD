@@ -27,11 +27,12 @@ const STATUS_ORDER: Record<AccountStatus, number> = {
   exhausted: 0,
   tos: 1,
   quarantined: 2,
-  reauth: 3,
-  paused: 4,
-  cooldown: 5,
-  logged_out: 6,
-  healthy: 7,
+  needs_verification: 3,
+  reauth: 4,
+  paused: 5,
+  cooldown: 6,
+  logged_out: 7,
+  healthy: 8,
 };
 const SORT_LABEL: Record<string, string> = {
   name: 'account',
@@ -61,6 +62,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
       ? status(a) === 'exhausted' ||
         status(a) === 'tos' ||
         status(a) === 'quarantined' ||
+        status(a) === 'needs_verification' ||
         status(a) === 'reauth'
       : status(a) === f);
   const matchSource = (a: Account, s: SourceFilter) =>
@@ -135,6 +137,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
           {statusButton('cooldown', 'Cooldown')}
           {statusButton('tos', 'TOS', 'btn-tos')}
           {counts('quarantined') > 0 && statusButton('quarantined', 'Quarantined', 'btn-tos')}
+          {counts('needs_verification') > 0 && statusButton('needs_verification', 'Verify')}
           {counts('reauth') > 0 && statusButton('reauth', 'Reauth')}
         </div>
         <select className="sel" aria-label="Provider" value={prov} onChange={(e) => setParams({ provider: e.target.value || null })}>

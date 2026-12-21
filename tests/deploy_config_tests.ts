@@ -198,5 +198,19 @@ if (!hasDocker) {
   }
 }
 
+// Recovery timer and service units (M3, m-d)
+const recoveryTimer = readFileSync(join(root, 'deploy/fqd-agy-recovery.timer'), 'utf8');
+assert(recoveryTimer.includes('OnBootSec='), 'fqd-agy-recovery.timer has OnBootSec=');
+assert(recoveryTimer.includes('OnUnitActiveSec='), 'fqd-agy-recovery.timer has OnUnitActiveSec=');
+assert(!recoveryTimer.includes('Persistent='), 'fqd-agy-recovery.timer has no Persistent=');
+
+const recoveryService = readFileSync(join(root, 'deploy/fqd-agy-recovery.service'), 'utf8');
+const timeoutMatch = recoveryService.match(/TimeoutStartSec=(\d+)/);
+assert(Boolean(timeoutMatch && Number(timeoutMatch[1]) >= 240), 'fqd-agy-recovery.service TimeoutStartSec >= 240');
+assert(
+  recoveryService.includes('ExecStart=/usr/local/bin/node /usr/local/bin/fqd-agy-recovery-driver.mjs'),
+  'fqd-agy-recovery.service uses /usr/local/bin/node'
+);
+
 console.log(`\n${total - failed}/${total} passed`);
 if (failed > 0) process.exit(1);

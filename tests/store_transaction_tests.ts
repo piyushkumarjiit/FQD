@@ -63,6 +63,7 @@ function createTempDir(): string {
 }
 
 function runTests() {
+
   console.log('\n========================================');
   console.log('  STORE TRANSACTION ROLLBACK TESTS      ');
   console.log('========================================');
@@ -175,6 +176,69 @@ function runTests() {
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Test: account_incidents lifecycle & deleteAccount cleanup (M7)
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'fqd-inc-store-'));
+    try {
+      const s = new Store(dir, 'test.db', APP_SECRET);
+      s.upsertAccount({
+        id: 'local:h:u1:antigravity',
+        name: 'u1@h',
+        providerType: 'antigravity',
+        plan: 'Pro',
+        orderIndex: 0,
+        isActive: true,
+        readOnly: true,
+        linuxUser: 'u1',
+        linuxHost: 'h',
+        lastStatus: 'needs_verification',
+        createdAt: '2026-12-21T00:00:00.000Z',
+      });
+      s.openOrUpdateIncident(
+        'local:h:u1:antigravity',
+        'needs_verification',
+        'Verify account',
+        'https://accounts.google.com/v3/signin/continue',
+        null,
+        '2026-12-21T00:00:00.000Z'
+      );
+      s.openOrUpdateIncident(
+        'local:h:u1:antigravity',
+        'needs_verification',
+        'Verify account updated',
+        null,
+        null,
+        '2026-12-21T00:01:00.000Z'
+      );
+      const openList = s.listIncidents({ accountId: 'local:h:u1:antigravity', openOnly: true });
+      assert(openList.length === 1, 'dedupes same-kind open incident');
+      assert(openList[0].startedAt === '2026-12-21T00:00:00.000Z', 'preserves original startedAt');
+      assert(openList[0].actionUrl === 'https://accounts.google.com/v3/signin/continue', 'preserves actionUrl');
+
+      s.openOrUpdateIncident(
+        'local:h:u1:antigravity',
+        'quarantined',
+        'TOS_VIOLATION',
+        null,
+        null,
+        '2026-12-21T00:02:00.000Z'
+      );
+      const allList = s.listIncidents({ accountId: 'local:h:u1:antigravity' });
+      assert(allList.length === 2, 'escalating kind closes old incident and opens new one');
+      const closedPrev = s.getLastClosedIncident('local:h:u1:antigravity', 'needs_verification');
+      assert(closedPrev?.clearedReason === 'quarantined', 'closed incident records new kind as clearedReason');
+
+      s.clearOpenIncidents('local:h:u1:antigravity', 'ok', '2026-12-21T00:05:00.000Z');
+      assert(s.listIncidents({ accountId: 'local:h:u1:antigravity', openOnly: true }).length === 0, 'clearOpenIncidents closes open row');
+
+      s.deleteAccount('local:h:u1:antigravity');
+      assert(s.listIncidents({ accountId: 'local:h:u1:antigravity' }).length === 0, 'deleteAccount cleans up account_incidents');
+      s.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   console.log('\n========================================');

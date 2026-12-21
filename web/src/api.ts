@@ -271,6 +271,22 @@ export const api = {
   },
   usageAllowances: () => call<AllowancesReport>('/api/usage/allowances'),
   accountUsage: (id: string) => call<AccountUsageDetail>(`/api/accounts/${encodeURIComponent(id)}/usage`),
+  incidents: (accountId: string, limit = 10) =>
+    call<{
+      incidents: Array<{
+        id: number;
+        accountId: string;
+        accountName: string | null;
+        provider: string | null;
+        kind: string;
+        reason: string | null;
+        actionUrl: string | null;
+        credMtimeMs: number | null;
+        startedAt: string;
+        clearedAt: string | null;
+        clearedReason: string | null;
+      }>;
+    }>(`/api/incidents?accountId=${encodeURIComponent(accountId)}&limit=${encodeURIComponent(String(limit))}`),
   cpaStatus: () => call<{ enabled: boolean; lastDiscoveryAt: number | string | null; lastDiscoveryOk: boolean; routingMode?: string }>('/api/cpa/status'),
   cpaPolicy: () =>
     call<{

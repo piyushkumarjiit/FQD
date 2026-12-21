@@ -7,6 +7,7 @@ import {
   type QuotaBucket,
   type QuotaWindowType,
   RECIPE_PROVIDERS,
+  sanitizeActionUrl,
 } from '../../src/models/types';
 import { makeBucket } from '../../src/services/providers/common';
 import { agyFamily } from '../../src/services/providers/antigravityQuota';
@@ -494,6 +495,7 @@ async function handleApi(
           holdExpiresAt: null as string | null,
           status: 'not_configured',
           reason: null as string | null,
+          actionUrl: null as string | null,
           resetsAt: null as string | null,
           guidance: 'normal' as const,
           guidanceReason: null as string | null,
@@ -535,6 +537,7 @@ async function handleApi(
         holdExpiresAt,
         status,
         reason,
+        actionUrl: proj.snapshot?.actionUrl ?? null,
         resetsAt,
         guidance: adv.guidance,
         guidanceReason: adv.guidanceReason,
@@ -630,14 +633,28 @@ async function handleApi(
       availableModels.push({ id, displayName, family, remainingPct, resetsAt });
     }
 
-    const rawStatus = typeof body.status === 'string' ? body.status : 'ok';
-    const allowedStatuses = new Set(['ok', 'reauth_required', 'rate_limited', 'error', 'not_configured', 'logged_out', 'quarantined']);
-    const mappedStatus =
-      rawStatus === 'logged_out'
-        ? 'not_configured'
-        : allowedStatuses.has(rawStatus)
-          ? rawStatus
-          : 'ok';
+    const rawStatus = typeof body.status === 'string' ? body.status.trim() : '';
+    const allowedStatuses = new Set([
+      'ok',
+      'reauth_required',
+      'needs_verification',
+      'rate_limited',
+      'error',
+      'not_configured',
+      'logged_out',
+      'quarantined',
+    ]);
+    if (rawStatus !== '' && !allowedStatuses.has(rawStatus)) {
+      return send(res, 400, { error: 'Unsupported status' });
+    }
+    const mappedStatus = rawStatus === '' ? 'ok' : rawStatus === 'logged_out' ? 'not_configured' : rawStatus;
+    const actionUrl = sanitizeActionUrl(body.actionUrl);
+    const recoveryProbe = body.recoveryProbe === true;
+    const source = typeof body.source === 'string' ? body.source.trim().slice(0, 64) : undefined;
+    const credMtimeMs =
+      typeof body.credMtimeMs === 'number' && Number.isFinite(body.credMtimeMs) && body.credMtimeMs > 0
+        ? Math.trunc(body.credMtimeMs)
+        : undefined;
     const email = emailFromBody;
     const plan = typeof body.plan === 'string' ? body.plan.trim().slice(0, 80) : '';
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : undefined;
@@ -662,12 +679,16 @@ async function handleApi(
       plan,
       name,
       activeAt,
+      recoveryProbe,
+      source,
+      credMtimeMs,
       snapshot: {
         accountId,
         providerType,
         planName: plan,
         status: mappedStatus as any,
         errorMessage,
+        ...(actionUrl ? { actionUrl } : {}),
         fetchedAt: activeAt,
         buckets,
         ...(availableModels.length > 0 ? { availableModels } : {}),
@@ -790,7 +811,7 @@ async function handleApi(
     const { q, error } = parseQuotaQuery();
     if (error || !q) return send(res, 400, { error: error || 'Invalid query' });
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
     const { view, etag } = cache.get(q);
 
     const clientETag = req.headers['if-none-match'];
@@ -816,7 +837,7 @@ async function handleApi(
       return send(res, 400, { error: 'minRemainingPct is not supported on /api/quota/providers.' });
     }
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
     const { view, etag } = cache.get(q);
 
     const clientETag = req.headers['if-none-match'];
@@ -854,7 +875,7 @@ async function handleApi(
       limit = parsed;
     }
 
-    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts());
+    const cache = quotaCache ?? new QuotaCache(() => store.listAccounts(), () => ({ openIncidents: store.listIncidents({ openOnly: true }) }));
     const { view } = cache.getView();
     const { recommended, candidates } = recommendQuotaAccount(view, q);
     const topCandidates = candidates.slice(0, limit).map(attachTargetMeta);
@@ -2305,6 +2326,15 @@ async function handleApi(
   }
 
   if (path === '/api/alerts' && method === 'GET') return send(res, 200, { alerts: store.alerts(100) });
+  if (path === '/api/incidents' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: true });
+    if (!ok) return;
+    const accountId = url.searchParams.get('accountId')?.trim() || undefined;
+    const rawLimit = url.searchParams.get('limit');
+    const limit = rawLimit !== null ? Math.max(1, Math.min(200, Number(rawLimit) || 50)) : 50;
+    const openOnly = url.searchParams.get('openOnly') === 'true';
+    return send(res, 200, { incidents: store.listIncidents({ accountId, limit, openOnly }) });
+  }
   if (path === '/api/telegram/test' && method === 'POST') {
     const result = await sendTelegram('FQD test message', 'Telegram alerts are configured correctly.');
     return send(res, result.ok ? 200 : 400, result.ok ? { ok: true } : { error: result.error });

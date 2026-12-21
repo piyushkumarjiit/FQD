@@ -928,6 +928,45 @@ async function runTests() {
 
       // Passive read invariant: 0 tracker.refresh calls
       assertEquals(refreshCalls, 0, 'Zero tracker.refresh calls during GET /api/quota and /api/quota/providers');
+
+      // needs_verification: operational=false, nonOperationalReason='needs_verification', accountsAttention incremented
+      store.upsertAccount({
+        id: 'local:box:verifyuser:antigravity',
+        name: 'verifyuser@box',
+        providerType: 'antigravity',
+        plan: 'Pro',
+        orderIndex: 99,
+        isActive: true,
+        readOnly: true,
+        linuxUser: 'verifyuser',
+        linuxHost: 'box',
+        lastStatus: 'needs_verification',
+        lastError: 'VALIDATION_REQUIRED',
+        lastSyncAt: new Date(now).toISOString(),
+        lastActiveAt: new Date(now).toISOString(),
+        createdAt: new Date(now).toISOString(),
+        latestSnapshot: {
+          accountId: 'local:box:verifyuser:antigravity',
+          providerType: 'antigravity',
+          planName: 'Pro',
+          status: 'needs_verification',
+          errorMessage: 'VALIDATION_REQUIRED',
+          actionUrl: 'https://accounts.google.com/v3/signin/continue?plt=abc',
+          fetchedAt: new Date(now).toISOString(),
+          buckets: [],
+        },
+      });
+      quotaCache.invalidateImmediate();
+      const rVerifyQuota = await fetch(`${base}/api/quota?provider=antigravity&linuxUser=verifyuser`, { headers: authHeaders });
+      const dVerifyQuota = (await rVerifyQuota.json()) as any;
+      assertEquals(dVerifyQuota.accounts.length, 1, 'verifyuser returned by /api/quota');
+      assertEquals(dVerifyQuota.accounts[0].operational, false, 'needs_verification account is operational=false');
+      assertEquals(dVerifyQuota.accounts[0].nonOperationalReason, 'needs_verification', 'nonOperationalReason is needs_verification');
+      assertEquals(dVerifyQuota.accounts[0].actionUrl, 'https://accounts.google.com/v3/signin/continue?plt=abc', 'actionUrl returned in /api/quota');
+
+      const rVerifyProv = await fetch(`${base}/api/quota/providers?provider=antigravity&linuxUser=verifyuser`, { headers: authHeaders });
+      const dVerifyProv = (await rVerifyProv.json()) as any;
+      assertEquals(dVerifyProv.providers[0].accountsAttention, 1, 'needs_verification increments accountsAttention');
     } finally {
       server.close();
       store.close();
