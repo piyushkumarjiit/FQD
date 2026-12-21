@@ -34,7 +34,15 @@ export type QuotaWindowType = 'session_5h' | 'weekly_7d' | 'monthly_30d' | 'slid
 
 export type LimitSeverity = 'normal' | 'warning' | 'critical' | 'exhausted' | 'unavailable';
 
-export type SyncStatus = 'ok' | 'error' | 'reauth_required' | 'rate_limited' | 'not_configured' | 'quarantined' | 'paused';
+export type SyncStatus =
+  | 'ok'
+  | 'error'
+  | 'reauth_required'
+  | 'needs_verification'
+  | 'rate_limited'
+  | 'not_configured'
+  | 'quarantined'
+  | 'paused';
 
 export interface QuotaBucket {
   id: string;
@@ -83,8 +91,31 @@ export interface UsageSnapshot {
   subscription?: SubscriptionInfo;
   /** Identity of the logged-in account (used to keep accounts apart). */
   email?: string;
+  /** Allowlisted HTTPS verify/appeal URL when status is a block status. */
+  actionUrl?: string | null;
   /** True when the numbers come from the previous successful sync (temporary failure). */
   isStale?: boolean;
+}
+
+const ALLOWED_ACTION_URL_HOSTS = new Set(['accounts.google.com', 'support.google.com', 'goo.gle']);
+
+/** Validates and normalizes an external verify/appeal URL to an allowlisted HTTPS Google host. */
+export function sanitizeActionUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  if (/[\x00-\x1F\x7F]/.test(trimmed)) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:') return undefined;
+    const host = u.hostname.toLowerCase();
+    if (!ALLOWED_ACTION_URL_HOSTS.has(host) && !host.endsWith('.google.com')) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface AccountEntity {

@@ -9,6 +9,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  accessSync,
   appendFileSync,
   closeSync,
   constants as fsConstants,
@@ -29,8 +30,8 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { homedir, hostname, userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import * as tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
@@ -43,7 +44,60 @@ const LOCAL_DEBOUNCE_SEC = Number(process.env.FQD_LOCAL_DEBOUNCE_SEC ?? 60);
 const PAUSED_CHECK_TTL_MS = 15 * 60 * 1000;
 const PROFILE_TTL_MS = 12 * 3600 * 1000;
 const AGY_BIN = 'agy';
-const FM_AGY_STATE_DIR = process.env.FM_AGY_STATE_DIR || '/tmp/fm-agy-pool';
+const DEFAULT_POOL_STATE_DIR = '/var/lib/firstmate/agy-pool';
+const FALLBACK_POOL_STATE_DIR = '/tmp/fm-agy-pool';
+const POOL_CONF_PATH = '/etc/firstmate/gpro-pool.conf';
+const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
+let loggedStateDirFallback = false;
+
+function validatePoolStateDir(rawDir) {
+  if (typeof rawDir !== 'string') {
+    throw Object.assign(new Error('Invalid agy stateDir'), { code: 'EINVAL' });
+  }
+  const trimmed = rawDir.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw Object.assign(new Error(`Invalid agy stateDir: ${rawDir}`), { code: 'EINVAL' });
+  }
+  const resolved = resolve(trimmed);
+  const allowedRoots = [DEFAULT_POOL_STATE_DIR, FALLBACK_POOL_STATE_DIR, resolve(tmpdir()), '/var/lib/firstmate'];
+  for (const root of allowedRoots) {
+    const base = resolve(root);
+    if (resolved === base) return base;
+    if (resolved.startsWith(`${base}${sep}`)) return resolved;
+  }
+  throw Object.assign(new Error(`agy stateDir outside allowed roots: ${resolved}`), { code: 'EACCES' });
+}
+
+// Resolve a single entry inside an already validated directory and refuse anything that escapes it.
+function safeJoin(baseDir, name) {
+  const base = resolve(baseDir);
+  const target = resolve(base, name);
+  if (!target.startsWith(`${base}${sep}`)) {
+    throw Object.assign(new Error(`Path escapes ${base}: ${name}`), { code: 'EACCES' });
+  }
+  return target;
+}
+
+function openPoolEntry(dir, name, flags) {
+  return openSync(safeJoin(dir, name), flags, 0o600);
+}
+
+function resolveAgyStateDir() {
+  if (process.env.FM_AGY_STATE_DIR) return validatePoolStateDir(process.env.FM_AGY_STATE_DIR);
+  const lockFile = join(DEFAULT_POOL_STATE_DIR, 'live-query.lock');
+  const lastFile = join(DEFAULT_POOL_STATE_DIR, 'last-live-query');
+  try {
+    accessSync(lockFile, fsConstants.W_OK);
+    accessSync(lastFile, fsConstants.W_OK);
+    return DEFAULT_POOL_STATE_DIR;
+  } catch {
+    if (!loggedStateDirFallback) {
+      loggedStateDirFallback = true;
+      logError(`antigravity: ${DEFAULT_POOL_STATE_DIR} lock files not writable; falling back to ${FALLBACK_POOL_STATE_DIR}`);
+    }
+    return FALLBACK_POOL_STATE_DIR;
+  }
+}
 const AGY_LIVE_TIMEOUT_MS =
   Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) ||
   (Number(process.env.FM_AGY_LIVE_TIMEOUT) > 0 ? Number(process.env.FM_AGY_LIVE_TIMEOUT) * 1000 : 30_000);
@@ -270,25 +324,38 @@ function acquireLock(provider) {
 // another user's file. A new file is created exclusively with an owner-only mode and only then
 // widened through its own descriptor, so no path is ever re-resolved after creation.
 function openSharedPoolFile(filePath, accessMode) {
+  const resolvedFile = resolve(filePath);
+  const safeDir = validatePoolStateDir(dirname(resolvedFile));
+  const name = basename(resolvedFile);
   const flags = accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
   let fd;
   try {
-    fd = openSync(filePath, flags, 0o600);
+    fd = openPoolEntry(safeDir, name, flags);
   } catch (err) {
     if (!err || err.code !== 'ENOENT') throw err;
     try {
-      fd = openSync(filePath, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+      fd = openPoolEntry(safeDir, name, flags | fsConstants.O_CREAT | fsConstants.O_EXCL);
     } catch (createErr) {
       if (!createErr || createErr.code !== 'EEXIST') throw createErr;
-      fd = openSync(filePath, flags, 0o600);
+      fd = openPoolEntry(safeDir, name, flags);
     }
   }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
-      throw Object.assign(new Error(`${filePath} is not a regular file`), { code: 'EFTYPE' });
+      throw Object.assign(new Error(`${join(safeDir, name)} is not a regular file`), { code: 'EFTYPE' });
     }
-    if (typeof process.getuid === 'function' && st.uid === process.getuid() && (st.mode & 0o777) !== 0o666) {
+    let isWorldWritableDir = false;
+    try {
+      const dirSt = lstatSync(safeDir);
+      isWorldWritableDir = (dirSt.mode & 0o002) !== 0;
+    } catch {}
+    if (
+      isWorldWritableDir &&
+      typeof process.getuid === 'function' &&
+      st.uid === process.getuid() &&
+      (st.mode & 0o777) !== 0o666
+    ) {
       fchmodSync(fd, 0o666);
     }
     return fd;
@@ -327,7 +394,12 @@ function markLocalFailure(err) {
 }
 
 async function withAgyLiveLock(linuxUser, fn, opts = {}) {
-  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  let stateDir;
+  try {
+    stateDir = validatePoolStateDir(opts.stateDir || resolveAgyStateDir());
+  } catch (err) {
+    throw markLocalFailure(err);
+  }
   const pacingSec = opts.pacingSec ?? AGY_PACING_SEC;
   const waitSec = opts.waitSec ?? AGY_LOCK_WAIT_SEC;
   const nowSecFn = opts.nowSecFn || (() => Math.floor(Date.now() / 1000));
@@ -564,21 +636,27 @@ function identityHash(email, refreshToken) {
     .slice(0, 16);
 }
 
-function recordUpstreamError(state, status, bodyText, retryAfterHeader, credMtimeMs, idKey) {
+function recordUpstreamError(state, status, bodyText, retryAfterHeader, credMtimeMs, idKey, classifiedStatus, actionUrl) {
   const errs = (state.consecutiveErrors || 0) + 1;
   state.consecutiveErrors = errs;
-  if (status === 403 && isTerminalQuarantineText(bodyText)) {
+  if (classifiedStatus === 'needs_verification') {
+    state.needsVerificationSince = state.needsVerificationSince || Date.now();
+    state.lastActionUrl = actionUrl || state.lastActionUrl || null;
+    state.backoffUntil = 0;
+    return 'needs_verification';
+  }
+  if (classifiedStatus === 'quarantined' || (status === 403 && isTerminalQuarantineText(bodyText))) {
     state.quarantinedIdKey = idKey || 'unknown';
     state.haltedCredMtimeMs = credMtimeMs || Date.now();
     state.backoffUntil = 0; // Identity-locked quarantine; no 6h lockout after FQD Resume/identity change
     return 'quarantined';
   }
-  if (status === 401 || status === 403 || isInvalidGrantText(bodyText)) {
+  if (classifiedStatus === 'reauth_required' || status === 401 || status === 403 || isInvalidGrantText(bodyText)) {
     state.haltedCredMtimeMs = credMtimeMs || Date.now();
     state.backoffUntil = 0; // Recover immediately on re-login (mtime change)
     return 'reauth_required';
   }
-  if (status === 429) {
+  if (classifiedStatus === 'rate_limited' || status === 429) {
     const raMs = parseRetryAfterMs(retryAfterHeader);
     const baseMs = raMs > 0 ? raMs : 900_000;
     state.backoffUntil = Date.now() + Math.min(2 * 3600 * 1000, baseMs * 2 ** Math.min(3, errs - 1));
@@ -593,6 +671,8 @@ function clearUpstreamErrors(state) {
   state.backoffUntil = 0;
   state.haltedCredMtimeMs = 0;
   state.quarantinedIdKey = '';
+  state.needsVerificationSince = 0;
+  state.lastActionUrl = null;
 }
 
 function decodeJwtPayload(token) {
@@ -1172,24 +1252,155 @@ function parseAgyModelsOutput(rawOutput) {
   return models;
 }
 
-function classifyAgyCliError(msg) {
-  const text = String(msg || '').trim();
-  if (/(?<!:)\b429\b|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded/i.test(text)) {
-    return { status: 'rate_limited', httpCode: 429 };
+const ALLOWED_ACTION_URL_HOSTS = new Set(['accounts.google.com', 'support.google.com', 'goo.gle']);
+
+function isAllowlistedGoogleUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return ALLOWED_ACTION_URL_HOSTS.has(host) || host.endsWith('.google.com');
+  } catch {
+    return false;
   }
-  if (
-    /PERMISSION_DENIED/.test(text) ||
-    /(?<!:)\b403\b|forbidden|terms of service|suspended|account (?:has been |is |was )?disabled/i.test(text)
-  ) {
-    return { status: 'quarantined', httpCode: 403 };
-  }
-  if (/(?<!:)\b401\b|invalid_grant|unauthenticated|reauth|not logged in|login required/i.test(text)) {
-    return { status: 'reauth_required', httpCode: 401 };
-  }
-  return { status: 'error', httpCode: 500 };
 }
 
-function readFreshPoolState(linuxUser, debounceSec, stateDir = FM_AGY_STATE_DIR, nowSec = Math.floor(Date.now() / 1000)) {
+function extractActionUrl(text) {
+  const matches = String(text || '').match(/https:\/\/[^\s)"'<>\x00-\x1F\x7F]+/g);
+  if (!matches) return null;
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '');
+    if (cleaned.length <= 512 && isAllowlistedGoogleUrl(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
+}
+
+const AGY_ANCHOR_RE =
+  /^\s*(?:[⎿│└✗✘•>*-]\s*)*(Error:|error:|Eligibility check failed|antigravity (?:exited|reported error)|rpc error: code =|\[agy\])/;
+const AGY_PROMPT_FOOTER_RE = /^\s*\? for shortcuts/;
+const AGY_CHROME_RE = /⚠\s*(?:Eligibility Check|Account (?:Suspended|Disabled)|Sign[- ]in Required)\s*$/;
+const TIER_A_TRANSIENT_RE =
+  /(?<!:)\b50[234]\b|temporarily unavailable|deadline exceeded|econnreset|etimedout/i;
+const TIER_A_EXPLICIT_OVERRIDE_RE =
+  /\bVALIDATION_REQUIRED\b|verify\s+your\s+account\s+to\s+continue|please\s+verify\s+your\s+account|\bTOS_VIOLATION\b|\bWORKSPACE_TOS_VIOLATION\b|account\s+(?:has\s+been\s+|is\s+|was\s+)?(?:disabled|suspended|banned)|invalid_grant|run\s+\/logout\s+to\s+sign\s+in\s+again/i;
+
+function hasAgyBlockIndicator(text) {
+  return /eligibility check failed|verify\s+your\s+account|\bVALIDATION_REQUIRED\b|\bTOS_VIOLATION\b|\bWORKSPACE_TOS_VIOLATION\b|(?:this|your current)\s+account\s+is\s+not\s+eligible\s+for\s+antigravity|\bINELIGIBLE_ACCOUNT\b|account\s+(?:has\s+been\s+|is\s+|was\s+)?(?:disabled|suspended|banned)/i.test(
+    String(text || '')
+  );
+}
+
+function classifyTierABlock(block, allowIneligibleProse) {
+  const actionUrl = extractActionUrl(block);
+  if (TIER_A_TRANSIENT_RE.test(block) && !TIER_A_EXPLICIT_OVERRIDE_RE.test(block)) {
+    return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+  }
+  if (/\bVALIDATION_REQUIRED\b|verify\s+your\s+account\s+to\s+continue|please\s+verify\s+your\s+account|verification_url/i.test(block)) {
+    return { status: 'needs_verification', httpCode: 403, kind: 'needs_verification', actionUrl };
+  }
+  if (/\bTOS_VIOLATION\b|\bWORKSPACE_TOS_VIOLATION\b|account\s+(?:has\s+been\s+|is\s+|was\s+)?(?:disabled|suspended|banned)/i.test(block)) {
+    return { status: 'quarantined', httpCode: 403, kind: 'tos_suspended', actionUrl };
+  }
+  if (
+    /\bINELIGIBLE_ACCOUNT\b|\bUNSUPPORTED_LOCATION\b|\bRESTRICTED_AGE\b|\bRESTRICTED_DASHER_USER\b/i.test(block) ||
+    (allowIneligibleProse && /(?:this|your current)\s+account\s+is\s+not\s+eligible\s+for\s+antigravity/i.test(block))
+  ) {
+    return { status: 'quarantined', httpCode: 403, kind: 'ineligible', actionUrl };
+  }
+  if (/invalid_grant|run\s+\/logout\s+to\s+sign\s+in\s+again|not\s+logged\s+in/i.test(block)) {
+    return { status: 'reauth_required', httpCode: 401, kind: 'auth_revoked', actionUrl };
+  }
+  return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+}
+
+function classifyAgyExitTail(text, { interactive = false } = {}) {
+  const raw = String(text || '');
+  if (!raw.trim()) return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+
+  if (interactive) {
+    const lines = raw.split(/\r?\n/);
+    // Only agy's own startup region counts: after its first prompt-box footer and before
+    // the footer is redrawn for the first submitted turn. Without a footer, the header must
+    // be the first non-blank line; any text before it is worker output quoting the refusal.
+    const startupFooter = lines.findIndex((l) => AGY_PROMPT_FOOTER_RE.test(l));
+    let startupBegin;
+    let startupEnd;
+    if (startupFooter >= 0) {
+      startupBegin = startupFooter + 1;
+      startupEnd = lines.findIndex((l, idx) => idx > startupFooter && AGY_PROMPT_FOOTER_RE.test(l));
+      if (startupEnd < 0) startupEnd = lines.length;
+    } else {
+      startupBegin = lines.findIndex((l) => l.trim());
+      startupEnd = startupBegin + 1;
+    }
+    const anchorLimit = startupFooter >= 0 ? startupEnd - 1 : lines.length - 1;
+    for (let i = startupBegin; i < startupEnd; i++) {
+      if (!AGY_CHROME_RE.test(lines[i])) continue;
+      for (let j = i + 1; j <= Math.min(anchorLimit, i + 3); j++) {
+        if (!AGY_ANCHOR_RE.test(lines[j])) continue;
+        const unwrapped = lines.slice(j, Math.min(lines.length, j + 12)).join(' ').replace(/\s+/g, ' ').trim();
+        const res = classifyTierABlock(unwrapped, true);
+        if (res.status !== 'error') return { ...res, reason: unwrapped.slice(0, 300) };
+      }
+    }
+    return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+  }
+
+  const tailLines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-5);
+
+  const matched = [];
+  let lastMatchedIdx = -1;
+  for (let i = 0; i < tailLines.length; i++) {
+    const line = tailLines[i];
+    if (AGY_ANCHOR_RE.test(line)) {
+      matched.push(line);
+      lastMatchedIdx = i;
+    } else if (lastMatchedIdx === i - 1 && extractActionUrl(line)) {
+      matched.push(line);
+      lastMatchedIdx = i;
+    }
+  }
+  if (matched.length === 0 || lastMatchedIdx !== tailLines.length - 1) {
+    return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+  }
+  const block = matched.join(' ');
+  const res = classifyTierABlock(block, false);
+  return res.status === 'error' ? res : { ...res, reason: block.replace(/\s+/g, ' ').trim().slice(0, 300) };
+}
+
+function classifyAgyCliError(msg) {
+  const raw = String(msg || '');
+  const text = raw.replace(/\s+/g, ' ').trim();
+  const actionUrl = extractActionUrl(raw);
+  if (/\bVALIDATION_REQUIRED\b|verify\s+your\s+account\s+to\s+continue|please\s+verify\s+your\s+account|verification_url/i.test(text)) {
+    return { status: 'needs_verification', httpCode: 403, kind: 'needs_verification', actionUrl };
+  }
+  if (/\bTOS_VIOLATION\b|\bWORKSPACE_TOS_VIOLATION\b|terms of service|appeal_url|account\s+(?:has\s+been\s+|is\s+|was\s+)?(?:disabled|suspended|banned)/i.test(text)) {
+    return { status: 'quarantined', httpCode: 403, kind: 'tos_suspended', actionUrl };
+  }
+  if (/(?<!:)\b429\b|NON_RETRYABLE_QUOTA_EXCEEDED|rate.?limit|too many requests|resource.?exhausted|quota.?exceeded|individual quota reached/i.test(text)) {
+    return { status: 'rate_limited', httpCode: 429, kind: 'rate_limited', actionUrl: null };
+  }
+  if (
+    /\bPERMISSION_DENIED\b|(?<!:)\b403\b|forbidden|\bINELIGIBLE_ACCOUNT\b|\bUNSUPPORTED_LOCATION\b|\bRESTRICTED_AGE\b|\bRESTRICTED_DASHER_USER\b|(?:this|your current)\s+account\s+is\s+not\s+eligible\s+for\s+antigravity/i.test(
+      text
+    )
+  ) {
+    return { status: 'quarantined', httpCode: 403, kind: 'ineligible', actionUrl };
+  }
+  if (/(?<!:)\b401\b|invalid_grant|invalid_scope|\bUNAUTHENTICATED\b|run\s+\/logout\s+to\s+sign\s+in\s+again|reauth|not logged in|login required/i.test(text)) {
+    return { status: 'reauth_required', httpCode: 401, kind: 'auth_revoked', actionUrl };
+  }
+  return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
+}
+
+function readFreshPoolState(linuxUser, debounceSec, stateDir = resolveAgyStateDir(), nowSec = Math.floor(Date.now() / 1000)) {
   const stateFile = join(stateDir, `${linuxUser}.state.json`);
   const data = readJsonSafe(stateFile);
   const gem = data?.quota?.['Gemini Models'];
@@ -1264,7 +1475,7 @@ function execAgyCli(args, opts = {}) {
 }
 
 async function getAgyModels(linuxUser, opts = {}) {
-  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  const stateDir = opts.stateDir || resolveAgyStateDir();
   const cacheDir = opts.cacheDir || CACHE_DIR;
   const nowMs = opts.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
@@ -1326,23 +1537,26 @@ function carriedForwardBuckets(cacheDir, email, poolBuckets) {
 }
 
 async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts = {}) {
-  const stateDir = opts.stateDir || FM_AGY_STATE_DIR;
+  const stateDir = opts.stateDir || resolveAgyStateDir();
   const cacheDir = opts.cacheDir || CACHE_DIR;
   const lockFn = opts.withLock || withAgyLiveLock;
 
   // Dedupe: if fm-agy-pool.sh already queried this user within the debounce window, ingest its state.json
-  const poolFresh = readFreshPoolState(linuxUser, debounceSec, stateDir);
-  if (poolFresh) {
-    clearUpstreamErrors(state);
-    const availableModels = await getAgyModels(linuxUser, opts);
-    return {
-      status: 'ok',
-      email: idInfo.email,
-      plan: '',
-      buckets: [...poolFresh.buckets, ...carriedForwardBuckets(cacheDir, idInfo.email, poolFresh.buckets)],
-      availableModels,
-      activeAt: new Date(poolFresh.checkedAt * 1000).toISOString(),
-    };
+  if (!opts.skipPoolCache) {
+    const poolFresh = readFreshPoolState(linuxUser, debounceSec, stateDir);
+    if (poolFresh) {
+      clearUpstreamErrors(state);
+      const availableModels = await getAgyModels(linuxUser, opts);
+      return {
+        status: 'ok',
+        source: 'pool_cache',
+        email: idInfo.email,
+        plan: '',
+        buckets: [...poolFresh.buckets, ...carriedForwardBuckets(cacheDir, idInfo.email, poolFresh.buckets)],
+        availableModels,
+        activeAt: new Date(poolFresh.checkedAt * 1000).toISOString(),
+      };
+    }
   }
 
   let rawUsage = '';
@@ -1355,30 +1569,73 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       logError(`antigravity: agy -p /usage skipped (local failure): ${msg}`);
       return null;
     }
-    const { status, httpCode } = classifyAgyCliError(msg);
-    const mapped = recordUpstreamError(state, httpCode, msg, null, idInfo.credMtime, idInfo.idKey);
+    const classified = classifyAgyCliError(msg);
+    const mapped = recordUpstreamError(
+      state,
+      classified.httpCode,
+      msg,
+      null,
+      idInfo.credMtime,
+      idInfo.idKey,
+      classified.status,
+      classified.actionUrl
+    );
     logError(`antigravity: agy -p /usage failed (${mapped}): ${msg}`);
     return {
-      status: mapped === 'error' ? status : mapped,
+      status: mapped === 'error' ? classified.status : mapped,
       email: idInfo.email,
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
+    };
+  }
+
+  if (hasAgyBlockIndicator(rawUsage)) {
+    const classified = classifyAgyCliError(rawUsage);
+    const mapped = recordUpstreamError(
+      state,
+      classified.httpCode,
+      rawUsage,
+      null,
+      idInfo.credMtime,
+      idInfo.idKey,
+      classified.status,
+      classified.actionUrl
+    );
+    logError(`antigravity: agy -p /usage reported block (${mapped})`);
+    return {
+      status: mapped === 'error' ? classified.status : mapped,
+      email: idInfo.email,
+      plan: '',
+      buckets: [],
+      errorMessage: rawUsage.trim().slice(0, 300),
+      ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
 
   const buckets = parseAgyUsageOutput(rawUsage);
   if (buckets.length === 0) {
     const msg = rawUsage.trim() || 'agy -p /usage returned no quota rows';
-    const { status, httpCode } = classifyAgyCliError(msg);
-    const mapped = recordUpstreamError(state, httpCode, msg, null, idInfo.credMtime, idInfo.idKey);
+    const classified = classifyAgyCliError(msg);
+    const mapped = recordUpstreamError(
+      state,
+      classified.httpCode,
+      msg,
+      null,
+      idInfo.credMtime,
+      idInfo.idKey,
+      classified.status,
+      classified.actionUrl
+    );
     logError(`antigravity: agy -p /usage unparseable (${mapped}): ${msg}`);
     return {
-      status: mapped === 'error' ? status : mapped,
+      status: mapped === 'error' ? classified.status : mapped,
       email: idInfo.email,
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
 
@@ -1572,6 +1829,10 @@ function installHooks(providers = ['antigravity', 'gemini', 'codex']) {
 
 function applyRemoteSettings(state, json, now) {
   if (!json || typeof json !== 'object') return;
+  if (typeof json.status === 'string' && json.status) {
+    state.lastFqdStatus = json.status;
+    state.lastFqdStatusAt = now;
+  }
   state.paused = Boolean(json.paused);
   const holdExpMs = json.holdExpiresAt ? Date.parse(json.holdExpiresAt) : NaN;
   state.holdExpiresAtMs = Number.isFinite(holdExpMs) ? holdExpMs : null;
@@ -1622,6 +1883,8 @@ async function runProvider(provider, opts) {
     const needModeRefresh =
       !state.remotePollingMode ||
       (state.remotePollingMode === 'manual' && now - (state.remoteSettingsSyncedAt || 0) >= PAUSED_CHECK_TTL_MS) ||
+      !state.lastFqdStatus ||
+      now - (state.lastFqdStatusAt || 0) > PAUSED_CHECK_TTL_MS ||
       opts.event === 'SessionStart';
     const needPausedCheck = Boolean(state.paused && (now >= (state.pausedCheckAt || 0) || opts.force || opts.event === 'auth_change'));
 
@@ -1665,8 +1928,20 @@ async function runProvider(provider, opts) {
       return;
     }
 
+    const isSessionStartRecovery =
+      provider === 'antigravity' &&
+      opts.event === 'SessionStart' &&
+      Boolean(state.lastFqdStatus && BLOCK_STATUSES.has(state.lastFqdStatus));
+
+    // 2b. Hook-mode block guard (N2, N3): skip all upstream/dedupe calls while FQD shows a block status,
+    // except deliberate interactive SessionStart which runs one guarded /usage probe.
+    if (provider === 'antigravity' && state.lastFqdStatus && BLOCK_STATUSES.has(state.lastFqdStatus) && !isSessionStartRecovery) {
+      clearGuidanceMarker(provider);
+      return;
+    }
+
     // 3. Quarantine halt is identity-locked (email + refresh_token hash) and NEVER bypassed by --force/--seed
-    if (state.quarantinedIdKey && state.quarantinedIdKey === idInfo.idKey && !idInfo.loggedOut) {
+    if (!isSessionStartRecovery && state.quarantinedIdKey && state.quarantinedIdKey === idInfo.idKey && !idInfo.loggedOut) {
       syncCooldownMarker(provider, { provider, status: 'quarantined', reason: 'Quarantined locally (403 TOS)' });
       clearGuidanceMarker(provider);
       return;
@@ -1695,11 +1970,11 @@ async function runProvider(provider, opts) {
     }
 
     // 5. Reauth halt (mtime-based recovery)
-    if (state.haltedCredMtimeMs && state.haltedCredMtimeMs === idInfo.credMtime && idInfo.credMtime > 0) {
+    if (!isSessionStartRecovery && state.haltedCredMtimeMs && state.haltedCredMtimeMs === idInfo.credMtime && idInfo.credMtime > 0) {
       clearGuidanceMarker(provider);
       return;
     }
-    if (state.backoffUntil && now < state.backoffUntil) {
+    if (!isSessionStartRecovery && state.backoffUntil && now < state.backoffUntil) {
       return;
     }
 
@@ -1708,14 +1983,14 @@ async function runProvider(provider, opts) {
     const credRecovered = Boolean(state.haltedCredMtimeMs && idInfo.credMtime !== state.haltedCredMtimeMs);
     const authBypass = opts.event === 'auth_change' && (emailChanged || leavingLoggedOut || credRecovered);
 
-    if (!opts.force && !authBypass && state.nextAllowedAt && now < state.nextAllowedAt) {
+    if (!isSessionStartRecovery && !opts.force && !authBypass && state.nextAllowedAt && now < state.nextAllowedAt) {
       return;
     }
-    if (state.fqdBackoffUntil && now < state.fqdBackoffUntil) {
+    if (!isSessionStartRecovery && state.fqdBackoffUntil && now < state.fqdBackoffUntil) {
       return;
     }
 
-    const isManualMode = state.remotePollingMode === 'manual' && !opts.force;
+    const isManualMode = state.remotePollingMode === 'manual' && !opts.force && !isSessionStartRecovery;
     if (isManualMode && provider !== 'codex') {
       return;
     }
@@ -1734,7 +2009,19 @@ async function runProvider(provider, opts) {
     if (provider === 'claude') extracted = await extractClaude(idInfo, state, signal);
     else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force, !isManualMode);
     else if (provider === 'gemini') extracted = await extractCloudCode(provider, idInfo, state, signal);
-    else if (provider === 'antigravity') extracted = await extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts);
+    else if (provider === 'antigravity') {
+      extracted = await extractAntigravityCli(idInfo, state, linuxUser, debounceSec, {
+        ...opts,
+        ...(isSessionStartRecovery ? { skipPoolCache: true } : {}),
+      });
+      if (isSessionStartRecovery) {
+        if (!extracted || extracted.status !== 'ok' || !Array.isArray(extracted.buckets) || extracted.buckets.length === 0) {
+          saveState(provider, state);
+          return;
+        }
+        extracted.recoveryProbe = true;
+      }
+    }
 
     if (!extracted) {
       saveState(provider, state);
@@ -1761,6 +2048,12 @@ async function runProvider(provider, opts) {
         plan: extracted.plan || '',
         status: extracted.status || 'ok',
         errorMessage: extracted.errorMessage,
+        ...(extracted.actionUrl ? { actionUrl: extracted.actionUrl } : {}),
+        ...(extracted.status === 'reauth_required' && idInfo.credMtime > 0
+          ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
+          : {}),
+        ...(extracted.recoveryProbe ? { recoveryProbe: true } : {}),
+        ...(extracted.source ? { source: extracted.source } : {}),
         activeAt: extracted.activeAt || new Date().toISOString(),
         buckets: extracted.buckets || [],
         ...(Array.isArray(extracted.availableModels) && extracted.availableModels.length > 0
@@ -1811,6 +2104,217 @@ function drainStdinShort(maxBytes = 65536, timeoutMs = 200) {
   });
 }
 
+function readPoolUsers(confPath = POOL_CONF_PATH) {
+  if (!existsSync(confPath)) return null;
+  try {
+    const raw = readFileSync(confPath, 'utf8');
+    const users = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/#.*/, '').trim())
+      .filter(Boolean);
+    return new Set(users);
+  } catch {
+    return null;
+  }
+}
+
+function resolvePoolUserHome(linuxUser, execSyncFn = execFileSync) {
+  try {
+    const out = String(execSyncFn('getent', ['passwd', linuxUser], { encoding: 'utf8', timeout: 2000 })).trim();
+    const parts = out.split(':');
+    const homeDir = parts[5];
+    return homeDir && homeDir.startsWith('/') ? homeDir : null;
+  } catch {
+    return null;
+  }
+}
+
+function readUserOauthMtimeMs(linuxUser, execSyncFn = execFileSync) {
+  const homeDir = resolvePoolUserHome(linuxUser, execSyncFn);
+  if (!homeDir) return null;
+  const tokenPath = join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  try {
+    const secStr = String(
+      execSyncFn('sudo', ['-n', '-u', linuxUser, '/usr/bin/env', 'stat', '-c', '%Y', tokenPath], {
+        encoding: 'utf8',
+        timeout: 2000,
+      })
+    ).trim();
+    const sec = Number(secStr);
+    return Number.isFinite(sec) && sec > 0 ? Math.trunc(sec) * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+async function runReportError({
+  provider = 'antigravity',
+  linuxUser,
+  interactive = false,
+  message = '',
+  poolConfPath = POOL_CONF_PATH,
+  execSyncFn = execFileSync,
+  postFn = fqdPostJson,
+  cfg = loadConfig(),
+} = {}) {
+  if (provider !== 'antigravity') return 0;
+  if (!linuxUser || !/^[a-z_][a-z0-9_-]{0,31}$/.test(linuxUser)) {
+    logError(`--report-error: invalid --user '${linuxUser || ''}'`);
+    return 1;
+  }
+  const poolUsers = readPoolUsers(poolConfPath);
+  if (poolUsers && !poolUsers.has(linuxUser)) {
+    logError(`--report-error: user '${linuxUser}' is not in ${poolConfPath}`);
+    return 1;
+  }
+  const classified = classifyAgyExitTail(message, { interactive });
+  if (!BLOCK_STATUSES.has(classified.status)) {
+    return 0;
+  }
+  if (!cfg.token) {
+    logError('--report-error: missing LOCAL_INGEST_TOKEN / FQD_TOKEN_FILE');
+    return 1;
+  }
+  let credMtimeMs = null;
+  if (classified.status === 'reauth_required') {
+    credMtimeMs = readUserOauthMtimeMs(linuxUser, execSyncFn);
+  }
+  const errorMessage = classified.reason || '';
+  const resp = await postFn(
+    `${cfg.baseUrl}/api/local/quota`,
+    cfg.token,
+    {
+      linuxUser,
+      linuxHost: cfg.hostLabel,
+      provider: 'antigravity',
+      status: classified.status,
+      errorMessage,
+      ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
+      ...(credMtimeMs ? { credMtimeMs } : {}),
+      activeAt: new Date().toISOString(),
+      buckets: [],
+    },
+    cfg.caCertPath
+  );
+  if (!resp?.ok || resp.json?.status !== classified.status) {
+    logError(
+      `--report-error: server rejected or mismatched status (sent=${classified.status}, got=${resp?.json?.status ?? 'none'}, http=${resp?.status ?? 0})`
+    );
+    return 1;
+  }
+  return 0;
+}
+
+async function runRecoverBlocked({
+  provider = 'antigravity',
+  linuxUser = userInfo().username,
+  priorStatus = 'needs_verification',
+  stateDir = process.env.FM_AGY_STATE_DIR || DEFAULT_POOL_STATE_DIR,
+  withLock = withAgyLiveLock,
+  postFn = fqdPostJson,
+  cfg = loadConfig(),
+  ...opts
+} = {}) {
+  if (provider !== 'antigravity') return 20;
+  let safeStateDir;
+  try {
+    safeStateDir = validatePoolStateDir(stateDir);
+  } catch (err) {
+    logError(`--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`);
+    return 20;
+  }
+  try {
+    accessSync(safeJoin(safeStateDir, 'live-query.lock'), fsConstants.W_OK);
+    accessSync(safeJoin(safeStateDir, 'last-live-query'), fsConstants.W_OK);
+  } catch (err) {
+    logError(`--recover-blocked: shared lock pre-flight failed in ${safeStateDir}: ${err?.message || err}`);
+    return 20;
+  }
+  if (!cfg.token) {
+    logError('--recover-blocked: missing LOCAL_INGEST_TOKEN / FQD_TOKEN_FILE');
+    return 20;
+  }
+
+  let rawUsage = '';
+  let probeErrMsg = '';
+  try {
+    const { stdout, stderr } = await withLock(
+      linuxUser,
+      () => execAgyCli(['-p', '/usage'], opts),
+      { ...opts, stateDir: safeStateDir }
+    );
+    rawUsage = `${stdout || ''}\n${stderr || ''}`.trim();
+  } catch (err) {
+    if (err?.localFailure) {
+      logError(`--recover-blocked: local/lock failure before agy: ${err?.message || err}`);
+      return 20;
+    }
+    probeErrMsg = err?.message || String(err);
+  }
+
+  const buckets = !probeErrMsg && rawUsage ? parseAgyUsageOutput(rawUsage) : [];
+  const cleanRecovery = !probeErrMsg && !hasAgyBlockIndicator(rawUsage) && buckets.length > 0;
+  const idInfo = inspectLocalIdentity('antigravity');
+
+  if (cleanRecovery) {
+    const availableModels = await getAgyModels(linuxUser, opts);
+    try {
+      const resp = await postFn(
+        `${cfg.baseUrl}/api/local/quota`,
+        cfg.token,
+        {
+          linuxUser,
+          linuxHost: cfg.hostLabel,
+          provider: 'antigravity',
+          email: idInfo.email,
+          plan: '',
+          status: 'ok',
+          recoveryProbe: true,
+          activeAt: new Date().toISOString(),
+          buckets,
+          ...(Array.isArray(availableModels) && availableModels.length > 0 ? { availableModels } : {}),
+        },
+        cfg.caCertPath
+      );
+      return resp?.ok ? 0 : 20;
+    } catch {
+      return 20;
+    }
+  }
+
+  const msg = probeErrMsg || rawUsage || 'agy -p /usage returned no quota rows';
+  const classified = classifyAgyCliError(msg);
+  if (!BLOCK_STATUSES.has(classified.status)) {
+    return 20;
+  }
+  try {
+    const resp = await postFn(
+      `${cfg.baseUrl}/api/local/quota`,
+      cfg.token,
+      {
+        linuxUser,
+        linuxHost: cfg.hostLabel,
+        provider: 'antigravity',
+        email: idInfo.email,
+        plan: '',
+        status: classified.status,
+        errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
+        ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
+        ...(classified.status === 'reauth_required' && idInfo.credMtime > 0
+          ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
+          : {}),
+        activeAt: new Date().toISOString(),
+        buckets: [],
+      },
+      cfg.caCertPath
+    );
+    if (!resp?.ok) return 20;
+  } catch {
+    return 20;
+  }
+  return classified.status === priorStatus ? 10 : 11;
+}
+
 async function main() {
   if (process.env.FQD_REPORTER_NO_RECURSE === '1') return;
   const args = process.argv.slice(2);
@@ -1859,6 +2363,33 @@ async function main() {
   const provider = rawProv === 'agy' ? 'antigravity' : rawProv === 'chatgpt' ? 'codex' : rawProv;
   if (!['claude', 'codex', 'gemini', 'antigravity'].includes(provider)) return;
 
+  if (args.includes('--report-error')) {
+    const uIdx = args.indexOf('--user');
+    const targetUser = uIdx >= 0 ? args[uIdx + 1] : '';
+    const mIdx = args.indexOf('--message');
+    const msgText = args.includes('--message-stdin')
+      ? await drainStdinShort(65536, 500)
+      : mIdx >= 0
+        ? args[mIdx + 1] || ''
+        : '';
+    const code = await runReportError({
+      provider,
+      linuxUser: targetUser,
+      interactive: args.includes('--interactive'),
+      message: msgText,
+    });
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
+
+  if (args.includes('--recover-blocked')) {
+    const pIdx = args.indexOf('--prior-status');
+    const priorStatus = pIdx >= 0 && args[pIdx + 1] ? args[pIdx + 1] : 'needs_verification';
+    const code = await runRecoverBlocked({ provider, priorStatus });
+    process.exitCode = code;
+    return;
+  }
+
   let hookCtx = null;
   if (process.env.FQD_HOOK_STDIN) {
     try {
@@ -1874,16 +2405,23 @@ export {
   acquireLock,
   agyChildEnv,
   classifyAgyCliError,
+  classifyAgyExitTail,
+  extractActionUrl,
   extractAntigravityCli,
   extractCloudCode,
   getAgyModels,
   getAgyVersion,
   inspectLocalIdentity,
   main,
+  openSharedPoolFile,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
   readFreshPoolState,
+  readUserOauthMtimeMs,
+  resolveAgyStateDir,
   runProvider,
+  runRecoverBlocked,
+  runReportError,
   withAgyLiveLock,
   writeInPlace,
 };

@@ -175,11 +175,12 @@ export type AccountStatus =
   | 'healthy'
   | 'tos'
   | 'quarantined'
+  | 'needs_verification'
   | 'paused'
   | 'reauth'
   | 'logged_out';
 
-export type AttentionStatus = 'exhausted' | 'tos' | 'quarantined' | 'reauth';
+export type AttentionStatus = 'exhausted' | 'tos' | 'quarantined' | 'needs_verification' | 'reauth';
 
 export const ACCOUNT_STATUS_LABEL: Record<AccountStatus, string> = {
   cooldown: 'Cooldown',
@@ -187,6 +188,7 @@ export const ACCOUNT_STATUS_LABEL: Record<AccountStatus, string> = {
   healthy: 'Healthy',
   tos: 'TOS',
   quarantined: 'Quarantined',
+  needs_verification: 'Verify',
   paused: 'Paused',
   reauth: 'Reauth',
   logged_out: 'Logged out',
@@ -198,6 +200,7 @@ export const ACCOUNT_STATUS_BADGE: Record<AccountStatus, string> = {
   healthy: 'badge-ok',
   tos: 'badge-tos',
   quarantined: 'badge-tos',
+  needs_verification: 'badge-warn',
   paused: 'badge-cool',
   reauth: 'badge-warn',
   logged_out: 'badge-muted',
@@ -260,6 +263,11 @@ export function attentionGroupHeader(
       return {
         title: 'Quarantined',
         subtitle: 'Account quarantined — polling paused',
+      };
+    case 'needs_verification':
+      return {
+        title: 'Verification Required',
+        subtitle: 'Account requires Google verification or appeal',
       };
     case 'reauth':
       return {
@@ -351,6 +359,7 @@ export function accountStatus(
     return 'paused';
   }
   const snap = effectiveSnapshot(account);
+  if (snap?.status === 'needs_verification' || account.lastStatus === 'needs_verification') return 'needs_verification';
   if (snap?.status === 'reauth_required' || account.lastStatus === 'reauth_required') return 'reauth';
   if (snap?.status === 'not_configured' || account.lastStatus === 'not_configured') return 'logged_out';
   if (snap?.status === 'rate_limited' || account.lastStatus === 'rate_limited') {

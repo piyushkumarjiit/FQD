@@ -10,6 +10,8 @@ import { QuotaCache, computeLocalAdvisory } from '../server/src/quotaCache';
 import { Store } from '../server/src/store';
 import { Tracker } from '../server/src/tracker';
 import { reconcile } from '../src/services/cpa/reconcile';
+import { mergeWithPrevious } from '../src/services/providers/common';
+import { sanitizeActionUrl } from '../src/models/types';
 
 async function run() {
   const dir = mkdtempSync(join(tmpdir(), 'fqd-local-linux-'));
@@ -492,6 +494,195 @@ async function run() {
     const qvReset = buildQuotaView([resetElapsedAcc], undefined, nowMs);
     assert.equal(qvReset.accounts[0].windows[0].remainingPct, 100);
     assert.equal(qvReset.accounts[0].windows[0].stale, undefined);
+
+    // --- Section 6.1.2: needs_verification, actionUrl, sticky block guard, incidents, flap damping ---
+    assert.equal(sanitizeActionUrl('https://accounts.google.com/v3/signin/continue?plt=1'), 'https://accounts.google.com/v3/signin/continue?plt=1');
+    assert.equal(sanitizeActionUrl('https://evil.example.com/phish'), undefined);
+    assert.equal(sanitizeActionUrl('http://accounts.google.com/x'), undefined);
+    assert.equal(sanitizeActionUrl('javascript:alert(1)'), undefined);
+
+    const postLocal = async (body: Record<string, unknown>) =>
+      fetch(`${base}/api/local/quota`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
+        body: JSON.stringify(body),
+      });
+
+    // Unknown non-empty status returns 400 (B4)
+    const rBogus = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'bogus_status',
+      buckets: [],
+    });
+    assert.equal(rBogus.status, 400);
+
+    // Initial ok push with buckets and availableModels
+    const rInitOk = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      email: 'banuser@gmail.com',
+      status: 'ok',
+      buckets: [
+        { id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 80, resetsAt: new Date(Date.now() + 3600_000).toISOString() },
+      ],
+      availableModels: [{ id: 'gemini-4-neon', displayName: 'Gemini Neon', family: 'gemini', remainingPct: 80, resetsAt: null }],
+    });
+    assert.equal(rInitOk.status, 200);
+
+    // Transition to needs_verification with allowlisted actionUrl (and verify non-Google URL is dropped)
+    const rDropEvil = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'needs_verification',
+      errorMessage: 'VALIDATION_REQUIRED',
+      actionUrl: 'https://evil.example.com/phish',
+      buckets: [],
+    });
+    assert.equal(rDropEvil.status, 200);
+    const dDropEvil = (await rDropEvil.json()) as any;
+    assert.equal(dDropEvil.status, 'needs_verification');
+    assert.equal(dDropEvil.actionUrl, null);
+
+    const verifyUrl1 = 'https://accounts.google.com/v3/signin/continue?plt=tok1';
+    const rVerify = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'needs_verification',
+      errorMessage: 'Verify your account to continue',
+      actionUrl: verifyUrl1,
+      buckets: [],
+    });
+    assert.equal(rVerify.status, 200);
+    const dVerify = (await rVerify.json()) as any;
+    assert.equal(dVerify.status, 'needs_verification');
+    assert.equal(dVerify.paused, false);
+    assert.equal(dVerify.actionUrl, verifyUrl1);
+
+    // mergeWithPrevious preserved prior buckets/models
+    const banAccId = dVerify.accountId;
+    const storedBanAcc = store.getAccount(banAccId)!;
+    assert.equal(storedBanAcc.latestSnapshot?.buckets.length, 1);
+    assert.equal(storedBanAcc.latestSnapshot?.availableModels?.length, 1);
+
+    // Sticky block guard: pool_cache ok, plain ok, rate_limited, and error all stay blocked (M1, N2)
+    const rPoolCacheOk = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      source: 'pool_cache',
+      status: 'ok',
+      buckets: [{ id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 75, resetsAt: new Date(Date.now() + 3600_000).toISOString() }],
+    });
+    assert.equal(((await rPoolCacheOk.json()) as any).status, 'needs_verification');
+
+    const rPlainOk = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'ok',
+      buckets: [{ id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 70, resetsAt: new Date(Date.now() + 3600_000).toISOString() }],
+    });
+    assert.equal(((await rPlainOk.json()) as any).status, 'needs_verification');
+
+    const rRateLim = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'rate_limited',
+      buckets: [{ id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 0, resetsAt: new Date(Date.now() - 1000).toISOString() }],
+    });
+    assert.equal(((await rRateLim.json()) as any).status, 'needs_verification');
+
+    const rErr = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'error',
+      errorMessage: 'transient 503',
+      buckets: [],
+    });
+    assert.equal(((await rErr.json()) as any).status, 'needs_verification');
+
+    // Incident is still open
+    const rIncOpen = await fetch(`${base}/api/incidents?accountId=${encodeURIComponent(banAccId)}&openOnly=true`, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+    assert.equal(rIncOpen.status, 200);
+    const dIncOpen = (await rIncOpen.json()) as any;
+    assert.equal(dIncOpen.incidents.length, 1);
+    assert.equal(dIncOpen.incidents[0].kind, 'needs_verification');
+
+    // recoveryProbe: true clears block, clears actionUrl, closes incident
+    const rRecover = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'ok',
+      recoveryProbe: true,
+      buckets: [{ id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 95, resetsAt: new Date(Date.now() + 3600_000).toISOString() }],
+    });
+    const dRecover = (await rRecover.json()) as any;
+    assert.equal(dRecover.status, 'ok');
+    assert.equal(dRecover.actionUrl, null);
+    assert.equal(store.listIncidents({ accountId: banAccId, openOnly: true }).length, 0);
+
+    // 24h flap-damping alert suppression: same host+path suppresses, different path alerts once
+    const alertsBefore = store.alerts(100).length;
+    await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'needs_verification',
+      actionUrl: 'https://accounts.google.com/v3/signin/continue?plt=tok2',
+      buckets: [],
+    });
+    assert.equal(store.alerts(100).length, alertsBefore, 'same host+path within 24h suppresses duplicate alert');
+    await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'ok',
+      recoveryProbe: true,
+      buckets: [{ id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 95, resetsAt: null }],
+    });
+    await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'needs_verification',
+      actionUrl: 'https://accounts.google.com/v3/signin/challenge?plt=tok3',
+      buckets: [],
+    });
+    assert.equal(store.alerts(100).length, alertsBefore + 1, 'new challenge path within 24h emits alert');
+
+    // logged_out resets block and closes incident
+    const rLogout = await postLocal({
+      linuxUser: 'banuser',
+      linuxHost: 'workstation',
+      provider: 'antigravity',
+      status: 'logged_out',
+      buckets: [],
+    });
+    assert.equal(((await rLogout.json()) as any).status, 'not_configured');
+    assert.equal(store.listIncidents({ accountId: banAccId, openOnly: true }).length, 0);
+
+    // mergeWithPrevious unit check
+    const mergedSnap = mergeWithPrevious(
+      { accountId: 'a', providerType: 'antigravity', planName: '', status: 'needs_verification', actionUrl: verifyUrl1, fetchedAt: new Date().toISOString(), buckets: [] },
+      { accountId: 'a', providerType: 'antigravity', planName: 'Pro', status: 'ok', fetchedAt: '2026-12-21T00:00:00.000Z', buckets: [{ id: 'b', label: 'b', windowType: 'session_5h', utilizationPercent: 10, remainingPercent: 90, resetsAt: null, isExhausted: false, severity: 'normal' }] }
+    );
+    assert.equal(mergedSnap.buckets.length, 1);
+    assert.equal(mergedSnap.actionUrl, verifyUrl1);
+    const clearedSnap = mergeWithPrevious(
+      { accountId: 'a', providerType: 'antigravity', planName: 'Pro', status: 'ok', fetchedAt: new Date().toISOString(), buckets: [] },
+      mergedSnap
+    );
+    assert.equal(clearedSnap.actionUrl, undefined);
 
     console.log('✓ All local_linux_quota_tests passed!');
   } finally {

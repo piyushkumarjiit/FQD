@@ -107,6 +107,10 @@ export function reasonOf(data: PanelData, a: Account): string {
   if (st === 'paused') {
     return 'Paused by operator (429 / TOS protection). Alerts muted and upstream checks halted.';
   }
+  if (st === 'needs_verification') {
+    const rawErr = a.latestSnapshot?.errorMessage || a.lastError || '';
+    return rawErr ? `Verification required (${rawErr}).` : 'Account verification required.';
+  }
   if (st === 'reauth') {
     return a.readOnly
       ? 'Sign-in expired on host; waiting for user to re-authenticate locally.'
@@ -197,6 +201,7 @@ export const STATUS_COLOR: Record<AccountStatus, string> = {
   cooldown: 'var(--cool)',
   paused: 'var(--cool)',
   reauth: 'var(--warn)',
+  needs_verification: 'var(--warn)',
   logged_out: 'var(--muted)',
   tos: 'var(--tos)',
   quarantined: 'var(--tos)',

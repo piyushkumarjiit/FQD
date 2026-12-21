@@ -211,6 +211,7 @@ const quotaCache = new QuotaCache(
           plans: cpaRouting ? cpaRouting.lastPlans() : [],
         },
     getHistory: (accountId: string) => store.history(Date.now() - 24 * 3600 * 1000, accountId),
+    openIncidents: store.listOpenIncidents(),
   }),
   renderMetrics
 );

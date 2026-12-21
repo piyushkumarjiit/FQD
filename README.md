@@ -274,6 +274,7 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `GET /api/quota` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Filters: `provider` (`claude`, `chatgpt`/`codex`, `gemini`, `antigravity`/`agy`), `source`, `account`, `email`, `linuxUser`, `linuxHost`, `model`, `minRemainingPct`. Supports `ETag` / `If-None-Match`. |
 | `GET /api/quota/recommend` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Returns `{ recommended, candidates, candidatesCount }` (`?limit=1..20`) with `target` routing metadata; excludes held, cooldown, and stale accounts (and `local_linux` unless `source=local_linux` or `linuxHost`/`linuxUser` matches). |
 | `POST /api/quota/report-error` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist (JSON same-origin) | Advisory-only TTL cooldown (`30–900s`) for `401`/`403`/`429`/`5xx` without writing to CLIProxy. |
+| `GET /api/incidents` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Block log of `needs_verification` / `quarantined` / `reauth_required` incidents per account (`?accountId=`, `?openOnly=true`, `?limit=1..200`, default 50). |
 | `GET /api/usage` | `API_TOKEN` | Unified deduplicated usage across CLIProxy, Local CLI/AGY, and LiteLLM (`?range=5h\|24h\|7d\|30d`). |
 | `GET /api/usage/allowances` | `API_TOKEN` | Provider `5h`/`7d` medians & peaks, per-account burn vs. projected full-cycle allowance, and cycle-over-cycle trend. |
 | `GET /api/accounts/:id/usage` | `API_TOKEN` | Per-account `5h`/`24h`/`7d`/`30d` totals, current reset-period burn, and completed reset-period history. |
@@ -281,7 +282,7 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `GET/PUT /api/cpa/policy` | `API_TOKEN` | Read or update the watermark / token-maximizing routing policy (validated, atomically saved to `watermark-policy.yaml`, and hot-reloaded); also reports any active `unmanaged` CLIProxy accounts. |
 | `POST /api/cpa/manage` | `API_TOKEN` | Re-enables watermark management (`managed: true`) and syncs `applied` weights for unmanaged CLIProxy accounts. |
 | `GET/POST/DELETE /api/nodes/tokens` | `API_TOKEN` | List, create, and revoke scoped Bearer tokens for non-allowlisted nodes. |
-| `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
+| `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; `status` must be a known status (including `needs_verification`) or the push is rejected with `400`; returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |
 | `GET /metrics` | `METRICS_TOKEN`, or `API_TOKEN` if unset | Returns 404 when neither token is configured. Bearer only; cookies are rejected. |
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -21,13 +21,21 @@ async function run() {
     parseAgyUsageOutput,
     parseAgyModelsOutput,
     classifyAgyCliError,
+    classifyAgyExitTail,
+    extractActionUrl,
     extractAntigravityCli,
     getAgyVersion,
     inspectLocalIdentity,
+    openSharedPoolFile,
     readFreshPoolState,
+    readUserOauthMtimeMs,
+    runRecoverBlocked,
+    runReportError,
     withAgyLiveLock,
     main,
   } = mod;
+  const driverMod: any = await import('../scripts/fqd-agy-recovery-driver.mjs' as string);
+  const { loadDriverConfig, runRecoveryTick } = driverMod;
 
   try {
     // 1. TSV parser: Gemini + 3p groups, remaining % -> usedPct conversion, CRLF
@@ -520,6 +528,383 @@ async function run() {
       encoding: 'utf8',
     });
     assert.equal(out, '');
+
+    // 14. Real TUI fixtures (N1, N4, m-g)
+    const sanitizeTui = (raw: string) =>
+      raw
+        .replace(/\r/g, '')
+        .replace(/\x1B\]8;[^;]*;([^\x07\x1B]*)(?:\x07|\x1B\\)/g, ' $1 ')
+        .replace(/\x1B\][^\x07]*(?:\x07|\x1B\\)/g, '')
+        .replace(/\x1B\[[0-9;?<>=]*[ -/]*[@-~]/g, '')
+        .replace(/\x1B[@-Z\\-_]/g, '');
+
+    for (const fixName of ['GLDMES.log', '4lpoXl.log', 'phyTFn.log']) {
+      const rawFix = readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui', fixName), 'utf8');
+      const res = classifyAgyExitTail(sanitizeTui(rawFix), { interactive: true });
+      assert.equal(res.status, 'needs_verification', `${fixName} should classify as needs_verification`);
+      assert.ok(
+        res.actionUrl && res.actionUrl.startsWith('https://accounts.google.com/v3/signin/continue'),
+        `${fixName} should extract Google continue URL`
+      );
+    }
+
+    const permIneligibleTui = [
+      'Gemini Hydrogen · medium⚠ Eligibility Check',
+      '  ⎿  Eligibility check failed: This account is not eligible for Antigravity.',
+    ].join('\n');
+    const permRes = classifyAgyExitTail(permIneligibleTui, { interactive: true });
+    assert.equal(permRes.status, 'quarantined');
+    assert.equal(permRes.kind, 'ineligible');
+
+    const healthyQuote = readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/healthy-quote.log'), 'utf8');
+    // Note: in healthy-quote.log, the worker is quoting the error mid-log; non-interactive tail ends with "Done! All tests passed cleanly."
+    assert.equal(classifyAgyExitTail(healthyQuote, { interactive: false }).status, 'error');
+    // Spec §2.1 N1: a healthy worker quoting the deepak error returns `error` in interactive mode too.
+    assert.equal(classifyAgyExitTail(healthyQuote, { interactive: true }).status, 'error');
+    // A healthy interactive session whose worker later prints a real refusal log (after agy's
+    // prompt footer is redrawn for the first turn) must not be flagged either.
+    const healthySession = [
+      '? for shortcuts\t\t  Gemini Hydrogen (Medium)',
+      '/home/worker/repo',
+      '',
+      '? for shortcutsGemini Hydrogen · medium',
+      sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
+    ].join('\n');
+    assert.equal(classifyAgyExitTail(healthySession, { interactive: true }).status, 'error');
+    // The matched refusal block (not the log head) is the reason text.
+    const gldmesRes = classifyAgyExitTail(
+      sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
+      { interactive: true }
+    );
+    assert.ok(gldmesRes.reason.startsWith('⎿ Eligibility check failed:'), `reason was: ${gldmesRes.reason}`);
+    assert.ok(/Verify your account to continue/.test(gldmesRes.reason));
+    assert.ok(!/Script started|sudo/.test(gldmesRes.reason));
+
+    // 15. classifyAgyExitTail non-interactive strictness (B1, m2, m3, m-a, m-b, m-c)
+    const nonInteractiveFalsePositives = [
+      'GET /admin returns 403 Forbidden',
+      'Added reauth_required handling',
+      'curl: 401 Unauthorized',
+      'treat TOS_VIOLATION and PERMISSION_DENIED',
+      'Here is the fixture:\nError: VALIDATION_REQUIRED https://accounts.google.com/x\nDone.',
+      'rpc error: code = Unauthenticated',
+      'Error 403: User Rate Limit Exceeded',
+      '429 RESOURCE_EXHAUSTED ... got 403',
+    ];
+    for (const sample of nonInteractiveFalsePositives) {
+      assert.equal(classifyAgyExitTail(sample, { interactive: false }).status, 'error', `should ignore: ${sample}`);
+    }
+
+    const evilUrlRes = classifyAgyExitTail('Error: VALIDATION_REQUIRED https://evil.example.com/phish', { interactive: false });
+    assert.equal(evilUrlRes.status, 'needs_verification');
+    assert.equal(evilUrlRes.actionUrl, null);
+
+    assert.equal(
+      extractActionUrl('https://accounts.google.com/v3/signin/continue?plt=1\x07trailing'),
+      'https://accounts.google.com/v3/signin/continue?plt=1'
+    );
+    assert.equal(
+      classifyAgyExitTail('Eligibility check failed: 127.0.0.1:503 VERIFY_ME VALIDATION_REQUIRED', { interactive: false }).status,
+      'needs_verification'
+    );
+    assert.equal(
+      classifyAgyExitTail('Eligibility check failed: 503 service unavailable', { interactive: false }).status,
+      'error'
+    );
+
+    // 16. classifyAgyCliError upgrades (B1, N1, m1)
+    assert.equal(classifyAgyCliError('Error 403: User Rate Limit Exceeded').status, 'rate_limited');
+    assert.equal(classifyAgyCliError('429 RESOURCE_EXHAUSTED ... 403').status, 'rate_limited');
+    const ineligCli = classifyAgyCliError('Eligibility check failed: This account is not eligible for Antigravity.');
+    assert.equal(ineligCli.status, 'quarantined');
+    assert.equal(ineligCli.kind, 'ineligible');
+    assert.equal(classifyAgyCliError('Verify your account to\n continue.').status, 'needs_verification');
+
+    // 17. --report-error standalone path (B4, M5, N6)
+    const poolConf = join(tmpHome, 'gpro-pool.conf');
+    writeFileSync(poolConf, 'worker1\nworker2\n', 'utf8');
+    let postedBody: any = null;
+    const rcReportOk = await runReportError({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      interactive: false,
+      message: 'Error: VALIDATION_REQUIRED https://accounts.google.com/v3/signin/continue?plt=x',
+      poolConfPath: poolConf,
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_url: string, _tok: string, body: any) => {
+        postedBody = body;
+        return { ok: true, status: 200, json: { status: body.status } };
+      },
+    });
+    assert.equal(rcReportOk, 0);
+    assert.equal(postedBody.status, 'needs_verification');
+    assert.equal(postedBody.actionUrl, 'https://accounts.google.com/v3/signin/continue?plt=x');
+
+    // Interactive report stores the refusal block as errorMessage, not the script(1)/sudo log head.
+    let interactiveBody: any = null;
+    const rcInteractive = await runReportError({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      interactive: true,
+      message: sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/phyTFn.log'), 'utf8')),
+      poolConfPath: poolConf,
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_url: string, _tok: string, body: any) => {
+        interactiveBody = body;
+        return { ok: true, status: 200, json: { status: body.status } };
+      },
+    });
+    assert.equal(rcInteractive, 0);
+    assert.equal(interactiveBody.status, 'needs_verification');
+    assert.ok(/Verify your account to continue/.test(interactiveBody.errorMessage));
+    assert.ok(!/Script started|sudo/.test(interactiveBody.errorMessage));
+    assert.ok(interactiveBody.errorMessage.length <= 300);
+
+    // Mismatched server response exits non-zero (B4)
+    const rcReportMismatch = await runReportError({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      interactive: false,
+      message: 'Error: VALIDATION_REQUIRED',
+      poolConfPath: poolConf,
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async () => ({ ok: true, status: 200, json: { status: 'ok' } }),
+    });
+    assert.equal(rcReportMismatch, 1);
+
+    // Invalid user / non-pool user rejected
+    assert.equal(
+      await runReportError({ provider: 'antigravity', linuxUser: 'BAD USER', message: 'Error: VALIDATION_REQUIRED', poolConfPath: poolConf }),
+      1
+    );
+    assert.equal(
+      await runReportError({ provider: 'antigravity', linuxUser: 'outsider', message: 'Error: VALIDATION_REQUIRED', poolConfPath: poolConf }),
+      1
+    );
+
+    // reauth_required credMtimeMs via stubbed getent + sudo/stat (N6)
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const stubExecSync = (cmd: string, cmdArgs: string[]) => {
+      calls.push({ cmd, args: cmdArgs });
+      if (cmd === 'getent') return 'worker1:x:1001:1001::/home/pool/worker1:/bin/bash\n';
+      if (cmd === 'sudo') return '1700000000\n';
+      return '';
+    };
+    let reauthBody: any = null;
+    const rcReauth = await runReportError({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      interactive: false,
+      message: 'Error: invalid_grant',
+      poolConfPath: poolConf,
+      execSyncFn: stubExecSync,
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_u: string, _t: string, body: any) => {
+        reauthBody = body;
+        return { ok: true, status: 200, json: { status: body.status } };
+      },
+    });
+    assert.equal(rcReauth, 0);
+    assert.equal(reauthBody.credMtimeMs, 1700000000 * 1000);
+    assert.ok(calls.some((c) => c.cmd === 'sudo' && c.args.includes('/home/pool/worker1/.gemini/antigravity-cli/antigravity-oauth-token')));
+
+    // 18. --recover-blocked & recovery driver (M3, M4, M6, N3, N6, N7, m6, m-e)
+    const emptyLockDir = join(tmpHome, 'missing-locks');
+    mkdirSync(emptyLockDir, { recursive: true });
+    assert.equal(
+      await runRecoverBlocked({
+        provider: 'antigravity',
+        stateDir: emptyLockDir,
+        cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      }),
+      20,
+      'missing lock files fail closed with exit 20'
+    );
+
+    // Valid lock pre-flight + clean recovery -> exit 0 with recoveryProbe: true
+    const goodLockDir = join(tmpHome, 'good-locks');
+    mkdirSync(goodLockDir, { recursive: true, mode: 0o755 });
+    writeFileSync(join(goodLockDir, 'live-query.lock'), '', { mode: 0o660 });
+    writeFileSync(join(goodLockDir, 'last-live-query'), '0\n', { mode: 0o660 });
+    // Set modes explicitly: writeFileSync's mode is filtered by the process umask (022 on CI).
+    chmodSync(goodLockDir, 0o755);
+    chmodSync(join(goodLockDir, 'live-query.lock'), 0o660);
+    chmodSync(join(goodLockDir, 'last-live-query'), 0o660);
+    const fd0660 = openSharedPoolFile(join(goodLockDir, 'live-query.lock'), 2 /* O_RDWR */);
+    closeSync(fd0660);
+    assert.equal(
+      lstatSync(join(goodLockDir, 'live-query.lock')).mode & 0o777,
+      0o660,
+      '0660 preserved in 0755 dir'
+    );
+
+    let recoverPost: any = null;
+    const rcRecOk = await runRecoverBlocked({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      stateDir: goodLockDir,
+      withLock: async (_u: string, fn: any) => fn(),
+      execAgy: async () => ({ stdout: 'Gemini Models\tWeekly\t90%\t2026-12-25T00:00:00Z\n', stderr: '' }),
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_u: string, _t: string, body: any) => {
+        recoverPost = body;
+        return { ok: true, status: 200, json: { status: body.status } };
+      },
+    });
+    assert.equal(rcRecOk, 0);
+    assert.equal(recoverPost.recoveryProbe, true);
+    assert.equal(recoverPost.status, 'ok');
+
+    // Still blocked same kind -> exit 10; escalated -> exit 11
+    const rcRecSame = await runRecoverBlocked({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      priorStatus: 'needs_verification',
+      stateDir: goodLockDir,
+      withLock: async (_u: string, fn: any) => fn(),
+      execAgy: async () => {
+        throw new Error('VALIDATION_REQUIRED');
+      },
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_u: string, _t: string, body: any) => ({ ok: true, status: 200, json: { status: body.status } }),
+    });
+    assert.equal(rcRecSame, 10);
+
+    const rcRecEsc = await runRecoverBlocked({
+      provider: 'antigravity',
+      linuxUser: 'worker1',
+      priorStatus: 'needs_verification',
+      stateDir: goodLockDir,
+      withLock: async (_u: string, fn: any) => fn(),
+      execAgy: async () => {
+        throw new Error('TOS_VIOLATION');
+      },
+      cfg: { baseUrl: 'http://127.0.0.1:1', hostLabel: 'h', token: 'tok', caCertPath: '' },
+      postFn: async (_u: string, _t: string, body: any) => ({ ok: true, status: 200, json: { status: body.status } }),
+    });
+    assert.equal(rcRecEsc, 11);
+
+    // Driver tick: picks 1 due user, skips paused/hold, handles 10 (backoff), 20 (no backoff), 7d stop, and ok reset
+    const recPath = join(tmpHome, 'recovery.json');
+    const t0 = 1_700_000_000_000;
+    const tick1 = await runRecoveryTick({
+      poolConfPath: poolConf,
+      recoveryPath: recPath,
+      now: t0,
+      jitterFn: (sec: number) => sec * 1000,
+      fetchQuotaFn: async () => ({
+        accounts: [
+          { linuxUser: 'worker1', isActive: true, status: 'needs_verification', hold: null },
+          { linuxUser: 'worker2', isActive: false, status: 'needs_verification', hold: null },
+        ],
+      }),
+      probeFn: () => ({ code: 10, stderr: '' }),
+    });
+    assert.equal(tick1.probedUser, 'worker1');
+    const st1 = JSON.parse(readFileSync(recPath, 'utf8'));
+    assert.equal(st1.worker1.attempts, 1);
+    assert.equal(st1.worker1.firstBlockedAt, t0);
+    assert.equal(st1.worker1.nextProbeAt, t0 + 1800_000);
+    assert.equal(st1.worker2, undefined, 'paused/inactive user skipped');
+
+    // Exit 20 does not advance attempts or nextProbeAt
+    const tickSkip = await runRecoveryTick({
+      poolConfPath: poolConf,
+      recoveryPath: recPath,
+      now: t0 + 1800_000,
+      jitterFn: (sec: number) => sec * 1000,
+      fetchQuotaFn: async () => ({
+        accounts: [{ linuxUser: 'worker1', isActive: true, status: 'needs_verification', hold: null }],
+      }),
+      probeFn: () => ({ code: 20, stderr: '' }),
+    });
+    assert.equal(tickSkip.probedUser, 'worker1');
+    const stSkip = JSON.parse(readFileSync(recPath, 'utf8'));
+    assert.equal(stSkip.worker1.attempts, 1);
+
+    // >7d stops probing (exhausted7d)
+    const tick7d = await runRecoveryTick({
+      poolConfPath: poolConf,
+      recoveryPath: recPath,
+      now: t0 + 8 * 86400_000,
+      jitterFn: (sec: number) => sec * 1000,
+      fetchQuotaFn: async () => ({
+        accounts: [{ linuxUser: 'worker1', isActive: true, status: 'needs_verification', hold: null }],
+      }),
+      probeFn: () => {
+        throw new Error('should not probe after 7d');
+      },
+      logFn: () => {},
+    });
+    assert.equal(tick7d.probedUser, null);
+    const st7d = JSON.parse(readFileSync(recPath, 'utf8'));
+    assert.equal(st7d.worker1.exhausted7d, true);
+
+    // FQD ok resets exhausted7d
+    await runRecoveryTick({
+      poolConfPath: poolConf,
+      recoveryPath: recPath,
+      now: t0 + 8 * 86400_000 + 1000,
+      fetchQuotaFn: async () => ({
+        accounts: [{ linuxUser: 'worker1', isActive: true, status: 'ok', hold: null }],
+      }),
+    });
+    const stCleared = JSON.parse(readFileSync(recPath, 'utf8'));
+    assert.equal(stCleared.worker1.exhausted7d, false);
+
+    // Driver config loading: matches FQD host conventions (8795 default, env/json files, URL suffix strip, CA fallback)
+    const driverEnvKeys = ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS'] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of driverEnvKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      const fqdCfgDir = join(tmpHome, '.config', 'fqd');
+      mkdirSync(fqdCfgDir, { recursive: true });
+      const testSysOpts = {
+        systemEnvPath: join(fqdCfgDir, 'no-system.env'),
+        systemCaPath: join(fqdCfgDir, 'no-system.crt'),
+      };
+      const defaultCfg = loadDriverConfig(testSysOpts);
+      assert.equal(defaultCfg.baseUrl, 'http://127.0.0.1:8795');
+
+      const autoCaPath = join(fqdCfgDir, 'caddy-root.crt');
+      writeFileSync(autoCaPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n');
+      writeFileSync(
+        join(fqdCfgDir, 'ingest.env'),
+        'FQD_URL="https://fqd.internal:8443/api/local/quota/"\nLINUX_HOST="pool-host-1"\n'
+      );
+      const envFileCfg = loadDriverConfig(testSysOpts);
+      assert.equal(envFileCfg.baseUrl, 'https://fqd.internal:8443');
+      assert.equal(envFileCfg.hostLabel, 'pool-host-1');
+      assert.equal(envFileCfg.caCertPath, autoCaPath);
+
+      writeFileSync(
+        join(fqdCfgDir, 'reporter.json'),
+        JSON.stringify({
+          FQD_URL: 'https://fqd.json.local/api/local/usage',
+          FQD_HOST_LABEL: 'json-host',
+        })
+      );
+      const jsonFileCfg = loadDriverConfig(testSysOpts);
+      assert.equal(jsonFileCfg.baseUrl, 'https://fqd.json.local');
+      assert.equal(jsonFileCfg.hostLabel, 'json-host');
+
+      process.env.FQD_URL = 'https://env.override.local/api/local/quota';
+      process.env.FQD_HOST_LABEL = 'env-override-host';
+      process.env.NODE_EXTRA_CA_CERTS = '/etc/passwd';
+      const envOverrideCfg = loadDriverConfig(testSysOpts);
+      assert.equal(envOverrideCfg.baseUrl, 'https://env.override.local');
+      assert.equal(envOverrideCfg.hostLabel, 'env-override-host');
+      assert.equal(envOverrideCfg.caCertPath, '', 'disallowed CA path rejected');
+    } finally {
+      for (const k of driverEnvKeys) {
+        const v = savedEnv[k];
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
 
     console.log('✓ All linux_quota_reporter_tests passed!');
   } finally {

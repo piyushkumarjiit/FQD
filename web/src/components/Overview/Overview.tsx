@@ -54,7 +54,7 @@ const avg = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((
 function getBatteryColor(st: AccountStatus, remainingPercent: number): string {
   if (st === 'tos' || st === 'quarantined') return 'var(--tos)';
   if (st === 'cooldown' || st === 'paused') return 'var(--cool)';
-  if (st === 'reauth') return 'var(--warn)';
+  if (st === 'reauth' || st === 'needs_verification') return 'var(--warn)';
   if (st === 'logged_out') return 'var(--muted)';
   if (remainingPercent <= 2) return 'var(--bad)';
   if (remainingPercent <= 20) return 'var(--warn)';
@@ -66,6 +66,7 @@ const isInactiveStatus = (st: AccountStatus) =>
   st === 'tos' ||
   st === 'quarantined' ||
   st === 'paused' ||
+  st === 'needs_verification' ||
   st === 'reauth' ||
   st === 'logged_out';
 
@@ -208,7 +209,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
   const attention = accounts
     .filter((a) => {
       const st = status(a);
-      return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'reauth';
+      return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'needs_verification' || st === 'reauth';
     })
     .sort((a, b) => (bindingOf(a)?.remaining ?? 100) - (bindingOf(b)?.remaining ?? 100));
 
@@ -384,7 +385,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           const healthyCount = accs.filter((a) => status(a) === 'healthy').length;
           const attn = accs.filter((a) => {
             const st = status(a);
-            return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'reauth';
+            return st === 'exhausted' || st === 'tos' || st === 'quarantined' || st === 'needs_verification' || st === 'reauth';
           }).length;
           const color = familyColor(name);
           const famCachePct = g.cacheIn + g.cacheRead > 0 ? Math.round((g.cacheRead / (g.cacheIn + g.cacheRead)) * 100) : null;
@@ -436,7 +437,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                     const blockState = (pct: number): { cls: string; brand: boolean } => {
                       if (st === 'tos' || st === 'quarantined') return { cls: 'tos', brand: false };
                       if (st === 'cooldown' || st === 'paused') return { cls: 'cool', brand: false };
-                      if (st === 'reauth' || st === 'logged_out') return { cls: 'warn', brand: false };
+                      if (st === 'reauth' || st === 'needs_verification' || st === 'logged_out') return { cls: 'warn', brand: false };
                       if (pct <= 0) return { cls: 'bad', brand: false };
                       if (pct <= 20 || extraDepleted) return { cls: 'warn', brand: false };
                       return { cls: '', brand: true };
@@ -618,7 +619,7 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           <div className="card muted small">Nothing needs attention right now.</div>
         ) : (
           <div className="card" style={{ padding: 6 }}>
-            {(['exhausted', 'tos', 'quarantined', 'reauth'] as const).map((st) => {
+            {(['exhausted', 'tos', 'quarantined', 'needs_verification', 'reauth'] as const).map((st) => {
               const xs = attention.filter((a) => status(a) === st);
               if (!xs.length) return null;
               const hdr = attentionGroupHeader(st, xs);

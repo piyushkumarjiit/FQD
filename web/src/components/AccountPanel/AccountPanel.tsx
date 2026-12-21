@@ -36,6 +36,17 @@ export const AccountPanel: React.FC<{
   const [busy, setBusy] = useState(false);
   const [usageDetail, setUsageDetail] = useState<AccountUsageDetail | null>(null);
   const [usageSpan, setUsageSpan] = useState<'5h' | '24h' | '7d' | '30d'>('7d');
+  const [incidents, setIncidents] = useState<
+    Array<{
+      id: number;
+      kind: string;
+      reason: string | null;
+      actionUrl: string | null;
+      startedAt: string;
+      clearedAt: string | null;
+      clearedReason: string | null;
+    }>
+  >([]);
   const nameRef = useRef<HTMLInputElement>(null);
   const st = statusOf(data, a);
   const view = viewOf(data, a.id);
@@ -43,6 +54,8 @@ export const AccountPanel: React.FC<{
   const fromCliproxy = Boolean(a.cpaLinked);
   const localHold = (a as Account & { manualHold?: { holdType: string; reason: string | null; expiresAt: string | null } | null }).manualHold ?? null;
   const onHold = Boolean((view && view.manualHold !== 'none') || localHold);
+  const rawActionUrl = (a.latestSnapshot as { actionUrl?: string | null } | undefined)?.actionUrl;
+  const safeActionUrl = typeof rawActionUrl === 'string' && rawActionUrl.startsWith('https://') ? rawActionUrl : null;
 
   useEffect(() => {
     setName(a.name);
@@ -55,6 +68,10 @@ export const AccountPanel: React.FC<{
       .accountUsage(a.id)
       .then((res) => live && setUsageDetail(res))
       .catch(() => live && setUsageDetail(null));
+    api
+      .incidents(a.id, 10)
+      .then((res) => live && setIncidents(res.incidents || []))
+      .catch(() => live && setIncidents([]));
     return () => {
       live = false;
     };
@@ -174,6 +191,21 @@ export const AccountPanel: React.FC<{
 
         <div className="why" style={{ borderLeft: `3px solid ${STATUS_COLOR[st]}` }}>{reasonOf(data, a)}</div>
 
+        {st === 'needs_verification' && (
+          <div className="d-banner d-banner-warn">
+            <b>Verification Required</b><br />
+            {a.latestSnapshot?.errorMessage || a.lastError || 'Account requires Google verification or appeal.'}
+            {safeActionUrl && (
+              <>
+                {' '}
+                <a href={safeActionUrl} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 600 }}>
+                  Verify / Appeal
+                </a>
+              </>
+            )}
+          </div>
+        )}
+
         {(st === 'tos' || st === 'quarantined') && (
           <div className="d-banner d-banner-tos">
             {st === 'quarantined' ? (
@@ -201,6 +233,31 @@ export const AccountPanel: React.FC<{
                 {a.latestSnapshot?.errorMessage || a.lastError || 'Provider TOS notice.'} Polling paused to protect account.
               </>
             )}
+          </div>
+        )}
+
+        {incidents.length > 0 && (
+          <div className="d-sec" style={{ marginTop: 12 }}>
+            <h4>Block History</h4>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {incidents.map((inc) => (
+                <div key={inc.id} className="kv" style={{ alignItems: 'flex-start', gap: 8 }}>
+                  <div>
+                    <strong>{inc.kind}</strong>{' '}
+                    <span className="muted small">
+                      ({agoText(inc.startedAt)}
+                      {inc.clearedAt ? ` · cleared ${agoText(inc.clearedAt)}` : ' · open'})
+                    </span>
+                    {inc.reason && <div className="muted small">{inc.reason}</div>}
+                  </div>
+                  {inc.actionUrl && inc.actionUrl.startsWith('https://') && (
+                    <a href={inc.actionUrl} target="_blank" rel="noopener noreferrer" className="small">
+                      Verify / Appeal
+                    </a>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
