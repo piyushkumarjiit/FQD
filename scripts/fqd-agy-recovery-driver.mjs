@@ -60,17 +60,17 @@ function validateBaseUrl(rawUrl, fallback = 'http://127.0.0.1:8795') {
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error(`Invalid FQD baseUrl: ${candidate}`);
+    throw new Error('Invalid FQD baseUrl');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported FQD baseUrl protocol: ${parsed.protocol}`);
+    throw new Error('Unsupported FQD baseUrl protocol');
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error('FQD baseUrl must not contain credentials, query, or fragment');
   }
   const host = parsed.hostname.toLowerCase();
   if (!(/^[a-z0-9.-]{1,253}$/.test(host) || /^\[[0-9a-f:]+\]$/.test(host)) || BLOCKED_METADATA_HOSTS.has(host)) {
-    throw new Error(`Disallowed FQD baseUrl hostname: ${parsed.hostname}`);
+    throw new Error('Disallowed FQD baseUrl hostname');
   }
   return parsed.toString().replace(/\/+$/, '');
 }
@@ -104,7 +104,7 @@ function parseEnvFile(filePath, out, allowedRoots) {
       if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
         v = v.slice(1, -1);
       }
-      if (k) out[k] = v;
+      if (k) out.set(k, v);
     }
   } catch {}
 }
@@ -116,7 +116,7 @@ function loadDriverConfig({
   const home = homedir();
   const configRoots = getAllowedConfigRoots();
   const caRoots = getAllowedCaRoots();
-  const cfg = Object.create(null);
+  const cfg = new Map();
 
   parseEnvFile(systemEnvPath, cfg, configRoots);
   parseEnvFile(join(home, '.config', 'fqd', 'ingest.env'), cfg, configRoots);
@@ -127,20 +127,20 @@ function loadDriverConfig({
       const parsed = JSON.parse(readFileSync(safeJsonPath, 'utf8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed)) {
-          if (v !== undefined && v !== null) cfg[k] = String(v);
+          if (v !== undefined && v !== null) cfg.set(k, String(v));
         }
       }
     } catch {}
   }
 
   for (const k of ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS']) {
-    if (process.env[k]) cfg[k] = process.env[k];
+    if (process.env[k]) cfg.set(k, process.env[k]);
   }
 
-  let rawUrl = (cfg.FQD_URL || 'http://127.0.0.1:8795').trim().replace(/\/+$/, '');
+  let rawUrl = (cfg.get('FQD_URL') || 'http://127.0.0.1:8795').trim().replace(/\/+$/, '');
   rawUrl = rawUrl.replace(/\/api\/local\/(quota|usage)$/i, '');
 
-  const rawCaPath = (cfg.FQD_CA_CERT || cfg.NODE_EXTRA_CA_CERTS || '').trim();
+  const rawCaPath = (cfg.get('FQD_CA_CERT') || cfg.get('NODE_EXTRA_CA_CERTS') || '').trim();
   let safeCaPath = rawCaPath ? resolveSafePath(rawCaPath, caRoots) : null;
   if (!safeCaPath && !rawCaPath) {
     for (const candidate of [join(home, '.config', 'fqd', 'caddy-root.crt'), systemCaPath]) {
@@ -151,7 +151,7 @@ function loadDriverConfig({
 
   return {
     baseUrl: validateBaseUrl(rawUrl, 'http://127.0.0.1:8795'),
-    hostLabel: validateHostLabel(cfg.FQD_HOST_LABEL || cfg.LINUX_HOST || ''),
+    hostLabel: validateHostLabel(cfg.get('FQD_HOST_LABEL') || cfg.get('LINUX_HOST') || ''),
     caCertPath: safeCaPath || '',
   };
 }

@@ -60,14 +60,26 @@ function validatePoolStateDir(rawDir) {
   }
   const resolved = resolve(trimmed);
   const allowedRoots = [DEFAULT_POOL_STATE_DIR, FALLBACK_POOL_STATE_DIR, resolve(tmpdir()), '/var/lib/firstmate'];
-  const allowed = allowedRoots.some((root) => {
+  for (const root of allowedRoots) {
     const base = resolve(root);
-    return resolved === base || resolved.startsWith(`${base}${sep}`);
-  });
-  if (!allowed) {
-    throw Object.assign(new Error(`agy stateDir outside allowed roots: ${resolved}`), { code: 'EACCES' });
+    if (resolved === base) return base;
+    if (resolved.startsWith(`${base}${sep}`)) return resolved;
   }
-  return resolved;
+  throw Object.assign(new Error(`agy stateDir outside allowed roots: ${resolved}`), { code: 'EACCES' });
+}
+
+// Resolve a single entry inside an already validated directory and refuse anything that escapes it.
+function safeJoin(baseDir, name) {
+  const base = resolve(baseDir);
+  const target = resolve(base, name);
+  if (!target.startsWith(`${base}${sep}`)) {
+    throw Object.assign(new Error(`Path escapes ${base}: ${name}`), { code: 'EACCES' });
+  }
+  return target;
+}
+
+function openPoolEntry(dir, name, flags) {
+  return openSync(safeJoin(dir, name), flags, 0o600);
 }
 
 function resolveAgyStateDir() {
@@ -314,24 +326,24 @@ function acquireLock(provider) {
 function openSharedPoolFile(filePath, accessMode) {
   const resolvedFile = resolve(filePath);
   const safeDir = validatePoolStateDir(dirname(resolvedFile));
-  const safeFilePath = join(safeDir, basename(resolvedFile));
+  const name = basename(resolvedFile);
   const flags = accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
   let fd;
   try {
-    fd = openSync(safeFilePath, flags, 0o600);
+    fd = openPoolEntry(safeDir, name, flags);
   } catch (err) {
     if (!err || err.code !== 'ENOENT') throw err;
     try {
-      fd = openSync(safeFilePath, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+      fd = openPoolEntry(safeDir, name, flags | fsConstants.O_CREAT | fsConstants.O_EXCL);
     } catch (createErr) {
       if (!createErr || createErr.code !== 'EEXIST') throw createErr;
-      fd = openSync(safeFilePath, flags, 0o600);
+      fd = openPoolEntry(safeDir, name, flags);
     }
   }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
-      throw Object.assign(new Error(`${safeFilePath} is not a regular file`), { code: 'EFTYPE' });
+      throw Object.assign(new Error(`${join(safeDir, name)} is not a regular file`), { code: 'EFTYPE' });
     }
     let isWorldWritableDir = false;
     try {
@@ -2211,11 +2223,9 @@ async function runRecoverBlocked({
     logError(`--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`);
     return 20;
   }
-  const lockFile = join(safeStateDir, 'live-query.lock');
-  const lastFile = join(safeStateDir, 'last-live-query');
   try {
-    accessSync(lockFile, fsConstants.W_OK);
-    accessSync(lastFile, fsConstants.W_OK);
+    accessSync(safeJoin(safeStateDir, 'live-query.lock'), fsConstants.W_OK);
+    accessSync(safeJoin(safeStateDir, 'last-live-query'), fsConstants.W_OK);
   } catch (err) {
     logError(`--recover-blocked: shared lock pre-flight failed in ${safeStateDir}: ${err?.message || err}`);
     return 20;

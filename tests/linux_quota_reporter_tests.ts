@@ -853,8 +853,9 @@ async function run() {
     assert.equal(stCleared.worker1.exhausted7d, false);
 
     // Driver config loading: matches FQD host conventions (8795 default, env/json files, URL suffix strip, CA fallback)
+    const driverEnvKeys = ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS'] as const;
     const savedEnv: Record<string, string | undefined> = {};
-    for (const k of ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS']) {
+    for (const k of driverEnvKeys) {
       savedEnv[k] = process.env[k];
       delete process.env[k];
     }
@@ -898,7 +899,8 @@ async function run() {
       assert.equal(envOverrideCfg.hostLabel, 'env-override-host');
       assert.equal(envOverrideCfg.caCertPath, '', 'disallowed CA path rejected');
     } finally {
-      for (const [k, v] of Object.entries(savedEnv)) {
+      for (const k of driverEnvKeys) {
+        const v = savedEnv[k];
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
