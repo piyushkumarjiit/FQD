@@ -30,6 +30,7 @@
    sudo install -m 0644 <checkout>/deploy/fqd-agy-recovery.timer /etc/systemd/system/
    sudo systemctl daemon-reload && sudo systemctl enable --now fqd-agy-recovery.timer
    ```
+   The driver runs as `agentic` and reads `FQD_URL`, `FQD_HOST_LABEL` (or `LINUX_HOST`), and `FQD_CA_CERT` (or `NODE_EXTRA_CA_CERTS`) from `/etc/fqd/reporter.env`, then `~/.config/fqd/ingest.env`, then `~/.config/fqd/reporter.json`, then the process environment (later sources win). `FQD_URL` defaults to `http://127.0.0.1:8795`, so set it on the pool host. A CA file outside `~/.config`, `/etc/fqd`, `/etc/ssl`, `/etc/pki`, or `/usr/local/share/ca-certificates` is ignored. When no CA is set, the driver looks for `~/.config/fqd/caddy-root.crt` and then `/etc/fqd/caddy-root.crt`. Set the host label to the same `linuxHost` the reporter pushes, or the driver will not find the pool accounts.
 
 ## Rollback Procedure
 
