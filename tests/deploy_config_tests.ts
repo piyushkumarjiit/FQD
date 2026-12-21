@@ -198,8 +198,8 @@ if (!hasDocker) {
   }
 }
 
-function parseSystemdUnit(content: string): Record<string, Record<string, string[]>> {
-  const sections: Record<string, Record<string, string[]>> = {};
+function parseSystemdUnit(content: string): Map<string, Map<string, string[]>> {
+  const sections = new Map<string, Map<string, string[]>>();
   let currentSection = '';
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -207,15 +207,17 @@ function parseSystemdUnit(content: string): Record<string, Record<string, string
     const secMatch = line.match(/^\[([^\]]+)\]$/);
     if (secMatch) {
       currentSection = secMatch[1].trim();
-      if (!sections[currentSection]) sections[currentSection] = {};
+      if (!sections.has(currentSection)) sections.set(currentSection, new Map());
       continue;
     }
     const eqIdx = line.indexOf('=');
     if (eqIdx > 0 && currentSection) {
       const key = line.slice(0, eqIdx).trim();
       const val = line.slice(eqIdx + 1).trim();
-      if (!sections[currentSection][key]) sections[currentSection][key] = [];
-      sections[currentSection][key].push(val);
+      const sec = sections.get(currentSection)!;
+      const list = sec.get(key) ?? [];
+      list.push(val);
+      sec.set(key, list);
     }
   }
   return sections;
@@ -223,19 +225,19 @@ function parseSystemdUnit(content: string): Record<string, Record<string, string
 
 // Recovery timer and service units (M3, m-d)
 const recoveryTimer = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd-agy-recovery.timer'), 'utf8'));
-assert(Boolean(recoveryTimer['Timer']?.['OnBootSec']?.length), 'fqd-agy-recovery.timer [Timer] has OnBootSec=');
+assert(Boolean(recoveryTimer.get('Timer')?.get('OnBootSec')?.length), 'fqd-agy-recovery.timer [Timer] has OnBootSec=');
 assert(
-  Boolean(recoveryTimer['Timer']?.['OnUnitActiveSec']?.length),
+  Boolean(recoveryTimer.get('Timer')?.get('OnUnitActiveSec')?.length),
   'fqd-agy-recovery.timer [Timer] has OnUnitActiveSec='
 );
-assert(!recoveryTimer['Timer']?.['Persistent'], 'fqd-agy-recovery.timer [Timer] has no Persistent=');
+assert(!recoveryTimer.get('Timer')?.get('Persistent'), 'fqd-agy-recovery.timer [Timer] has no Persistent=');
 
 const recoveryService = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd-agy-recovery.service'), 'utf8'));
-const timeoutVal = recoveryService['Service']?.['TimeoutStartSec']?.[0];
+const timeoutVal = recoveryService.get('Service')?.get('TimeoutStartSec')?.[0];
 assert(Boolean(timeoutVal && Number(timeoutVal) >= 240), 'fqd-agy-recovery.service [Service] TimeoutStartSec >= 240');
 assert(
   Boolean(
-    recoveryService['Service']?.['ExecStart']?.includes(
+    recoveryService.get('Service')?.get('ExecStart')?.includes(
       '/usr/local/bin/node /usr/local/bin/fqd-agy-recovery-driver.mjs'
     )
   ),

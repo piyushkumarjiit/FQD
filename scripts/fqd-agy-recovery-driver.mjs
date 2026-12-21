@@ -5,11 +5,12 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { homedir, hostname } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import * as tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_POOL_CONF = '/etc/firstmate/gpro-pool.conf';
@@ -18,19 +19,96 @@ const DEFAULT_REPORTER_PATH = '/usr/local/bin/fqd-quota-reporter.mjs';
 const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
 const SEVEN_DAYS_MS = 7 * 86400_000;
 const ONE_DAY_MS = 86400_000;
+const LINUX_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+const HOST_LABEL_RE = /^[a-zA-Z0-9._-]{1,253}$/;
+const BLOCKED_METADATA_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', '100.100.100.200']);
+
+function getAllowedConfigRoots() {
+  return [resolve(homedir(), '.config'), '/etc/fqd', '/etc/firstmate'];
+}
+
+function getAllowedCaRoots() {
+  return [resolve(homedir(), '.config'), '/etc/fqd', '/etc/ssl', '/etc/pki', '/usr/local/share/ca-certificates'];
+}
+
+function isPathInsideRoots(targetPath, allowedRoots) {
+  return allowedRoots.some((root) => {
+    const base = resolve(root);
+    return targetPath === base || targetPath.startsWith(`${base}${sep}`);
+  });
+}
+
+function resolveSafePath(rawPath, allowedRoots) {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) return null;
+  const resolved = resolve(trimmed);
+  if (!isPathInsideRoots(resolved, allowedRoots)) return null;
+  try {
+    const real = realpathSync(resolved);
+    if (!isPathInsideRoots(real, allowedRoots)) return null;
+    if (!statSync(real).isFile()) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+function validateBaseUrl(rawUrl, fallback = 'http://127.0.0.1:4317') {
+  const candidate = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : fallback;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid FQD baseUrl: ${candidate}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported FQD baseUrl protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('FQD baseUrl must not contain credentials, query, or fragment');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!(/^[a-z0-9.-]{1,253}$/.test(host) || /^\[[0-9a-f:]+\]$/.test(host)) || BLOCKED_METADATA_HOSTS.has(host)) {
+    throw new Error(`Disallowed FQD baseUrl hostname: ${parsed.hostname}`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function validateHostLabel(rawLabel, fallback = hostname()) {
+  if (typeof rawLabel === 'string') {
+    const trimmed = rawLabel.trim();
+    if (HOST_LABEL_RE.test(trimmed)) return trimmed;
+  }
+  return HOST_LABEL_RE.test(fallback) ? fallback : 'localhost';
+}
+
+function extractPemCertificates(pemText) {
+  if (typeof pemText !== 'string') return undefined;
+  const blocks = pemText.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+  return blocks && blocks.length > 0 ? blocks.join('\n') : undefined;
+}
 
 function loadDriverConfig() {
-  const cfgPath = process.env.FQD_CONFIG_PATH || join(homedir(), '.config', 'fqd-reporter.json');
+  const rawCfgPath = process.env.FQD_CONFIG_PATH || join(homedir(), '.config', 'fqd-reporter.json');
+  const safeCfgPath = resolveSafePath(rawCfgPath, getAllowedConfigRoots());
   let fileCfg = {};
-  try {
-    if (existsSync(cfgPath)) {
-      fileCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    }
-  } catch {}
+  if (safeCfgPath) {
+    try {
+      const parsed = JSON.parse(readFileSync(safeCfgPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        fileCfg = parsed;
+      }
+    } catch {}
+  }
+  const rawCaPath = process.env.FQD_CA_CERT || (typeof fileCfg.caCertPath === 'string' ? fileCfg.caCertPath : '');
+  const safeCaPath = rawCaPath ? resolveSafePath(rawCaPath, getAllowedCaRoots()) : null;
   return {
-    baseUrl: (process.env.FQD_BASE_URL || fileCfg.baseUrl || 'http://127.0.0.1:4317').replace(/\/+$/, ''),
-    hostLabel: process.env.FQD_HOST_LABEL || fileCfg.hostLabel || hostname(),
-    caCertPath: process.env.FQD_CA_CERT || fileCfg.caCertPath || '',
+    baseUrl: validateBaseUrl(process.env.FQD_BASE_URL || (typeof fileCfg.baseUrl === 'string' ? fileCfg.baseUrl : '')),
+    hostLabel: validateHostLabel(
+      process.env.FQD_HOST_LABEL || (typeof fileCfg.hostLabel === 'string' ? fileCfg.hostLabel : '')
+    ),
+    caCertPath: safeCaPath || '',
   };
 }
 
@@ -39,16 +117,23 @@ function readPoolUsers(confPath = DEFAULT_POOL_CONF) {
   return readFileSync(confPath, 'utf8')
     .split(/\r?\n/)
     .map((l) => l.replace(/#.*/, '').trim())
-    .filter(Boolean);
+    .filter((u) => LINUX_USER_RE.test(u));
 }
 
 function loadRecoveryState(recoveryPath) {
+  const clean = Object.create(null);
   try {
-    if (!existsSync(recoveryPath)) return {};
+    if (!existsSync(recoveryPath)) return clean;
     const parsed = JSON.parse(readFileSync(recoveryPath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return clean;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (LINUX_USER_RE.test(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+        clean[k] = v;
+      }
+    }
+    return clean;
   } catch {
-    return {};
+    return clean;
   }
 }
 
@@ -84,14 +169,32 @@ function readUserOauthMtimeMs(linuxUser, execSyncFn = execFileSync) {
 }
 
 function fetchQuotaSnapshot(cfg) {
-  const url = `${cfg.baseUrl}/api/quota?provider=antigravity&source=local_linux&linuxHost=${encodeURIComponent(cfg.hostLabel)}`;
-  const u = new URL(url);
-  const mod = u.protocol === 'https:' ? https : http;
-  const ca = cfg.caCertPath && existsSync(cfg.caCertPath) ? readFileSync(cfg.caCertPath) : undefined;
+  const baseUrl = validateBaseUrl(cfg?.baseUrl);
+  const hostLabel = validateHostLabel(cfg?.hostLabel);
+  const parsedBase = new URL(baseUrl);
+  const isHttps = parsedBase.protocol === 'https:';
+  const mod = isHttps ? https : http;
+  const params = new URLSearchParams({
+    provider: 'antigravity',
+    source: 'local_linux',
+    linuxHost: hostLabel,
+  });
+  const safeCaPath = cfg?.caCertPath ? resolveSafePath(cfg.caCertPath, getAllowedCaRoots()) : null;
+  const caPem = isHttps && safeCaPath ? extractPemCertificates(readFileSync(safeCaPath, 'utf8')) : undefined;
+  const agent = caPem ? new https.Agent({ secureContext: tls.createSecureContext({ ca: caPem }) }) : undefined;
+  const basePath = parsedBase.pathname.replace(/\/+$/, '');
+  const reqOptions = {
+    protocol: parsedBase.protocol,
+    hostname: parsedBase.hostname,
+    port: parsedBase.port ? Number(parsedBase.port) : isHttps ? 443 : 80,
+    path: `${basePath}/api/quota?${params.toString()}`,
+    method: 'GET',
+    timeout: 5000,
+    ...(agent ? { agent } : {}),
+  };
   return new Promise((resolvePromise, rejectPromise) => {
     const req = mod.request(
-      u,
-      { method: 'GET', timeout: 5000, ...(ca ? { ca } : {}) },
+      reqOptions,
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -154,7 +257,7 @@ async function runRecoveryTick({
 
   const quotaView = fetchQuotaFn ? await fetchQuotaFn(cfg) : await fetchQuotaSnapshot(cfg);
   const accounts = Array.isArray(quotaView?.accounts) ? quotaView.accounts : [];
-  const state = loadRecoveryState(recoveryPath);
+  const stateMap = new Map(Object.entries(loadRecoveryState(recoveryPath)));
   const eligible = [];
 
   for (const user of users) {
@@ -162,14 +265,14 @@ async function runRecoveryTick({
     if (!account) continue;
 
     const status = String(account.status || '');
-    const entry = state[user];
+    const entry = stateMap.get(user);
 
     if (!BLOCK_STATUSES.has(status)) {
       if (entry) {
         entry.exhausted7d = false;
         entry.lastClearedAt = entry.lastClearedAt || now;
         if (now - entry.lastClearedAt > ONE_DAY_MS) {
-          delete state[user];
+          stateMap.delete(user);
         }
       }
       continue;
@@ -189,7 +292,7 @@ async function runRecoveryTick({
         lastClearedAt: 0,
         exhausted7d: false,
       };
-      state[user] = cur;
+      stateMap.set(user, cur);
     } else if (cur.lastClearedAt > 0) {
       // Re-blocked within 24h flap window: keep attempts for flap damping, reset block start
       cur.firstBlockedAt = now;
@@ -223,14 +326,14 @@ async function runRecoveryTick({
   }
 
   if (eligible.length === 0) {
-    saveRecoveryState(recoveryPath, state);
+    saveRecoveryState(recoveryPath, Object.fromEntries(stateMap));
     return { probedUser: null, code: null };
   }
 
   eligible.sort((a, b) => a.lastProbeAt - b.lastProbeAt);
   const chosen = eligible[0];
   const { code, stderr } = probeFn(chosen.user, chosen.status);
-  const cur = state[chosen.user];
+  const cur = stateMap.get(chosen.user);
 
   if (code === 0) {
     cur.exhausted7d = false;
@@ -247,7 +350,7 @@ async function runRecoveryTick({
     logFn(`recovery probe unexpected exit ${code} for ${chosen.user}: ${stderr || ''}`.trim());
   }
 
-  saveRecoveryState(recoveryPath, state);
+  saveRecoveryState(recoveryPath, Object.fromEntries(stateMap));
   return { probedUser: chosen.user, code };
 }
 

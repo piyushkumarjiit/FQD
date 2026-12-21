@@ -30,8 +30,8 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { homedir, hostname, userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import * as tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
@@ -50,8 +50,28 @@ const POOL_CONF_PATH = '/etc/firstmate/gpro-pool.conf';
 const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
 let loggedStateDirFallback = false;
 
+function validatePoolStateDir(rawDir) {
+  if (typeof rawDir !== 'string') {
+    throw Object.assign(new Error('Invalid agy stateDir'), { code: 'EINVAL' });
+  }
+  const trimmed = rawDir.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw Object.assign(new Error(`Invalid agy stateDir: ${rawDir}`), { code: 'EINVAL' });
+  }
+  const resolved = resolve(trimmed);
+  const allowedRoots = [DEFAULT_POOL_STATE_DIR, FALLBACK_POOL_STATE_DIR, resolve(tmpdir()), '/var/lib/firstmate'];
+  const allowed = allowedRoots.some((root) => {
+    const base = resolve(root);
+    return resolved === base || resolved.startsWith(`${base}${sep}`);
+  });
+  if (!allowed) {
+    throw Object.assign(new Error(`agy stateDir outside allowed roots: ${resolved}`), { code: 'EACCES' });
+  }
+  return resolved;
+}
+
 function resolveAgyStateDir() {
-  if (process.env.FM_AGY_STATE_DIR) return process.env.FM_AGY_STATE_DIR;
+  if (process.env.FM_AGY_STATE_DIR) return validatePoolStateDir(process.env.FM_AGY_STATE_DIR);
   const lockFile = join(DEFAULT_POOL_STATE_DIR, 'live-query.lock');
   const lastFile = join(DEFAULT_POOL_STATE_DIR, 'last-live-query');
   try {
@@ -292,27 +312,30 @@ function acquireLock(provider) {
 // another user's file. A new file is created exclusively with an owner-only mode and only then
 // widened through its own descriptor, so no path is ever re-resolved after creation.
 function openSharedPoolFile(filePath, accessMode) {
+  const resolvedFile = resolve(filePath);
+  const safeDir = validatePoolStateDir(dirname(resolvedFile));
+  const safeFilePath = join(safeDir, basename(resolvedFile));
   const flags = accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
   let fd;
   try {
-    fd = openSync(filePath, flags, 0o600);
+    fd = openSync(safeFilePath, flags, 0o600);
   } catch (err) {
     if (!err || err.code !== 'ENOENT') throw err;
     try {
-      fd = openSync(filePath, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+      fd = openSync(safeFilePath, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
     } catch (createErr) {
       if (!createErr || createErr.code !== 'EEXIST') throw createErr;
-      fd = openSync(filePath, flags, 0o600);
+      fd = openSync(safeFilePath, flags, 0o600);
     }
   }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
-      throw Object.assign(new Error(`${filePath} is not a regular file`), { code: 'EFTYPE' });
+      throw Object.assign(new Error(`${safeFilePath} is not a regular file`), { code: 'EFTYPE' });
     }
     let isWorldWritableDir = false;
     try {
-      const dirSt = lstatSync(dirname(filePath));
+      const dirSt = lstatSync(safeDir);
       isWorldWritableDir = (dirSt.mode & 0o002) !== 0;
     } catch {}
     if (
@@ -359,7 +382,12 @@ function markLocalFailure(err) {
 }
 
 async function withAgyLiveLock(linuxUser, fn, opts = {}) {
-  const stateDir = opts.stateDir || resolveAgyStateDir();
+  let stateDir;
+  try {
+    stateDir = validatePoolStateDir(opts.stateDir || resolveAgyStateDir());
+  } catch (err) {
+    throw markLocalFailure(err);
+  }
   const pacingSec = opts.pacingSec ?? AGY_PACING_SEC;
   const waitSec = opts.waitSec ?? AGY_LOCK_WAIT_SEC;
   const nowSecFn = opts.nowSecFn || (() => Math.floor(Date.now() / 1000));
@@ -2176,13 +2204,20 @@ async function runRecoverBlocked({
   ...opts
 } = {}) {
   if (provider !== 'antigravity') return 20;
-  const lockFile = join(stateDir, 'live-query.lock');
-  const lastFile = join(stateDir, 'last-live-query');
+  let safeStateDir;
+  try {
+    safeStateDir = validatePoolStateDir(stateDir);
+  } catch (err) {
+    logError(`--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`);
+    return 20;
+  }
+  const lockFile = join(safeStateDir, 'live-query.lock');
+  const lastFile = join(safeStateDir, 'last-live-query');
   try {
     accessSync(lockFile, fsConstants.W_OK);
     accessSync(lastFile, fsConstants.W_OK);
   } catch (err) {
-    logError(`--recover-blocked: shared lock pre-flight failed in ${stateDir}: ${err?.message || err}`);
+    logError(`--recover-blocked: shared lock pre-flight failed in ${safeStateDir}: ${err?.message || err}`);
     return 20;
   }
   if (!cfg.token) {
@@ -2196,7 +2231,7 @@ async function runRecoverBlocked({
     const { stdout, stderr } = await withLock(
       linuxUser,
       () => execAgyCli(['-p', '/usage'], opts),
-      { ...opts, stateDir }
+      { ...opts, stateDir: safeStateDir }
     );
     rawUsage = `${stdout || ''}\n${stderr || ''}`.trim();
   } catch (err) {
