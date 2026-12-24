@@ -266,10 +266,12 @@ async function runServerTests() {
     store.setCredentials('cpa-unlinked-1', { authType: 'cpa', quarantined: true });
     store.upsertCpaLink({
       accountId: 'cpa-unlinked-1',
-      cpaFileId: 'cpa-file-1',
-      cpaProvider: 'antigravity',
+      cpaName: 'cpa-file-1.json',
+      authIndex: 'idx-cpa-unlinked-1',
+      identityKey: 'antigravity:idx-cpa-unlinked-1',
       state: 'unlinked',
-      lastSyncedAt: new Date().toISOString(),
+      lastSeenAt: Date.now(),
+      unlinkedAt: Date.now(),
     });
     const cpaCheckRes = await fetch(`${base}/api/accounts/cpa-unlinked-1/check-once`, {
       method: 'POST',
