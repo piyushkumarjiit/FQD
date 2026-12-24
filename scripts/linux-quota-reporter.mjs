@@ -2242,18 +2242,45 @@ async function runRecoverBlocked({
   ...opts
 } = {}) {
   if (provider !== 'antigravity') return 20;
+  const postRecoveryProbeError = async (errText, email = inspectLocalIdentity('antigravity').email) => {
+    if (!recoveryProbe || !cfg.token) return;
+    try {
+      await postFn(
+        `${cfg.baseUrl}/api/local/quota`,
+        cfg.token,
+        {
+          linuxUser,
+          linuxHost: cfg.hostLabel,
+          provider: 'antigravity',
+          email,
+          plan: '',
+          status: 'error',
+          errorMessage: String(errText || 'recovery probe failed').replace(/\s+/g, ' ').trim().slice(0, 300),
+          recoveryProbe: true,
+          activeAt: new Date().toISOString(),
+          buckets: [],
+        },
+        cfg.caCertPath
+      );
+    } catch {}
+  };
+
   let safeStateDir;
   try {
     safeStateDir = validateAgyStateDir(stateDir);
   } catch (err) {
-    logError(`--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`);
+    const errMsg = `--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`;
+    logError(errMsg);
+    await postRecoveryProbeError(errMsg);
     return 20;
   }
   try {
     accessSync(safeJoin(safeStateDir, 'live-query.lock'), fsConstants.W_OK);
     accessSync(safeJoin(safeStateDir, 'last-live-query'), fsConstants.W_OK);
   } catch (err) {
-    logError(`--recover-blocked: shared lock pre-flight failed in ${safeStateDir}: ${err?.message || err}`);
+    const errMsg = `--recover-blocked: shared lock pre-flight failed in ${safeStateDir}: ${err?.message || err}`;
+    logError(errMsg);
+    await postRecoveryProbeError(errMsg);
     return 20;
   }
   if (!cfg.token) {
@@ -2272,7 +2299,9 @@ async function runRecoverBlocked({
     rawUsage = `${stdout || ''}\n${stderr || ''}`.trim();
   } catch (err) {
     if (err?.localFailure) {
-      logError(`--recover-blocked: local/lock failure before agy: ${err?.message || err}`);
+      const errMsg = `--recover-blocked: local/lock failure before agy: ${err?.message || err}`;
+      logError(errMsg);
+      await postRecoveryProbeError(errMsg);
       return 20;
     }
     probeErrMsg = err?.message || String(err);
@@ -2311,27 +2340,7 @@ async function runRecoverBlocked({
   const msg = probeErrMsg || rawUsage || 'agy -p /usage returned no quota rows';
   const classified = classifyAgyCliError(msg);
   if (!BLOCK_STATUSES.has(classified.status)) {
-    if (recoveryProbe) {
-      try {
-        await postFn(
-          `${cfg.baseUrl}/api/local/quota`,
-          cfg.token,
-          {
-            linuxUser,
-            linuxHost: cfg.hostLabel,
-            provider: 'antigravity',
-            email: idInfo.email,
-            plan: '',
-            status: 'error',
-            errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
-            recoveryProbe: true,
-            activeAt: new Date().toISOString(),
-            buckets: [],
-          },
-          cfg.caCertPath
-        );
-      } catch {}
-    }
+    await postRecoveryProbeError(msg, idInfo.email);
     return 20;
   }
   try {
@@ -2411,7 +2420,7 @@ function handleCheckOnceEvent(
   if (hostLabel && payload.linuxHost && payload.linuxHost !== hostLabel) return false;
   const linuxUser = typeof payload.linuxUser === 'string' ? payload.linuxUser.trim() : '';
   if (!LINUX_USER_RE.test(linuxUser)) return false;
-  if (allowedUsers && allowedUsers.size > 0 && !allowedUsers.has(linuxUser)) return false;
+  if (!(allowedUsers instanceof Set) || allowedUsers.size === 0 || !allowedUsers.has(linuxUser)) return false;
   triggerFn(linuxUser, payload);
   return true;
 }
@@ -2424,6 +2433,7 @@ async function runCheckOnceListener({
   onReady = undefined,
   baseReconnectMs = 2000,
   maxReconnectMs = 60_000,
+  inactivityTimeoutMs = 75_000,
 } = {}) {
   if (!cfg.token) {
     logError('--listen-check-requests: missing LOCAL_INGEST_TOKEN / FQD_TOKEN_FILE');
@@ -2432,28 +2442,54 @@ async function runCheckOnceListener({
   const streamUrl = new URL(
     `${cfg.baseUrl}/api/local/check-requests/stream?linuxHost=${encodeURIComponent(cfg.hostLabel)}`
   );
-  const mod = streamUrl.protocol === 'https:' ? https : http;
-  const ca = cfg.caCertPath && existsSync(cfg.caCertPath) ? readFileSync(cfg.caCertPath, 'utf8') : undefined;
+  const isHttps = streamUrl.protocol === 'https:';
+  const mod = isHttps ? https : http;
+  let ca;
+  if (isHttps && cfg.caCertPath && existsSync(cfg.caCertPath)) {
+    try {
+      ca = [...tls.rootCertificates, readFileSync(cfg.caCertPath, 'utf8')];
+    } catch {}
+  }
   let attempt = 0;
 
   while (!signal?.aborted) {
-    const allowedUsersList = readPoolUsers(usersFile);
-    const allowedUsers = allowedUsersList.length > 0 ? new Set(allowedUsersList) : null;
+    const allowedUsers = readPoolUsers(usersFile);
 
     await new Promise((resolveAttempt) => {
       let settled = false;
+      let inactivityTimer = null;
+      const clearInactivityTimer = () => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+      };
       const done = () => {
         if (settled) return;
         settled = true;
+        clearInactivityTimer();
         signal?.removeEventListener('abort', onAbort);
         resolveAttempt();
       };
 
       let activeRes = null;
       const onAbort = () => {
+        clearInactivityTimer();
         req.destroy();
         activeRes?.destroy();
         done();
+      };
+      const resetInactivityTimer = () => {
+        clearInactivityTimer();
+        if (inactivityTimeoutMs > 0) {
+          inactivityTimer = setTimeout(() => {
+            const err = new Error(`SSE inactivity timeout after ${inactivityTimeoutMs}ms`);
+            activeRes?.destroy(err);
+            req.destroy(err);
+            done();
+          }, inactivityTimeoutMs);
+          inactivityTimer.unref?.();
+        }
       };
       const req = mod.request(
         streamUrl,
@@ -2475,9 +2511,11 @@ async function runCheckOnceListener({
             return;
           }
           attempt = 0;
+          resetInactivityTimer();
           let sseBuf = '';
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
+            resetInactivityTimer();
             sseBuf = parseSseChunk(sseBuf, chunk, ({ event, data }) => {
               if (event === 'ready') {
                 if (typeof onReady === 'function') onReady();
@@ -2513,6 +2551,7 @@ async function runCheckOnceListener({
         }
         done();
       });
+      resetInactivityTimer();
       req.end();
     });
 

@@ -275,7 +275,7 @@ chmod 0644 "${SYSTEMD_DIR}/fqd-check-once-listener.service"
 if [[ "$TEST_MODE" != "1" ]]; then
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload
-    systemctl enable --now fqd-check-once-listener.service
+    systemctl enable fqd-check-once-listener.service && systemctl restart fqd-check-once-listener.service
   else
     echo "Note: systemd not active; run 'systemctl daemon-reload && systemctl enable --now fqd-check-once-listener.service' on the host." >&2
   fi

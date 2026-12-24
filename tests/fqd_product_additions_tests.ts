@@ -385,8 +385,24 @@ async function runServerTests() {
     });
     assert.equal(capReg.status, 200);
 
+    const nonAgyLockedRes = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'claude1',
+        linuxHost: 'devbox-01',
+        provider: 'claude',
+        email: 'claude1@example.com',
+        status: 'needs_verification',
+        buckets: [],
+      }),
+    });
+    assert.equal(nonAgyLockedRes.status, 200);
+    const nonAgyLockedId = ((await nonAgyLockedRes.json()) as any).accountId;
+
     const stateAfterCap = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
     assert.equal(stateAfterCap.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, true);
+    assert.equal(stateAfterCap.accounts.find((a: any) => a.id === nonAgyLockedId).checkOnceCapable, false);
 
     // 16. SSE stream GET /api/local/check-requests/stream auto-registers capability & pushes check-once events
     const streamUnauth = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`);

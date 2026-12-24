@@ -1199,6 +1199,20 @@ async function run() {
         ),
         false
       );
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'antigravity', linuxHost: 'h1', linuxUser: 'root' },
+          { hostLabel: 'h1', allowedUsers: null as any, triggerFn: (u: string) => triggered.push(u) }
+        ),
+        false
+      );
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'antigravity', linuxHost: 'h1', linuxUser: 'worker1' },
+          { hostLabel: 'h1', allowedUsers: new Set<string>(), triggerFn: (u: string) => triggered.push(u) }
+        ),
+        false
+      );
       assert.deepEqual(triggered, ['worker1']);
 
       // runCheckOnceListener connects to SSE stream and triggers unit on check-once event
@@ -1239,6 +1253,50 @@ async function run() {
         abortCtrl.abort();
         sseServer.closeAllConnections?.();
         await new Promise<void>((r) => sseServer.close(() => r()));
+      }
+
+      // runCheckOnceListener fails closed when usersFile is missing and reconnects on inactivity timeout
+      let idleConnCount = 0;
+      const idleAbort = new AbortController();
+      const idleTriggered: string[] = [];
+      const idleServer = createServer((req, res) => {
+        if (req.url?.startsWith('/api/local/check-requests/stream')) {
+          idleConnCount += 1;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('event: ready\ndata: {"linuxHost":"h1"}\n\n');
+          res.write('event: check-once\ndata: {"provider":"antigravity","linuxHost":"h1","linuxUser":"root"}\n\n');
+          if (idleConnCount >= 2) {
+            idleAbort.abort();
+          }
+          req.on('close', () => res.end());
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((r) => idleServer.listen(0, '127.0.0.1', r));
+      const idlePort = (idleServer.address() as AddressInfo).port;
+      try {
+        await runCheckOnceListener({
+          cfg: {
+            baseUrl: `http://127.0.0.1:${idlePort}`,
+            token: 'test-token',
+            hostLabel: 'h1',
+            caCertPath: '',
+          },
+          usersFile: join(tmpHome, 'missing-agy-users.conf'),
+          signal: idleAbort.signal,
+          baseReconnectMs: 10,
+          maxReconnectMs: 20,
+          inactivityTimeoutMs: 60,
+          triggerFn: (u: string) => idleTriggered.push(u),
+        });
+        assert.ok(idleConnCount >= 2, `Expected SSE inactivity timeout reconnect, got ${idleConnCount} connections`);
+        assert.deepEqual(idleTriggered, []);
+      } finally {
+        idleAbort.abort();
+        idleServer.closeAllConnections?.();
+        await new Promise<void>((r) => idleServer.close(() => r()));
       }
 
       // runRecoverBlocked with recoveryProbe: true sends recoveryProbe on still-locked & non-block error
@@ -1286,6 +1344,28 @@ async function run() {
       assert.equal(rbCodeErr, 20);
       assert.equal(postedPayloads[1]?.recoveryProbe, true);
       assert.equal(postedPayloads[1]?.status, 'error');
+
+      const rbCodeLockFail = await runRecoverBlocked({
+        provider: 'antigravity',
+        linuxUser: 'worker1',
+        priorStatus: 'needs_verification',
+        recoveryProbe: true,
+        cfg: { baseUrl: 'http://127.0.0.1:8795', token: 'tok', hostLabel: 'h1', caCertPath: '' },
+        stateDir: rbStateDir,
+        withLock: async () => {
+          const err: any = new Error('live-query.lock busy');
+          err.localFailure = true;
+          throw err;
+        },
+        postFn: async (_url: string, _tok: string, body: any) => {
+          postedPayloads.push(body);
+          return { ok: true };
+        },
+      });
+      assert.equal(rbCodeLockFail, 20);
+      assert.equal(postedPayloads[2]?.recoveryProbe, true);
+      assert.equal(postedPayloads[2]?.status, 'error');
+      assert.deepEqual(postedPayloads[2]?.buckets, []);
 
       // setup-linux-reporter.sh generates fqd-check-once@.service and fqd-check-once-listener.service
       const setupRoot = join(tmpHome, 'setup-test');

@@ -1294,7 +1294,11 @@ async function handleApi(
           manualHold: holdsByAcc.get(a.id) ?? null,
           pendingRecoveryCheck,
           checkOnceCapable: a.readOnly
-            ? Boolean(a.linuxHost && (checkOnceCapableHosts.has(a.linuxHost) || activeCheckStreams.has(a.linuxHost)))
+            ? Boolean(
+                a.providerType === 'antigravity' &&
+                a.linuxHost &&
+                (checkOnceCapableHosts.has(a.linuxHost) || activeCheckStreams.has(a.linuxHost))
+              )
             : true,
           activeSession,
         };
