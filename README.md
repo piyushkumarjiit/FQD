@@ -86,7 +86,7 @@ All integrations are configured through environment variables; see [`.env.exampl
 | Routing policy | `CPA_WATERMARK_POLICY_FILE` | YAML with the status levels, account tiers and routing mode; see [`deploy/policy.example.yaml`](deploy/policy.example.yaml). Without a file FQD uses the defaults shown there. |
 | Routing mode | `CPA_ROUTING_MODE` | `off`, `shadow` or `enforce`. Overrides the mode in the policy file. |
 | LiteLLM | `LITELLM_URL`, `LITELLM_KEY` | Usage by alias, model and provider. Use a read-only key (see below), never your master key. |
-| Local Linux Ingest | `LOCAL_INGEST_TOKEN` | Bearer token (at least 24 characters) for event-driven pushes (`POST /api/local/quota`, `POST /api/local/usage`) from Linux workstations/servers. |
+| Local Linux Ingest | `LOCAL_INGEST_TOKEN` | Bearer token (at least 24 characters) for the `/api/local/*` endpoints used by Linux workstations/servers (see [`docs/local-linux-setup.md`](docs/local-linux-setup.md)). |
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional alert channel. |
 
 Accounts that CLIProxy does not serve can be added directly from the Accounts page; FQD then signs in and polls them itself.
@@ -151,7 +151,7 @@ Every account in one list. Filter by status (including **In use**) or provider, 
 Click any account to open it. The panel shows:
 
 - **Why it has its status**, in one sentence.
-- **Locked accounts** (`needs verification`, `quarantined`, `re-auth required`) show a lock banner with recovery steps for that lock and an **I verified it — check once** button, which runs one fresh check of that account. Healthy accounts never show it.
+- **Locked accounts** (`needs verification`, `quarantined`, `re-auth required`) show a lock banner with recovery steps for that lock and an **I verified it — check once** button, which runs one fresh check of that account. Healthy accounts never show it. On `local_linux` accounts the button appears only for Antigravity accounts whose host is running the check-once listener (see [`docs/local-linux-setup.md`](docs/local-linux-setup.md#5-on-demand-check-once-recovery-fqd-check-onceservice)).
 - **One bar per quota window the provider reports**, in the provider's order and with its own labels.
 - **Traffic & usage (`5h` / `24h` / `7d` / `30d`)** from SQLite (`cpa_usage` or `local_usage`): requests/turns, tokens, OpenRouter-priced API-equivalent value (`—` if unpriced), and per-model breakdown, plus live CLIProxy status and last-hour counters.
 - **Current reset period burn & Reset period history:** Exact tokens and requests burned in the active 5-hour and 7-day windows, plus a collapsible archive of completed reset cycles (`usage_window_history`) to track subscription allowance consistency over time.
@@ -287,6 +287,7 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; `status` must be a known status (including `needs_verification`) or the push is rejected with `400`; optional `sessionActive` (`true`/`false`) and `sessionLabel` drive the **In use** marker (also accepted by `/api/local/usage`); returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |
 | `GET /api/local/check-requests` | `LOCAL_INGEST_TOKEN` / Node Token | Pending check-once requests (under 10 minutes old) for locked `local_linux` accounts (`?linuxHost=`). |
+| `GET /api/local/check-requests/stream` | `LOCAL_INGEST_TOKEN` / Node Token | Server-Sent Events stream of `check-once` events for one host (`?linuxHost=` required); an open stream marks that host's Antigravity accounts as check-once capable. |
 | `GET /metrics` | `METRICS_TOKEN`, or `API_TOKEN` if unset | Returns 404 when neither token is configured. Bearer only; cookies are rejected. |
 
 ### `GET /api/quota`, `GET /api/quota/providers`, and `GET /api/quota/recommend`
