@@ -449,6 +449,42 @@ async function runServerTests() {
     }
     assert.equal(capableAfterDisconnect, false);
 
+    // 17. One click means one check: a listener reconnect while the delivered request is
+    // still pending must not redeliver it (otherwise the listener starts the unit again).
+    const pendingDelivered = (await (
+      await fetch(`${base}/api/local/check-requests?linuxHost=stream-box`, {
+        headers: { Authorization: `Bearer ${localIngestToken}` },
+      })
+    ).json()) as any;
+    assert.ok(
+      pendingDelivered.requests.some((r: any) => r.accountId === streamAccId),
+      'request should still be pending after delivery'
+    );
+    const reconnectAbort = new AbortController();
+    const reconnectRes = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+      signal: reconnectAbort.signal,
+    });
+    assert.equal(reconnectRes.status, 200);
+    const reconnectReader = reconnectRes.body!.getReader();
+    let reconnectBuf = '';
+    const reconnectDeadline = Date.now() + 500;
+    while (Date.now() < reconnectDeadline) {
+      const chunk = await Promise.race([
+        reconnectReader.read(),
+        new Promise<null>((r) => setTimeout(() => r(null), Math.max(1, reconnectDeadline - Date.now()))),
+      ]);
+      if (!chunk || chunk.done) break;
+      reconnectBuf += decoder.decode(chunk.value, { stream: true });
+    }
+    reconnectAbort.abort();
+    await reconnectReader.cancel().catch(() => {});
+    assert.ok(reconnectBuf.includes('event: ready'), `Expected ready on reconnect, got: ${reconnectBuf}`);
+    assert.ok(
+      !reconnectBuf.includes('event: check-once'),
+      `Reconnect must not redeliver an already-delivered request, got: ${reconnectBuf}`
+    );
+
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

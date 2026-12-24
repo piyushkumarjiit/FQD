@@ -135,6 +135,18 @@ function getCheckStreamSubscribers(store: Store): Map<string, Set<ServerResponse
   return map;
 }
 
+// Request ids already written to a listener. A reconnect replays only requests
+// that no listener has received yet, so one click starts at most one check.
+const deliveredCheckRequestsByStore = new WeakMap<Store, Set<string>>();
+function getDeliveredCheckRequests(store: Store): Set<string> {
+  let set = deliveredCheckRequestsByStore.get(store);
+  if (!set) {
+    set = new Set();
+    deliveredCheckRequestsByStore.set(store, set);
+  }
+  return set;
+}
+
 function listPendingCheckRequestsForHost(store: Store, hostFilter: string, nowMs: number = Date.now()) {
   const pending = store.listRecoveryCheckRequests('pending');
   const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
@@ -198,6 +210,7 @@ function broadcastCheckOnceEvent(
     }
     try {
       res.write(frame);
+      getDeliveredCheckRequests(store).add(payload.requestId);
     } catch {
       subs.delete(res);
     }
@@ -556,8 +569,13 @@ async function handleApi(
     subs.add(res);
 
     res.write(formatSseEvent('ready', { linuxHost }));
+    const delivered = getDeliveredCheckRequests(store);
+    const pendingIds = new Set(store.listRecoveryCheckRequests('pending').map((r) => r.requestId));
+    for (const id of delivered) if (!pendingIds.has(id)) delivered.delete(id);
     for (const item of listPendingCheckRequestsForHost(store, linuxHost)) {
+      if (delivered.has(item.requestId)) continue;
       res.write(formatSseEvent('check-once', item));
+      delivered.add(item.requestId);
     }
 
     const keepalive = setInterval(() => {
