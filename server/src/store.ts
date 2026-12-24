@@ -35,6 +35,16 @@ export interface NodeTokenRecord {
   lastUsedAt: number | null;
 }
 
+export interface RecoveryCheckRequestRecord {
+  accountId: string;
+  requestId: string;
+  status: 'pending' | 'running' | 'cleared' | 'still_locked' | 'failed';
+  requestedAt: number;
+  completedAt: number | null;
+  outcome: string | null;
+  priorStatus: string | null;
+}
+
 export interface UnauthenticatedQuotaReadConfig {
   mode: 'off' | 'allowlist';
   allowlist: string[];
@@ -328,6 +338,15 @@ export class Store {
         revoked_at INTEGER,
         last_used_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS recovery_check_requests (
+        account_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        requested_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        outcome TEXT,
+        prior_status TEXT
+      );
     `);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
@@ -567,6 +586,89 @@ export class Store {
     this.db.prepare('DELETE FROM local_usage WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM usage_window_history WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM account_incidents WHERE account_id = ?').run(id);
+    this.db.prepare('DELETE FROM recovery_check_requests WHERE account_id = ?').run(id);
+  }
+
+  getRecoveryCheckRequest(accountId: string): RecoveryCheckRequestRecord | null {
+    const r = this.db
+      .prepare(
+        'SELECT account_id, request_id, status, requested_at, completed_at, outcome, prior_status FROM recovery_check_requests WHERE account_id = ?'
+      )
+      .get(accountId) as any;
+    if (!r) return null;
+    return {
+      accountId: String(r.account_id),
+      requestId: String(r.request_id),
+      status: r.status as RecoveryCheckRequestRecord['status'],
+      requestedAt: Number(r.requested_at),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+      outcome: r.outcome ?? null,
+      priorStatus: r.prior_status ?? null,
+    };
+  }
+
+  listRecoveryCheckRequests(status?: RecoveryCheckRequestRecord['status']): RecoveryCheckRequestRecord[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare(
+              'SELECT account_id, request_id, status, requested_at, completed_at, outcome, prior_status FROM recovery_check_requests WHERE status = ? ORDER BY requested_at ASC'
+            )
+            .all(status)
+        : this.db
+            .prepare(
+              'SELECT account_id, request_id, status, requested_at, completed_at, outcome, prior_status FROM recovery_check_requests ORDER BY requested_at DESC'
+            )
+            .all()
+    ) as any[];
+    return rows.map((r) => ({
+      accountId: String(r.account_id),
+      requestId: String(r.request_id),
+      status: r.status as RecoveryCheckRequestRecord['status'],
+      requestedAt: Number(r.requested_at),
+      completedAt: r.completed_at != null ? Number(r.completed_at) : null,
+      outcome: r.outcome ?? null,
+      priorStatus: r.prior_status ?? null,
+    }));
+  }
+
+  upsertRecoveryCheckRequest(rec: RecoveryCheckRequestRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO recovery_check_requests (account_id, request_id, status, requested_at, completed_at, outcome, prior_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           request_id = excluded.request_id,
+           status = excluded.status,
+           requested_at = excluded.requested_at,
+           completed_at = excluded.completed_at,
+           outcome = excluded.outcome,
+           prior_status = excluded.prior_status`
+      )
+      .run(
+        rec.accountId,
+        rec.requestId,
+        rec.status,
+        rec.requestedAt,
+        rec.completedAt ?? null,
+        rec.outcome ?? null,
+        rec.priorStatus ?? null
+      );
+  }
+
+  markRecoveryCheckCompleted(
+    accountId: string,
+    status: 'cleared' | 'still_locked' | 'failed',
+    outcome: string | null = null,
+    completedAt: number = Date.now()
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE recovery_check_requests
+         SET status = ?, outcome = ?, completed_at = ?
+         WHERE account_id = ? AND status IN ('pending', 'running')`
+      )
+      .run(status, outcome, completedAt, accountId);
   }
 
   openOrUpdateIncident(
@@ -1152,6 +1254,28 @@ export class Store {
       .prepare("SELECT DISTINCT LOWER(email) AS email FROM local_usage WHERE ts >= ? AND email IS NOT NULL AND email != ''")
       .all(sinceMs) as Array<{ email: string }>;
     return new Set(rows.map((r) => r.email));
+  }
+
+  getRecentActiveCpaSummary(sinceMs: number): Map<string, { count: number; firstTs: number; lastTs: number }> {
+    const rows = this.db
+      .prepare('SELECT LOWER(email) AS email, COUNT(*) AS cnt, MIN(ts) AS firstTs, MAX(ts) AS lastTs FROM cpa_usage WHERE ts >= ? GROUP BY LOWER(email)')
+      .all(sinceMs) as Array<{ email: string; cnt: number; firstTs: number; lastTs: number }>;
+    const map = new Map<string, { count: number; firstTs: number; lastTs: number }>();
+    for (const r of rows) {
+      map.set(r.email, { count: Number(r.cnt), firstTs: Number(r.firstTs), lastTs: Number(r.lastTs) });
+    }
+    return map;
+  }
+
+  getRecentActiveLocalSummary(sinceMs: number): Map<string, { count: number; firstTs: number; lastTs: number }> {
+    const rows = this.db
+      .prepare('SELECT account_id AS accountId, COUNT(*) AS cnt, MIN(ts) AS firstTs, MAX(ts) AS lastTs FROM local_usage WHERE ts >= ? GROUP BY account_id')
+      .all(sinceMs) as Array<{ accountId: string; cnt: number; firstTs: number; lastTs: number }>;
+    const map = new Map<string, { count: number; firstTs: number; lastTs: number }>();
+    for (const r of rows) {
+      map.set(String(r.accountId), { count: Number(r.cnt), firstTs: Number(r.firstTs), lastTs: Number(r.lastTs) });
+    }
+    return map;
   }
 
   listNodeTokens(): NodeTokenRecord[] {

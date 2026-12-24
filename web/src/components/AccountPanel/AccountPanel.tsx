@@ -6,19 +6,26 @@ import {
   Badge,
   BucketBar,
   Dot,
+  IDLE_READING_NOTE,
   PencilIcon,
+  READONLY_TOOLTIP,
   STATUS_COLOR,
+  activeSessionOf,
   agoText,
   familyOf,
   fmtCompact,
   fmtNum,
   fmtSpend,
   levelsOf,
+  lockStepsOf,
   providerColor,
   providerName,
   reasonOf,
   slotOf,
   statusOf,
+  statusTooltipOf,
+  updatedAtOf,
+  updatedTooltipOf,
   viewOf,
   type PanelData,
 } from '../common/bits';
@@ -34,6 +41,9 @@ export const AccountPanel: React.FC<{
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(a.name);
   const [busy, setBusy] = useState(false);
+  const [checkingOnce, setCheckingOnce] = useState(false);
+  const [tipOpen, setTipOpen] = useState(false);
+  const [checkNote, setCheckNote] = useState<{ tone: 'pending' | 'cleared' | 'still-locked'; text: string } | null>(null);
   const [usageDetail, setUsageDetail] = useState<AccountUsageDetail | null>(null);
   const [usageSpan, setUsageSpan] = useState<'5h' | '24h' | '7d' | '30d'>('7d');
   const [incidents, setIncidents] = useState<
@@ -56,11 +66,22 @@ export const AccountPanel: React.FC<{
   const onHold = Boolean((view && view.manualHold !== 'none') || localHold);
   const rawActionUrl = (a.latestSnapshot as { actionUrl?: string | null } | undefined)?.actionUrl;
   const safeActionUrl = typeof rawActionUrl === 'string' && rawActionUrl.startsWith('https://') ? rawActionUrl : null;
+  const sess = activeSessionOf(a);
+  const updatedAt = updatedAtOf(a);
+  const lockGuidance = lockStepsOf(st, a);
+  const pendingCheck = a.pendingRecoveryCheck ?? null;
+  const isCheckPending = pendingCheck?.status === 'pending' || pendingCheck?.status === 'running';
+  const checkTipId = `check-once-tip-${a.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
   useEffect(() => {
     setName(a.name);
     setEditing(false);
+    setTipOpen(false);
+    setCheckNote(null);
   }, [a.id, a.name]);
+  useEffect(() => {
+    setCheckNote(null);
+  }, [pendingCheck?.requestId, pendingCheck?.status, pendingCheck?.completedAt]);
   useEffect(() => {
     let live = true;
     setUsageDetail(null);
@@ -81,11 +102,17 @@ export const AccountPanel: React.FC<{
   }, [editing]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !editing) onClose();
+      if (e.key === 'Escape') {
+        if (tipOpen) {
+          setTipOpen(false);
+          return;
+        }
+        if (!editing) onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, onClose]);
+  }, [editing, tipOpen, onClose]);
 
   const run = async (fn: () => Promise<unknown>, done: string) => {
     setBusy(true);
@@ -104,6 +131,46 @@ export const AccountPanel: React.FC<{
       const res = await api.refresh(a.id);
       if (res?.skipped) return res.reason || 'Refresh skipped';
     }, 'Account refreshed');
+  const requestCheckOnce = async () => {
+    setCheckingOnce(true);
+    setTipOpen(false);
+    try {
+      const res = await api.checkOnce(a.id);
+      if (res.request.status === 'pending' || res.request.status === 'running') {
+        const host = a.linuxHost || 'the pool host';
+        setCheckNote({
+          tone: 'pending',
+          text: `Queued for ${host}: waiting for one fresh recovery check (button locked while pending).`,
+        });
+        notify('One-shot check requested');
+      } else if (res.request.status === 'cleared') {
+        setCheckNote({
+          tone: 'cleared',
+          text: res.request.outcome || 'Fresh check succeeded; lock cleared.',
+        });
+        notify('Account healthy again — lock cleared');
+      } else if (res.request.status === 'failed') {
+        setCheckNote({
+          tone: 'still-locked',
+          text: res.request.outcome || 'Recovery check failed. Try again after cooldown.',
+        });
+        notify('Recovery check failed');
+      } else {
+        setCheckNote({
+          tone: 'still-locked',
+          text: res.request.outcome || 'Still locked. Complete the steps above before trying again.',
+        });
+        notify('Account is still locked');
+      }
+      await reload();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Check-once request failed.';
+      setCheckNote({ tone: 'still-locked', text: msg });
+      notify(msg);
+    } finally {
+      setCheckingOnce(false);
+    }
+  };
   const saveName = async () => {
     const next = name.trim();
     if (!next || next === a.name) return setEditing(false);
@@ -155,6 +222,12 @@ export const AccountPanel: React.FC<{
             ) : (
               <div className="name-row">
                 <h3>{a.name}</h3>
+                {sess.inUse && (
+                  <span className="b-inuse" title={sess.tooltip ?? 'Active session'}>
+                    <i />
+                    In use
+                  </span>
+                )}
                 <button className="icon-btn" title="Edit display name" aria-label="Edit display name" onClick={() => setEditing(true)}>
                   <PencilIcon />
                 </button>
@@ -174,15 +247,19 @@ export const AccountPanel: React.FC<{
                   ? 'from CLIProxy'
                   : 'added directly'}
             </div>
-            {a.readOnly && (a.lastActiveAt || a.lastSyncAt) && (
-              <div className="muted small" style={{ marginTop: 2 }}>
-                Last active {agoText(a.lastActiveAt || a.lastSyncAt)}
+            {updatedAt && (
+              <div className="muted small" style={{ marginTop: 2 }} title={updatedTooltipOf(a, updatedAt)}>
+                Updated {agoText(updatedAt)}
               </div>
             )}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {!editing && a.readOnly && <span className="badge b-readonly">Read-Only</span>}
-            {!editing && <Badge status={st} />}
+            {!editing && a.readOnly && (
+              <span className="badge b-readonly" title={READONLY_TOOLTIP}>
+                Read-Only
+              </span>
+            )}
+            {!editing && <Badge status={st} title={statusTooltipOf(data, a)} />}
             <button className="btn" aria-label="Close panel" onClick={onClose}>
               Close
             </button>
@@ -191,48 +268,139 @@ export const AccountPanel: React.FC<{
 
         <div className="why" style={{ borderLeft: `3px solid ${STATUS_COLOR[st]}` }}>{reasonOf(data, a)}</div>
 
-        {st === 'needs_verification' && (
-          <div className="d-banner d-banner-warn">
-            <b>Verification Required</b><br />
-            {a.latestSnapshot?.errorMessage || a.lastError || 'Account requires Google verification or appeal.'}
-            {safeActionUrl && (
-              <>
-                {' '}
-                <a href={safeActionUrl} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 600 }}>
-                  Verify / Appeal
-                </a>
-              </>
-            )}
+        {sess.inUse && sess.tooltip && (
+          <div className="d-sec" style={{ marginTop: 12 }}>
+            <h4>Active session</h4>
+            <p className="small" style={{ margin: 0 }}>{sess.tooltip}</p>
           </div>
         )}
 
-        {(st === 'tos' || st === 'quarantined') && (
-          <div className="d-banner d-banner-tos">
-            {st === 'quarantined' ? (
-              <>
-                <b>Account Quarantined</b><br />
-                {a.latestSnapshot?.errorMessage || a.lastError || 'Account quarantined due to a terminal error.'}{' '}
-                {a.readOnly
-                  ? 'Local quota checks are halted until credentials change.'
-                  : 'Routing & quota polling paused.'}
-              </>
-            ) : a.readOnly ? (
-              <>
-                <b>Account Restricted (403 TOS / Disabled)</b><br />
-                Upstream quota checks are halted on the host until local credentials change.
-              </>
-            ) : isGoogleProvider(a.providerType) ? (
-              <>
-                <b>Google 403 TOS Restriction</b><br />
-                Google 403 TOS notice · Appeal submitted. Polling paused in cooldown to protect account.<br />
-                <small style={{ opacity: 0.85 }}>Appeal submitted. Routing &amp; quota polling paused in cooldown to protect account.</small>
-              </>
-            ) : (
-              <>
-                <b>Provider TOS Restriction</b><br />
-                {a.latestSnapshot?.errorMessage || a.lastError || 'Provider TOS notice.'} Polling paused to protect account.
-              </>
+        {lockGuidance && (
+          <div className={`d-banner ${lockGuidance.bannerClass}`}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+              <b>{lockGuidance.title}</b>
+              {updatedAt && <span className="muted small">Locked {agoText(updatedAt)}</span>}
+            </div>
+            <p className="small" style={{ margin: '6px 0 0', color: 'var(--text)' }}>
+              {lockGuidance.summary}
+              {safeActionUrl && (
+                <>
+                  {' '}
+                  <a href={safeActionUrl} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 600, color: 'var(--link)' }}>
+                    Verify / Appeal
+                  </a>
+                </>
+              )}
+            </p>
+            {(a.latestSnapshot?.errorMessage || a.lastError) && (
+              <p className="muted small" style={{ margin: '4px 0 0' }}>
+                {a.latestSnapshot?.errorMessage || a.lastError}
+              </p>
             )}
+            <ol className="d-steps">
+              {lockGuidance.steps.map((step, i) => (
+                <li key={i}>{step}</li>
+              ))}
+            </ol>
+            <div className="d-check-row">
+              <div className="d-tip-anchor">
+                <button
+                  type="button"
+                  className="btn warn-action"
+                  disabled={checkingOnce || isCheckPending}
+                  aria-describedby={checkTipId}
+                  onClick={requestCheckOnce}
+                >
+                  {checkingOnce
+                    ? 'Checking…'
+                    : isCheckPending
+                      ? 'Check requested (1 pending)…'
+                      : 'I verified it — check once'}
+                </button>
+                <button
+                  type="button"
+                  className="d-info-btn"
+                  aria-label="Explain what I verified it — check once does"
+                  aria-expanded={tipOpen}
+                  aria-controls={checkTipId}
+                  title="Explain what Check once does"
+                  onClick={() => setTipOpen((v) => !v)}
+                >
+                  ?
+                </button>
+                <div
+                  id={checkTipId}
+                  className={`d-rich-tooltip ${tipOpen ? 'open' : ''}`.trim()}
+                  role="tooltip"
+                >
+                  <strong>What &ldquo;I verified it — check once&rdquo; does</strong>
+                  {a.readOnly ? (
+                    <>
+                      Asks the pool host (<code>{a.linuxHost || 'host'}</code>) to run <b>one</b> fresh check on this account.
+                    </>
+                  ) : (
+                    <>
+                      Runs <b>one</b> fresh check of this account right now (rate-limited; never recurring).
+                    </>
+                  )}
+                  <ul>
+                    <li>
+                      <b>One check per click:</b>{' '}
+                      {a.readOnly
+                        ? 'FQD cannot run local CLI checks itself; the host picks up this single request.'
+                        : 'Triggers one check of this account only, with a short cooldown before repeating.'}
+                    </li>
+                    <li>
+                      <b>When to use:</b> Only <em>after</em> you finish the steps above with the provider.
+                    </li>
+                    <li>
+                      <b>Does not unlock by itself:</b> It only clears FQD&apos;s lock flag if the account responds healthy again.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+              <span className="muted small">1 check per click · does not unlock by itself</span>
+            </div>
+            {(() => {
+              if (checkNote) {
+                return (
+                  <div className={`d-check-state ${checkNote.tone}`}>
+                    <span>{checkNote.text}</span>
+                  </div>
+                );
+              }
+              if (isCheckPending && pendingCheck) {
+                return (
+                  <div className="d-check-state pending">
+                    <span>
+                      <b>Check requested ({agoText(pendingCheck.requestedAt)}):</b>{' '}
+                      {a.readOnly
+                        ? `Waiting for ${a.linuxHost || 'host'} to run 1 recovery check.`
+                        : 'Running one fresh check…'}
+                    </span>
+                  </div>
+                );
+              }
+              if (pendingCheck?.status === 'still_locked') {
+                return (
+                  <div className="d-check-state still-locked">
+                    <span>
+                      <b>Still locked:</b> {pendingCheck.outcome || 'Complete the steps above before requesting another check.'}
+                    </span>
+                  </div>
+                );
+              }
+              if (pendingCheck?.status === 'failed') {
+                return (
+                  <div className="d-check-state still-locked">
+                    <span>
+                      <b>Check failed:</b> {pendingCheck.outcome || 'Recovery check did not complete. Try again after cooldown.'}
+                    </span>
+                  </div>
+                );
+              }
+              return null;
+            })()}
           </div>
         )}
 
@@ -268,6 +436,15 @@ export const AccountPanel: React.FC<{
           ) : (
             <span className="muted small">{a.lastError || 'The provider has not reported any quota yet.'}</span>
           )}
+        </div>
+
+        <div className="d-sec">
+          <h4>Reading freshness</h4>
+          <div className="kv">
+            <span className="muted">Last updated</span>
+            <b title={updatedTooltipOf(a, updatedAt)}>{updatedAt ? agoText(updatedAt) : '—'}</b>
+          </div>
+          <p className="muted small" style={{ margin: '6px 0 0' }}>{IDLE_READING_NOTE}</p>
         </div>
 
         <div className="d-sec">

@@ -8,6 +8,8 @@ import {
   ContextBar,
   Dot,
   Meter,
+  READONLY_TOOLTIP,
+  activeSessionOf,
   agoText,
   bindingOf,
   familyOf,
@@ -17,11 +19,14 @@ import {
   reasonOf,
   slotOf,
   statusOf,
+  statusTooltipOf,
   untilText,
+  updatedAtOf,
+  updatedTooltipOf,
   type PanelData,
 } from '../common/bits';
 
-type StatusFilter = 'all' | 'attention' | AccountStatus;
+type StatusFilter = 'all' | 'inuse' | 'attention' | AccountStatus;
 type SourceFilter = 'all' | 'cpa' | 'local_linux' | 'native';
 const STATUS_ORDER: Record<AccountStatus, number> = {
   exhausted: 0,
@@ -40,6 +45,7 @@ const SORT_LABEL: Record<string, string> = {
   fiveHour: '5-hour headroom',
   weekly: 'weekly headroom',
   reset: 'next reset',
+  updated: 'last updated',
   status: 'status',
 };
 
@@ -58,13 +64,15 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
   const status = (a: Account) => statusOf(data, a);
   const matchStatus = (a: Account, f: StatusFilter) =>
     f === 'all' ||
-    (f === 'attention'
-      ? status(a) === 'exhausted' ||
-        status(a) === 'tos' ||
-        status(a) === 'quarantined' ||
-        status(a) === 'needs_verification' ||
-        status(a) === 'reauth'
-      : status(a) === f);
+    (f === 'inuse'
+      ? activeSessionOf(a).inUse
+      : f === 'attention'
+        ? status(a) === 'exhausted' ||
+          status(a) === 'tos' ||
+          status(a) === 'quarantined' ||
+          status(a) === 'needs_verification' ||
+          status(a) === 'reauth'
+        : status(a) === f);
   const matchSource = (a: Account, s: SourceFilter) =>
     s === 'all' || (s === 'local_linux' ? Boolean(a.readOnly) : s === 'cpa' ? Boolean(a.cpaLinked) : !a.readOnly && !a.cpaLinked);
   const counts = (f: StatusFilter) => data.accounts.filter((a) => matchStatus(a, f)).length;
@@ -77,6 +85,11 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
       case 'fiveHour': return (w.fiveHour ?? w.binding)?.remaining ?? 101;
       case 'weekly': return w.weekly?.remaining ?? 101;
       case 'reset': return bindingOf(a)?.resetsAt ? new Date(bindingOf(a)!.resetsAt!).getTime() : Infinity;
+      case 'updated': {
+        const u = updatedAtOf(a);
+        const ms = u ? Date.parse(u) : NaN;
+        return Number.isFinite(ms) ? Date.now() - ms : Infinity;
+      }
       case 'status': return STATUS_ORDER[status(a)];
       default: return data.accounts.indexOf(a);
     }
@@ -100,7 +113,12 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
     });
 
   const chips: Array<[string, string]> = [];
-  if (st !== 'all') chips.push(['status', st === 'attention' ? 'Needs attention' : ACCOUNT_STATUS_LABEL[st]]);
+  if (st !== 'all') {
+    chips.push([
+      'status',
+      st === 'attention' ? 'Needs attention' : st === 'inuse' ? 'In use' : ACCOUNT_STATUS_LABEL[st],
+    ]);
+  }
   if (prov) chips.push(['provider', prov]);
   if (search) chips.push(['q', `"${search}"`]);
   if (sort !== 'slot') chips.push(['sort', `Sorted by ${SORT_LABEL[sort] ?? sort} (${dir === 'asc' ? 'lowest first' : 'highest first'})`]);
@@ -131,6 +149,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
       <div className="toolbar">
         <div className="seg-group" role="group" aria-label="Status">
           {statusButton('all', 'All')}
+          {statusButton('inuse', 'In use')}
           {statusButton('attention', 'Needs attention')}
           {statusButton('healthy', 'Healthy')}
           {statusButton('exhausted', 'Exhausted')}
@@ -168,25 +187,42 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
       {view === 'cards' ? (
         list.length ? (
           <div className="cards">
-            {list.map((a) => (
-              <button key={a.id} className="card acard drill" onClick={() => openAccount(a.id)}>
-                <div className="acard-head" style={{ width: '100%' }}>
-                  <div>
-                    <strong>{a.name}</strong> {a.readOnly && <span className="badge b-readonly" title="Event-driven local/remote CLI push (read-only)">Read-Only</span>}
-                    <div className="muted small">
-                      <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)}
-                      {a.readOnly && (a.lastActiveAt || a.lastSyncAt) ? ` · active ${agoText(a.lastActiveAt || a.lastSyncAt)}` : ''}
+            {list.map((a) => {
+              const sess = activeSessionOf(a);
+              const updatedAt = updatedAtOf(a);
+              return (
+                <button key={a.id} className={`card acard drill ${sess.inUse ? 'card-inuse' : ''}`.trim()} onClick={() => openAccount(a.id)}>
+                  <div className="acard-head" style={{ width: '100%' }}>
+                    <div>
+                      <div className="acct-name-line">
+                        <strong>{a.name}</strong>
+                        {sess.inUse && (
+                          <span className="b-inuse" title={sess.tooltip ?? 'Active session'}>
+                            <i />
+                            In use
+                          </span>
+                        )}
+                        {a.readOnly && (
+                          <span className="badge b-readonly" title={READONLY_TOOLTIP}>
+                            Read-Only
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted small" title={updatedTooltipOf(a, updatedAt)}>
+                        <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)}
+                        {updatedAt ? ` · Updated ${agoText(updatedAt)}` : ''}
+                      </div>
                     </div>
+                    <Badge status={status(a)} title={statusTooltipOf(data, a)} />
                   </div>
-                  <Badge status={status(a)} />
-                </div>
-                <div style={{ width: '100%' }}>
-                  {(effectiveSnapshot(a)?.buckets ?? []).map((b) => <BucketBar key={b.id} bucket={b} levels={levelsOf(data, a)} />)}
-                  {!(a.latestSnapshot?.buckets ?? []).length && <span className="muted small">No quota reported yet.</span>}
-                </div>
-                <div className="muted small">{reasonOf(data, a)}</div>
-              </button>
-            ))}
+                  <div style={{ width: '100%' }}>
+                    {(effectiveSnapshot(a)?.buckets ?? []).map((b) => <BucketBar key={b.id} bucket={b} levels={levelsOf(data, a)} />)}
+                    {!(a.latestSnapshot?.buckets ?? []).length && <span className="muted small">No quota reported yet.</span>}
+                  </div>
+                  <div className="muted small">{reasonOf(data, a)}</div>
+                </button>
+              );
+            })}
           </div>
         ) : (
           <div className="card empty">No accounts match these filters.</div>
@@ -202,6 +238,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                 {th('fiveHour', '5-hour')}
                 {th('weekly', 'Weekly')}
                 {th('reset', 'Next reset')}
+                {th('updated', 'Updated')}
                 {th('status', 'Status')}
               </tr>
             </thead>
@@ -209,30 +246,44 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
               {list.map((a) => {
                 const w = quotaWindows(a);
                 const b = bindingOf(a);
+                const sess = activeSessionOf(a);
+                const updatedAt = updatedAtOf(a);
                 return (
-                  <tr key={a.id} className={`clickable ${highlight === a.id ? 'hl' : ''}`} tabIndex={0} onClick={() => openAccount(a.id)} onKeyDown={(e) => (e.key === 'Enter' ? openAccount(a.id) : undefined)}>
+                  <tr
+                    key={a.id}
+                    className={`clickable ${highlight === a.id ? 'hl' : ''} ${sess.inUse ? 'row-inuse' : ''}`.trim()}
+                    tabIndex={0}
+                    onClick={() => openAccount(a.id)}
+                    onKeyDown={(e) => (e.key === 'Enter' ? openAccount(a.id) : undefined)}
+                  >
                     <td className="muted small">#{slotOf(data, a)}</td>
                     <td>
                       <div className="acct-cell">
-                        <strong>
-                          {a.name}{' '}
+                        <div className="acct-name-line">
+                          <strong>{a.name}</strong>
+                          {sess.inUse && (
+                            <span className="b-inuse" title={sess.tooltip ?? 'Active session'}>
+                              <i />
+                              In use
+                            </span>
+                          )}
                           {a.readOnly && (
-                            <span className="badge b-readonly" style={{ marginLeft: 4 }} title="Event-driven local/remote CLI push (read-only)">
+                            <span className="badge b-readonly" title={READONLY_TOOLTIP}>
                               Read-Only
                             </span>
                           )}
-                        </strong>
+                        </div>
                         {a.email && a.email !== a.name && <small>{a.email}</small>}
-                        {a.readOnly && (a.lastActiveAt || a.lastSyncAt) && (
-                          <small className="muted">Last active {agoText(a.lastActiveAt || a.lastSyncAt)}</small>
-                        )}
                       </div>
                     </td>
                     <td><Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)}</td>
                     <td><Meter value={(w.fiveHour ?? w.binding)?.remaining} levels={levelsOf(data, a)} /></td>
                     <td><Meter value={w.weekly?.remaining} levels={levelsOf(data, a)} /></td>
                     <td className="muted small">{b?.resetsAt ? `${b.label} in ${untilText(b.resetsAt)}` : '-'}</td>
-                    <td><Badge status={status(a)} /></td>
+                    <td className="muted small" title={updatedTooltipOf(a, updatedAt)}>
+                      {updatedAt ? agoText(updatedAt) : '—'}
+                    </td>
+                    <td><Badge status={status(a)} title={statusTooltipOf(data, a)} /></td>
                   </tr>
                 );
               })}

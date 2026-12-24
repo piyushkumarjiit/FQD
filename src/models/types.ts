@@ -118,6 +118,22 @@ export function sanitizeActionUrl(raw: unknown): string | undefined {
   }
 }
 
+export interface PendingRecoveryCheck {
+  requestId: string;
+  status: 'pending' | 'running' | 'cleared' | 'still_locked' | 'failed';
+  requestedAt: string;
+  completedAt?: string | null;
+  outcome?: string | null;
+  cooldownUntil?: string | null;
+}
+
+export interface ActiveSessionInfo {
+  startedAt: string;
+  host?: string;
+  label?: string;
+  count?: number;
+}
+
 export interface AccountEntity {
   id: string;
   name: string;
@@ -139,6 +155,10 @@ export interface AccountEntity {
   lastStatus: SyncStatus | 'idle';
   lastError?: string;
   latestSnapshot?: UsageSnapshot;
+  /** Latest one-shot recovery check state for locked accounts (populated on /api/state). */
+  pendingRecoveryCheck?: PendingRecoveryCheck | null;
+  /** Active in-flight session indicator (populated on /api/state). */
+  activeSession?: ActiveSessionInfo | null;
   createdAt: string;
 }
 

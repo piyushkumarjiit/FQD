@@ -207,8 +207,160 @@ export const STATUS_COLOR: Record<AccountStatus, string> = {
   quarantined: 'var(--tos)',
 };
 
-export const Badge: React.FC<{ status: AccountStatus | 'tight' }> = ({ status }) => (
-  <span className={`badge b-${status}`}>{status === 'tight' ? 'Tight' : ACCOUNT_STATUS_LABEL[status]}</span>
+export const READONLY_TOOLTIP =
+  'Host-pushed local CLI account (read-only): FQD receives snapshots from the Linux host hook and does not poll or reconnect it directly.';
+
+export const IDLE_READING_NOTE =
+  'Older readings are normal when idle — active OAuth sessions have full quota and the same models as last check.';
+
+export type LockKind = 'needs_verification' | 'quarantined' | 'reauth';
+
+export function lockKindOf(st: AccountStatus): LockKind | null {
+  if (st === 'needs_verification') return 'needs_verification';
+  if (st === 'quarantined' || st === 'tos') return 'quarantined';
+  if (st === 'reauth') return 'reauth';
+  return null;
+}
+
+export interface LockGuidance {
+  kind: LockKind;
+  title: string;
+  bannerClass: 'd-banner-warn' | 'd-banner-tos';
+  summary: string;
+  steps: string[];
+}
+
+/** Plain per-lock-kind recovery steps for locked accounts. Returns null for non-locked statuses. */
+export function lockStepsOf(st: AccountStatus, a: Account): LockGuidance | null {
+  const kind = lockKindOf(st);
+  if (!kind) return null;
+  const email = a.email || a.name;
+  const host = a.linuxHost || 'the pool host';
+  const linuxUser = a.linuxUser || 'the local user';
+  const checkStep = a.readOnly
+    ? `Click the button below to ask ${host} to run one fresh check and clear this flag.`
+    : 'Click the button below to run one fresh check of this account and clear this flag.';
+
+  if (kind === 'needs_verification') {
+    return {
+      kind,
+      title: 'Verification Required',
+      bannerClass: 'd-banner-warn',
+      summary:
+        'The provider paused this account until you complete verification. FQD will not route work here until a fresh check succeeds.',
+      steps: [
+        `Open the provider app signed in as ${email} and complete the verification prompt (emailed or stored links often expire).`,
+        'Send one quick message in the app to confirm chat responds normally.',
+        checkStep,
+      ],
+    };
+  }
+
+  if (kind === 'quarantined') {
+    return {
+      kind,
+      title: 'Account Quarantined (Restricted)',
+      bannerClass: 'd-banner-tos',
+      summary:
+        'The provider returned a restriction notice. FQD stopped routing and automated checks to protect the account.',
+      steps: [
+        `Check ${email} for any provider appeal or restriction notice, and complete the appeal if required.`,
+        'Confirm in the official app that the account is active again (do not run automated retries while restricted).',
+        a.readOnly
+          ? `Once confirmed working, click the button below to ask ${host} for one fresh check to clear the quarantine.`
+          : 'Once confirmed working, click the button below to run one fresh check to clear the quarantine.',
+      ],
+    };
+  }
+
+  return {
+    kind,
+    title: 'Re-authentication Required',
+    bannerClass: 'd-banner-warn',
+    summary: 'The OAuth session expired or was revoked. FQD cannot sign in for you.',
+    steps: [
+      a.readOnly
+        ? `Sign in again on ${host} as ${linuxUser} (re-run the CLI login or re-open the CLI session).`
+        : 'Reconnect or sign in again for this account with the provider.',
+      'Verify the login succeeded.',
+      a.readOnly
+        ? `Click the button below to ask ${host} to run one fresh check and return this account to the pool.`
+        : 'Click the button below to run one fresh check and return this account to the pool.',
+    ],
+  };
+}
+
+/** Most recent snapshot/sync/active timestamp for an account, across every provider. */
+export function updatedAtOf(a: Account): string | null {
+  return a.latestSnapshot?.fetchedAt || a.lastSyncAt || a.lastActiveAt || null;
+}
+
+/** Neutral tooltip text for an account's last-updated timestamp (no stale/unverified warning). */
+export function updatedTooltipOf(a: Account, iso: string | null = updatedAtOf(a)): string {
+  if (!iso) return `No reading recorded yet. ${IDLE_READING_NOTE}`;
+  const d = new Date(iso);
+  const abs = Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `Last updated ${abs} · ${IDLE_READING_NOTE}`;
+}
+
+/** Active-session state and concise tooltip for the "In use" indicator. */
+export function activeSessionOf(a: Account): { inUse: boolean; tooltip: string | null } {
+  const s = a.activeSession;
+  if (!s) return { inUse: false, tooltip: null };
+  const started = s.startedAt ? agoText(s.startedAt) : null;
+  if (s.label === 'CLIProxy' && typeof s.count === 'number') {
+    return {
+      inUse: true,
+      tooltip: `Active proxy traffic · ${s.count} ${s.count === 1 ? 'request' : 'requests'} in last 5m`,
+    };
+  }
+  const where = s.host ? ` on ${s.host}` : s.label ? ` · ${s.label}` : '';
+  const since = started && started !== 'unknown' ? ` · started ${started}` : '';
+  return {
+    inUse: true,
+    tooltip: `Active session${where}${since}`,
+  };
+}
+
+/** Concise one-line tooltip explaining an account's status badge. */
+export function statusTooltipOf(data: PanelData, a: Account): string {
+  const st = statusOf(data, a);
+  const b = bindingOf(a);
+  const sess = activeSessionOf(a);
+  switch (st) {
+    case 'healthy':
+      if (sess.inUse && sess.tooltip) return sess.tooltip;
+      return b ? `Available in rotation (${b.label} at ${b.remaining}%)` : 'Available in rotation';
+    case 'exhausted':
+      return b?.resetsAt
+        ? `Not in rotation: ${b.label} at ${b.remaining}% (resets in ${untilText(b.resetsAt)})`
+        : 'Not in rotation: quota exhausted or rate-limited';
+    case 'cooldown': {
+      const hold = viewOf(data, a.id)?.manualHold;
+      return hold && hold !== 'none'
+        ? `Not in rotation: manual ${hold} hold active`
+        : 'Not in rotation: cooldown active';
+    }
+    case 'paused':
+      return 'Not in rotation: paused by operator';
+    case 'needs_verification':
+      return 'Not in rotation: verification required — click to open steps and request one check';
+    case 'quarantined':
+    case 'tos':
+      return 'Not in rotation: quarantined / restricted — click to open recovery steps and check once';
+    case 'reauth':
+      return 'Not in rotation: sign-in expired — click to open re-auth steps and check once';
+    case 'logged_out':
+      return 'Not in rotation: logged out on host (no local credentials)';
+  }
+}
+
+export const Badge: React.FC<{ status: AccountStatus | 'tight'; title?: string }> = ({ status, title }) => (
+  <span className={`badge b-${status}${title ? ' badge-tip' : ''}`} title={title}>
+    {status === 'tight' ? 'Tight' : ACCOUNT_STATUS_LABEL[status]}
+  </span>
 );
 
 export const Dot: React.FC<{ color: string }> = ({ color }) => <span className="dot" style={{ background: color }} />;

@@ -142,7 +142,7 @@ FQD has four pages. Start on **Overview**: it answers whether anything needs you
 
 <img src="docs/screenshots/accounts.png" width="92%" alt="Accounts page filtered to accounts that need attention, opened from the Overview" />
 
-Every account in one list. Filter by status or provider, search by name, email or slot, sort by any column, and switch between the table and a card per account. When you arrive from the Overview, a bar at the top shows what you clicked; remove a filter there or go back.
+Every account in one list. Filter by status (including **In use**) or provider, search by name, email or slot, sort by any column, and switch between the table and a card per account. The **Updated** column shows when each account last reported; an old time is normal for an idle account and triggers no extra checks. Accounts with an active session show an **In use** marker, status badges explain themselves on hover, and **Read-Only** marks host-pushed `local_linux` accounts. When you arrive from the Overview, a bar at the top shows what you clicked; remove a filter there or go back.
 
 ### Account panel
 
@@ -151,6 +151,7 @@ Every account in one list. Filter by status or provider, search by name, email o
 Click any account to open it. The panel shows:
 
 - **Why it has its status**, in one sentence.
+- **Locked accounts** (`needs verification`, `quarantined`, `re-auth required`) show a lock banner with recovery steps for that lock and an **I verified it — check once** button, which runs one fresh check of that account. Healthy accounts never show it.
 - **One bar per quota window the provider reports**, in the provider's order and with its own labels.
 - **Traffic & usage (`5h` / `24h` / `7d` / `30d`)** from SQLite (`cpa_usage` or `local_usage`): requests/turns, tokens, OpenRouter-priced API-equivalent value (`—` if unpriced), and per-model breakdown, plus live CLIProxy status and last-hour counters.
 - **Current reset period burn & Reset period history:** Exact tokens and requests burned in the active 5-hour and 7-day windows, plus a collapsible archive of completed reset cycles (`usage_window_history`) to track subscription allowance consistency over time.
@@ -278,12 +279,14 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `GET /api/usage` | `API_TOKEN` | Unified deduplicated usage across CLIProxy, Local CLI/AGY, and LiteLLM (`?range=5h\|24h\|7d\|30d`). |
 | `GET /api/usage/allowances` | `API_TOKEN` | Provider `5h`/`7d` medians & peaks, per-account burn vs. projected full-cycle allowance, and cycle-over-cycle trend. |
 | `GET /api/accounts/:id/usage` | `API_TOKEN` | Per-account `5h`/`24h`/`7d`/`30d` totals, current reset-period burn, and completed reset-period history. |
+| `POST /api/accounts/:id/check-once` | `API_TOKEN` | One fresh check of one locked account (`needs_verification` / `quarantined` / `reauth_required`), only on request; `400` if the account is not locked, `409` while a check is pending, `429` within the per-account cooldown (default 60s). Direct accounts are checked immediately (`mode: "direct"`); `local_linux` accounts are queued for their reporter (`mode: "queued"`). |
 | `POST /api/cpa/hold` / `POST /api/accounts/:id/hold` | `API_TOKEN` | Timed `airgap` / `quarantine` / `none` holds (`ttlSeconds` `60s`–`30d`) across CPA, native, and `local_linux` accounts. |
 | `GET/PUT /api/cpa/policy` | `API_TOKEN` | Read or update the watermark / token-maximizing routing policy (validated, atomically saved to `watermark-policy.yaml`, and hot-reloaded); also reports any active `unmanaged` CLIProxy accounts. |
 | `POST /api/cpa/manage` | `API_TOKEN` | Re-enables watermark management (`managed: true`) and syncs `applied` weights for unmanaged CLIProxy accounts. |
 | `GET/POST/DELETE /api/nodes/tokens` | `API_TOKEN` | List, create, and revoke scoped Bearer tokens for non-allowlisted nodes. |
-| `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; `status` must be a known status (including `needs_verification`) or the push is rejected with `400`; returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
+| `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; `status` must be a known status (including `needs_verification`) or the push is rejected with `400`; optional `sessionActive` (`true`/`false`) and `sessionLabel` drive the **In use** marker (also accepted by `/api/local/usage`); returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |
+| `GET /api/local/check-requests` | `LOCAL_INGEST_TOKEN` / Node Token | Pending check-once requests (under 10 minutes old) for locked `local_linux` accounts (`?linuxHost=`). |
 | `GET /metrics` | `METRICS_TOKEN`, or `API_TOKEN` if unset | Returns 404 when neither token is configured. Bearer only; cookies are rejected. |
 
 ### `GET /api/quota`, `GET /api/quota/providers`, and `GET /api/quota/recommend`

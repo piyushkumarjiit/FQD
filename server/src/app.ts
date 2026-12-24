@@ -99,6 +99,30 @@ export interface AppConfig {
   allowedHosts?: string[];
   /** Maximum accepted size of the request line plus headers. Defaults to 8 KiB. */
   maxHeaderSize?: number;
+  /** Minimum cooldown between one-shot recovery checks for the same account (ms). Defaults to 60_000. */
+  checkOnceCooldownMs?: number;
+}
+
+const DEFAULT_CHECK_ONCE_COOLDOWN_MS = 60_000;
+const PENDING_CHECK_STALE_MS = 10 * 60_000;
+const ACTIVE_SESSION_WINDOW_MS = 5 * 60_000;
+const LOCAL_SESSION_HEARTBEAT_TTL_MS = 15 * 60_000;
+
+interface LocalSessionState {
+  startedAt: string;
+  expiresAt: number;
+  endedAt?: number;
+  host?: string;
+  label?: string;
+}
+const activeLocalSessionsByStore = new WeakMap<Store, Map<string, LocalSessionState>>();
+function getActiveLocalSessions(store: Store): Map<string, LocalSessionState> {
+  let map = activeLocalSessionsByStore.get(store);
+  if (!map) {
+    map = new Map();
+    activeLocalSessionsByStore.set(store, map);
+  }
+  return map;
 }
 
 export interface AppDeps {
@@ -406,6 +430,37 @@ async function handleApi(
     return false;
   };
 
+  if (path === '/api/local/check-requests' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
+    if (!ok) return;
+    const hostFilter = (url.searchParams.get('linuxHost') || '').trim();
+    const pending = store.listRecoveryCheckRequests('pending');
+    const nowMs = Date.now();
+    const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
+    const items = [];
+    for (const r of pending) {
+      if (nowMs - r.requestedAt >= PENDING_CHECK_STALE_MS) continue;
+      const acc = store.getAccount(r.accountId);
+      if (!acc || !acc.readOnly) continue;
+      const snapStatus = acc.latestSnapshot?.status;
+      const isLocked =
+        LOCK_STATUSES.has(acc.lastStatus) ||
+        (snapStatus != null && LOCK_STATUSES.has(snapStatus));
+      if (!isLocked) continue;
+      if (hostFilter && acc.linuxHost !== hostFilter) continue;
+      items.push({
+        requestId: r.requestId,
+        accountId: r.accountId,
+        linuxUser: acc.linuxUser ?? null,
+        linuxHost: acc.linuxHost ?? null,
+        provider: acc.providerType,
+        priorStatus: r.priorStatus ?? acc.lastStatus,
+        requestedAt: new Date(r.requestedAt).toISOString(),
+      });
+    }
+    return send(res, 200, { ok: true, requests: items });
+  }
+
   if ((path === '/api/local/quota' || path === '/api/local/usage') && method === 'POST') {
     const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
     if (!ok) return;
@@ -547,8 +602,35 @@ async function handleApi(
       };
     };
 
+    const updateLocalSession = (accId: string, host: string) => {
+      const sessions = getActiveLocalSessions(store);
+      if (body.sessionActive === true) {
+        const prev = sessions.get(accId);
+        const nowMs = Date.now();
+        const label =
+          typeof body.sessionLabel === 'string' && body.sessionLabel.trim()
+            ? body.sessionLabel.trim().slice(0, 120)
+            : prev?.label;
+        sessions.set(accId, {
+          startedAt: prev && !prev.endedAt && prev.expiresAt > nowMs ? prev.startedAt : new Date(nowMs).toISOString(),
+          expiresAt: nowMs + LOCAL_SESSION_HEARTBEAT_TTL_MS,
+          host,
+          label,
+        });
+      } else if (body.sessionActive === false) {
+        const nowMs = Date.now();
+        sessions.set(accId, {
+          startedAt: new Date(nowMs).toISOString(),
+          expiresAt: nowMs + ACTIVE_SESSION_WINDOW_MS,
+          endedAt: nowMs,
+          host,
+        });
+      }
+    };
+
     if (path === '/api/local/usage') {
       const inserted = ingestUsageEvents(body.events ?? body.usageEvents);
+      updateLocalSession(accountId, linuxHost);
       const stateInfo = summarizeLocalState(existingAcc);
       return send(res, 200, { ok: true, accountId, inserted, ...stateInfo });
     }
@@ -696,6 +778,7 @@ async function handleApi(
       },
     });
     const insertedUsage = ingestUsageEvents(body.usageEvents);
+    updateLocalSession(account.id, linuxHost);
     quotaCache?.invalidateImmediate();
     const stateInfo = summarizeLocalState(account);
     return send(res, 200, {
@@ -983,6 +1066,8 @@ async function handleApi(
   }
 
   if (path === '/api/state' && method === 'GET') {
+    const nowMs = Date.now();
+    const cooldownMs = Math.max(1_000, config.checkOnceCooldownMs ?? DEFAULT_CHECK_ONCE_COOLDOWN_MS);
     const activeHolds = store.listActiveManualHolds();
     const holdsByAcc = new Map(
       activeHolds.map((h) => [
@@ -994,15 +1079,81 @@ async function handleApi(
         },
       ])
     );
+    const checkReqsByAcc = new Map(
+      store.listRecoveryCheckRequests().map((r) => [r.accountId, r])
+    );
+    const recentSinceMs = nowMs - ACTIVE_SESSION_WINDOW_MS;
+    const recentCpa = store.getRecentActiveCpaSummary(recentSinceMs);
+    const recentLocal = store.getRecentActiveLocalSummary(recentSinceMs);
+    const localSessions = getActiveLocalSessions(store);
+    for (const [k, v] of localSessions) {
+      if (v.expiresAt <= nowMs) localSessions.delete(k);
+    }
+
     return send(res, 200, {
       // Credentials are never part of the account object. cpaLinked tells the panel which
       // accounts come from CLIProxy (cooldown applies) and which were added directly
       // (reconnect and delete apply).
-      accounts: store.listAccounts().map((a) => ({
-        ...a,
-        cpaLinked: store.getCpaLink(a.id)?.state === 'linked',
-        manualHold: holdsByAcc.get(a.id) ?? null,
-      })),
+      accounts: store.listAccounts().map((a) => {
+        const cpaLinked = store.getCpaLink(a.id)?.state === 'linked';
+        const rec = checkReqsByAcc.get(a.id);
+        let pendingRecoveryCheck = null;
+        if (rec) {
+          const isStalePending =
+            (rec.status === 'pending' || rec.status === 'running') &&
+            nowMs - rec.requestedAt > PENDING_CHECK_STALE_MS;
+          const isRecentOutcome =
+            rec.completedAt != null && nowMs - rec.completedAt <= 15 * 60_000;
+          if ((!isStalePending && (rec.status === 'pending' || rec.status === 'running')) || isRecentOutcome) {
+            const cdUntil = rec.requestedAt + cooldownMs;
+            pendingRecoveryCheck = {
+              requestId: rec.requestId,
+              status: rec.status,
+              requestedAt: new Date(rec.requestedAt).toISOString(),
+              completedAt: rec.completedAt != null ? new Date(rec.completedAt).toISOString() : null,
+              outcome: rec.outcome,
+              cooldownUntil: cdUntil > nowMs ? new Date(cdUntil).toISOString() : null,
+            };
+          }
+        }
+
+        let activeSession = null;
+        const explicitLocal = localSessions.get(a.id);
+        if (explicitLocal && !explicitLocal.endedAt && explicitLocal.expiresAt > nowMs) {
+          activeSession = {
+            startedAt: explicitLocal.startedAt,
+            host: explicitLocal.host ?? a.linuxHost,
+            label: explicitLocal.label,
+          };
+        } else if (a.readOnly) {
+          const loc = recentLocal.get(a.id);
+          const endedAt = explicitLocal?.endedAt ?? 0;
+          if (loc && loc.count > 0 && loc.lastTs > endedAt) {
+            activeSession = {
+              startedAt: new Date(loc.firstTs).toISOString(),
+              host: a.linuxHost,
+              count: loc.count,
+            };
+          }
+        } else if (cpaLinked && a.email) {
+          const cpa = recentCpa.get(a.email.toLowerCase());
+          if (cpa && cpa.count > 0) {
+            activeSession = {
+              startedAt: new Date(cpa.firstTs).toISOString(),
+              label: 'CLIProxy',
+              count: cpa.count,
+            };
+          }
+        }
+
+        return {
+          ...a,
+          cpaLinked,
+          manualHold: holdsByAcc.get(a.id) ?? null,
+          pendingRecoveryCheck,
+          activeSession,
+        };
+      }),
       lastSyncAllAt: tracker.lastSyncAllAt,
       intervalMin: tracker.intervalMin(),
       pollingMode: tracker.isPollingPaused?.() ? 'manual' : 'auto',
@@ -2259,7 +2410,7 @@ async function handleApi(
     return send(res, 200, { ok: true });
   }
 
-  const m = /^\/api\/accounts\/([^/]+?)(\/refresh)?$/.exec(path);
+  const m = /^\/api\/accounts\/([^/]+?)(\/refresh|\/check-once)?$/.exec(path);
   if (m) {
     let id = m[1];
     try {
@@ -2269,7 +2420,161 @@ async function handleApi(
     }
     const account = store.getAccount(id);
     if (!account) return send(res, 404, { error: 'not found' });
-    if (m[2] && method === 'POST') {
+    if (m[2] === '/check-once' && method === 'POST') {
+      const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
+      const creds = store.getCredentials(id);
+      const snapStatus = account.latestSnapshot?.status;
+      const isLocked =
+        LOCK_STATUSES.has(account.lastStatus) ||
+        (snapStatus != null && LOCK_STATUSES.has(snapStatus)) ||
+        Boolean(creds?.quarantined);
+      if (!isLocked) {
+        return send(res, 400, { error: 'Account is not locked; check-once is only available for locked accounts.' });
+      }
+
+      const nowMs = Date.now();
+      const cooldownMs = Math.max(1_000, config.checkOnceCooldownMs ?? DEFAULT_CHECK_ONCE_COOLDOWN_MS);
+      const existingReq = store.getRecoveryCheckRequest(id);
+      if (existingReq) {
+        const isInFlight =
+          (existingReq.status === 'pending' || existingReq.status === 'running') &&
+          nowMs - existingReq.requestedAt < PENDING_CHECK_STALE_MS;
+        if (isInFlight) {
+          const retryAfterSec = Math.max(
+            1,
+            Math.ceil((existingReq.requestedAt + cooldownMs - nowMs) / 1000)
+          );
+          return send(
+            res,
+            409,
+            {
+              error: 'A one-shot recovery check is already pending for this account.',
+              retryAfterSec,
+              request: {
+                requestId: existingReq.requestId,
+                status: existingReq.status,
+                requestedAt: new Date(existingReq.requestedAt).toISOString(),
+              },
+            },
+            { 'Retry-After': String(retryAfterSec) }
+          );
+        }
+        const elapsed = nowMs - existingReq.requestedAt;
+        if (elapsed < cooldownMs) {
+          const retryAfterSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000));
+          const cooldownUntil = new Date(existingReq.requestedAt + cooldownMs).toISOString();
+          return send(
+            res,
+            429,
+            {
+              error: `Please wait ${retryAfterSec}s before requesting another check for this account.`,
+              retryAfterSec,
+              cooldownUntil,
+            },
+            { 'Retry-After': String(retryAfterSec) }
+          );
+        }
+      }
+
+      const requestId = randomBytes(8).toString('hex');
+      const priorStatus = LOCK_STATUSES.has(account.lastStatus)
+        ? account.lastStatus
+        : snapStatus && LOCK_STATUSES.has(snapStatus)
+          ? snapStatus
+          : 'quarantined';
+      const cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
+
+      if (account.readOnly) {
+        store.upsertRecoveryCheckRequest({
+          accountId: id,
+          requestId,
+          status: 'pending',
+          requestedAt: nowMs,
+          completedAt: null,
+          outcome: null,
+          priorStatus,
+        });
+        return send(res, 200, {
+          ok: true,
+          mode: 'queued',
+          request: {
+            requestId,
+            status: 'pending',
+            requestedAt: new Date(nowMs).toISOString(),
+            cooldownUntil,
+          },
+        });
+      }
+
+      store.upsertRecoveryCheckRequest({
+        accountId: id,
+        requestId,
+        status: 'running',
+        requestedAt: nowMs,
+        completedAt: null,
+        outcome: null,
+        priorStatus,
+      });
+
+      try {
+        await tracker.sync(id, { recoveryProbe: true });
+        if (cpaWatermarkService && store.getCpaLink(id)?.state === 'linked') {
+          await cpaWatermarkService.run().catch((err) => {
+            console.error('[check-once] cpaWatermarkService.run failed:', err);
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Recovery check failed';
+        store.markRecoveryCheckCompleted(id, 'failed', msg, Date.now());
+        quotaCache?.invalidateImmediate();
+        return send(res, 200, {
+          ok: true,
+          mode: 'direct',
+          account: store.getAccount(id),
+          request: {
+            requestId,
+            status: 'failed',
+            requestedAt: new Date(nowMs).toISOString(),
+            completedAt: new Date().toISOString(),
+            outcome: msg,
+            cooldownUntil,
+          },
+        });
+      }
+
+      quotaCache?.invalidateImmediate();
+      const updatedAcc = store.getAccount(id);
+      const updatedCreds = store.getCredentials(id);
+      const stillBlocked = Boolean(
+        updatedAcc &&
+          (LOCK_STATUSES.has(updatedAcc.lastStatus) ||
+            (updatedAcc.latestSnapshot?.status && LOCK_STATUSES.has(updatedAcc.latestSnapshot.status)) ||
+            updatedCreds?.quarantined)
+      );
+      const probeOk = updatedAcc?.lastStatus === 'ok' && !stillBlocked;
+      const finalStatus = stillBlocked ? 'still_locked' : probeOk ? 'cleared' : 'failed';
+      const outcome = stillBlocked
+        ? updatedAcc?.latestSnapshot?.errorMessage || updatedAcc?.lastError || 'Account is still locked.'
+        : probeOk
+          ? 'Fresh check succeeded; lock cleared.'
+          : updatedAcc?.latestSnapshot?.errorMessage || updatedAcc?.lastError || 'Recovery check did not succeed.';
+      const completedAt = Date.now();
+      store.markRecoveryCheckCompleted(id, finalStatus, outcome, completedAt);
+      return send(res, 200, {
+        ok: true,
+        mode: 'direct',
+        account: updatedAcc,
+        request: {
+          requestId,
+          status: finalStatus,
+          requestedAt: new Date(nowMs).toISOString(),
+          completedAt: new Date(completedAt).toISOString(),
+          outcome,
+          cooldownUntil,
+        },
+      });
+    }
+    if (m[2] === '/refresh' && method === 'POST') {
       if (account.readOnly) {
         return send(res, 400, { error: 'Read-only local account cannot be polled' });
       }

@@ -72,6 +72,8 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 0.92em; }
 .btn:hover { border-color: var(--border-hi); }
 .btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn.warn-action { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.55); color: #fde68a; font-weight: 600; }
+.btn.warn-action:hover:not(:disabled) { background: rgba(245, 158, 11, 0.22); border-color: var(--warn); }
 .btn.danger { color: var(--bad); border-color: rgba(239, 68, 68, 0.4); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; border: 1px solid transparent; background: none; color: var(--muted); cursor: pointer; flex: none; }
@@ -88,9 +90,13 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 0.92em; }
 .b-reauth { background: var(--warn-soft); color: var(--warn); }
 .b-needs_verification { background: var(--warn-soft); color: var(--warn); }
 .b-logged_out { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
-.b-readonly { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+.b-readonly { background: rgba(148, 163, 184, 0.14); color: var(--muted); cursor: help; }
+.b-readonly::before { display: none; }
 .b-tos { background: var(--tos-soft); color: var(--tos); }
 .b-quarantined { background: var(--tos-soft); color: var(--tos); }
+.badge-tip { cursor: help; }
+.b-inuse { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 650; border-radius: 999px; padding: 1px 8px; background: var(--ok-soft); border: 1px solid rgba(34, 197, 94, 0.35); color: var(--ok); white-space: nowrap; cursor: help; }
+.b-inuse i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25); display: inline-block; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; }
 .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: var(--card-hi); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
 .pill:hover { border-color: var(--border-hi); }
@@ -193,12 +199,15 @@ tbody tr.clickable { cursor: pointer; }
 tbody tr.clickable:hover td { background: var(--hover); }
 tbody tr:last-child td { border-bottom: none; }
 tr.hl td { background: var(--accent-soft); }
+tr.row-inuse td:first-child { box-shadow: inset 3px 0 0 var(--ok); }
 .num { font-variant-numeric: tabular-nums; text-align: right; }
 th.num { text-align: right; }
-.acct-cell { display: flex; flex-direction: column; }
+.acct-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .acct-cell small { color: var(--muted); font-size: 12px; }
+.acct-name-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
 .acard { display: flex; flex-direction: column; gap: 10px; text-align: left; }
+.acard.card-inuse { border-color: rgba(34, 197, 94, 0.4); }
 .acard-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
 .acard-head > div { min-width: 0; }
 .acard-head strong { font-size: 13.5px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -271,6 +280,23 @@ th.num { text-align: right; }
 .d-banner { padding: 12px 14px; border-radius: 8px; font-size: 13px; margin: 12px 0; }
 .d-banner-tos { background: var(--tos-soft); border: 1px solid var(--tos-border); border-left: 4px solid var(--tos); color: var(--text); }
 .d-banner-warn { background: var(--warn-soft); border: 1px solid var(--warn); border-left: 4px solid var(--warn); color: var(--text); }
+.drawer .d-steps { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text); }
+.drawer .d-steps li { line-height: 1.4; }
+.drawer .d-check-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; position: relative; }
+.drawer .d-tip-anchor { position: relative; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+.drawer .d-info-btn { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border-hi); background: var(--inset); color: var(--link); font-size: 12px; font-weight: 700; cursor: pointer; flex: none; }
+.drawer .d-info-btn:hover { background: var(--card-hi); border-color: var(--link); }
+.drawer .d-rich-tooltip { position: absolute; left: 0; top: calc(100% + 8px); width: 340px; max-width: min(340px, calc(100vw - 48px)); background: var(--bg); border: 1px solid var(--border-hi); border-radius: 10px; padding: 11px 13px; box-shadow: var(--shadow); font-size: 12.5px; line-height: 1.45; color: var(--text); z-index: 50; display: none; }
+.drawer .d-rich-tooltip.open,
+.drawer .d-tip-anchor:hover .d-rich-tooltip,
+.drawer .d-tip-anchor:focus-within .d-rich-tooltip { display: block; }
+.drawer .d-rich-tooltip strong { color: var(--cool); display: block; margin-bottom: 4px; font-size: 12.5px; }
+.drawer .d-rich-tooltip ul { margin: 6px 0 0; padding-left: 16px; color: var(--muted); }
+.drawer .d-rich-tooltip li { margin-bottom: 3px; }
+.drawer .d-check-state { margin-top: 10px; padding: 9px 11px; border-radius: 8px; font-size: 12.5px; background: var(--inset); border: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.drawer .d-check-state.pending { border-color: rgba(56, 189, 248, 0.45); background: var(--cool-soft); }
+.drawer .d-check-state.cleared { border-color: rgba(34, 197, 94, 0.45); background: var(--ok-soft); }
+.drawer .d-check-state.still-locked { border-color: rgba(245, 158, 11, 0.45); background: var(--warn-soft); }
 .d-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
 /* sign in, add account, loading */
