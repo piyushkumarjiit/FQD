@@ -360,6 +360,131 @@ async function runServerTests() {
     const soniyaAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
     assert.equal(soniyaAfterExit.activeSession, null);
 
+    // 15. Local host check-once capability gating (live SSE stream + antigravity only)
+    assert.equal(stateAfterExit.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, false);
+    assert.equal(stateAfterExit.accounts.find((a: any) => a.id === 'cpa-unlinked-1').checkOnceCapable, true);
+
+    const nonAgyLockedRes = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'claude1',
+        linuxHost: 'stream-box',
+        provider: 'claude',
+        email: 'claude1@example.com',
+        status: 'needs_verification',
+        buckets: [],
+      }),
+    });
+    assert.equal(nonAgyLockedRes.status, 200);
+    const nonAgyLockedId = ((await nonAgyLockedRes.json()) as any).accountId;
+
+    // 16. SSE stream GET /api/local/check-requests/stream drives checkOnceCapable & pushes check-once events
+    const streamUnauth = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`);
+    assert.equal(streamUnauth.status, 401);
+    const streamBadHost = await fetch(`${base}/api/local/check-requests/stream?linuxHost=bad%20host`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+    });
+    assert.equal(streamBadHost.status, 400);
+
+    const streamAccRes = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'worker2',
+        linuxHost: 'stream-box',
+        provider: 'antigravity',
+        email: 'worker2@example.com',
+        status: 'needs_verification',
+        buckets: [],
+      }),
+    });
+    assert.equal(streamAccRes.status, 200);
+    const streamAccId = ((await streamAccRes.json()) as any).accountId;
+
+    const stateBeforeStream = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    assert.equal(stateBeforeStream.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable, false);
+
+    const streamAbort = new AbortController();
+    const streamRes = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+      signal: streamAbort.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.headers.get('content-type')?.includes('text/event-stream'));
+
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const readUntil = async (needle: string) => {
+      const deadline = Date.now() + 3_000;
+      while (!sseBuf.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+      }
+      assert.ok(sseBuf.includes(needle), `Expected SSE stream to include ${needle}, got: ${sseBuf}`);
+    };
+
+    await readUntil('event: ready');
+    const stateOnStream = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    assert.equal(stateOnStream.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable, true);
+    assert.equal(stateOnStream.accounts.find((a: any) => a.id === nonAgyLockedId).checkOnceCapable, false);
+
+    const triggerRes = await fetch(`${base}/api/accounts/${encodeURIComponent(streamAccId)}/check-once`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(triggerRes.status, 200);
+    await readUntil('"linuxUser":"worker2"');
+    streamAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    let capableAfterDisconnect = true;
+    const disconnectDeadline = Date.now() + 2_000;
+    while (capableAfterDisconnect && Date.now() < disconnectDeadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      const s = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+      capableAfterDisconnect = s.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable;
+    }
+    assert.equal(capableAfterDisconnect, false);
+
+    // 17. One click means one check: a listener reconnect while the delivered request is
+    // still pending must not redeliver it (otherwise the listener starts the unit again).
+    const pendingDelivered = (await (
+      await fetch(`${base}/api/local/check-requests?linuxHost=stream-box`, {
+        headers: { Authorization: `Bearer ${localIngestToken}` },
+      })
+    ).json()) as any;
+    assert.ok(
+      pendingDelivered.requests.some((r: any) => r.accountId === streamAccId),
+      'request should still be pending after delivery'
+    );
+    const reconnectAbort = new AbortController();
+    const reconnectRes = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+      signal: reconnectAbort.signal,
+    });
+    assert.equal(reconnectRes.status, 200);
+    const reconnectReader = reconnectRes.body!.getReader();
+    let reconnectBuf = '';
+    const reconnectDeadline = Date.now() + 500;
+    while (Date.now() < reconnectDeadline) {
+      const chunk = await Promise.race([
+        reconnectReader.read(),
+        new Promise<null>((r) => setTimeout(() => r(null), Math.max(1, reconnectDeadline - Date.now()))),
+      ]);
+      if (!chunk || chunk.done) break;
+      reconnectBuf += decoder.decode(chunk.value, { stream: true });
+    }
+    reconnectAbort.abort();
+    await reconnectReader.cancel().catch(() => {});
+    assert.ok(reconnectBuf.includes('event: ready'), `Expected ready on reconnect, got: ${reconnectBuf}`);
+    assert.ok(
+      !reconnectBuf.includes('event: check-once'),
+      `Reconnect must not redeliver an already-delivered request, got: ${reconnectBuf}`
+    );
+
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -536,11 +661,28 @@ function runUiTests() {
   assert.ok(inUseHtml.includes('soniya@devbox-01'));
   assert.ok(!inUseHtml.includes('naveen@devbox-01'));
 
-  // 4. AccountPanel on locked account renders recovery steps, check-once button, and tooltip
+  // 4. AccountPanel on locked local_linux account WITHOUT checkOnceCapable hides check-once button, keeps steps
   for (const locked of [verifyAcc, quarantinedAcc, reauthAcc]) {
     const panelHtml = renderToStaticMarkup(
       React.createElement(AccountPanel, {
         data,
+        account: locked,
+        onClose: () => {},
+        reload: async () => {},
+        notify: () => {},
+      })
+    );
+    assert.ok(!panelHtml.includes('I verified it — check once'), `AccountPanel hides check-once button when capability absent for ${locked.id}`);
+    assert.ok(panelHtml.includes('d-steps'), `AccountPanel renders recovery steps list for ${locked.id}`);
+  }
+
+  // 4b. AccountPanel on locked local_linux account WITH checkOnceCapable: true and direct locked account shows check-once button & tooltip
+  const verifyCapableAcc: Account = { ...verifyAcc, checkOnceCapable: true };
+  const directLockedAcc: Account = { ...claudeDirect, lastStatus: 'reauth_required' };
+  for (const locked of [verifyCapableAcc, directLockedAcc]) {
+    const panelHtml = renderToStaticMarkup(
+      React.createElement(AccountPanel, {
+        data: makePanelData([locked]),
         account: locked,
         onClose: () => {},
         reload: async () => {},
@@ -569,7 +711,7 @@ function runUiTests() {
 
   // 6. AccountPanel on pending recovery check disables button and shows pending bar
   const pendingAcc: Account = {
-    ...verifyAcc,
+    ...verifyCapableAcc,
     pendingRecoveryCheck: {
       requestId: 'req-1',
       status: 'pending',
@@ -590,7 +732,7 @@ function runUiTests() {
 
   // 7. AccountPanel on failed recovery check renders persisted failure reason and unlocks button
   const failedAcc: Account = {
-    ...verifyAcc,
+    ...verifyCapableAcc,
     pendingRecoveryCheck: {
       requestId: 'req-fail-1',
       status: 'failed',

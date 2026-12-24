@@ -10,7 +10,7 @@ Add a dedicated write-only `LOCAL_INGEST_TOKEN` to FQD's `.env` on the FQD host:
 LOCAL_INGEST_TOKEN="$(openssl rand -hex 32)"
 ```
 
-`LOCAL_INGEST_TOKEN` is accepted **only** by `POST /api/local/quota` and `POST /api/local/usage`. Do not distribute your main admin `API_TOKEN` to user machines.
+`LOCAL_INGEST_TOKEN` is accepted **only** by `/api/local/*` endpoints (`POST /api/local/quota`, `POST /api/local/usage`, `GET /api/local/check-requests`, and `GET /api/local/check-requests/stream`). Do not distribute your main admin `API_TOKEN` to user machines.
 
 > **Trust boundary on shared multi-user servers:** If multiple local Linux users share a single `/etc/fqd/reporter.token` via a Unix group (`fqd-reporters`), any member of that group can technically submit payloads for another `linuxUser` on that host. For untrusted multi-tenant hosts, deploy over HTTPS/Tailscale with per-host or per-user isolation.
 
@@ -94,3 +94,12 @@ External tools on the same host (such as an account pool manager or CLI wrapper)
 2. **Acquire `live-query.lock` with a bounded wait:** open `$FQD_AGY_STATE_DIR/live-query.lock` without following symlinks and take an exclusive `flock` with a timeout (e.g. `flock -x -w 75`). Never `chmod` or replace the lock files; if the lock times out, skip the `agy` query rather than running unlocked.
 3. **Honor cross-user pacing:** while holding `live-query.lock`, read `$FQD_AGY_STATE_DIR/last-live-query` (`<epoch_sec>\t<linux_user>`). If the previous query was for a different Linux user and `now - epoch_sec < 60`, sleep the remaining seconds before calling `agy`.
 4. **Record the query timestamp in place:** after `agy` finishes, overwrite `$FQD_AGY_STATE_DIR/last-live-query` in place (`<epoch_sec>\t<linux_user>\n`) without unlinking or `chmod`ing the file, then release the lock.
+
+## 5. On-Demand Check-Once Recovery (`fqd-check-once@.service`)
+
+When a `local_linux` Antigravity account is locked (`needs_verification`, `quarantined`, or `reauth_required`), the **I verified it — check once** button in the FQD panel is hidden until the host registers check-once capability.
+
+[`scripts/setup-linux-reporter.sh`](../scripts/setup-linux-reporter.sh) installs two root-owned systemd units (with zero polling timers):
+
+- `fqd-check-once-listener.service`: holds a persistent Server-Sent Events (SSE) stream (`GET /api/local/check-requests/stream?linuxHost=...`) authenticated with `LOCAL_INGEST_TOKEN`. Connecting registers the host as check-once capable so the button appears in the UI. When an operator clicks **I verified it — check once**, FQD pushes a `check-once` event over the stream, and the listener validates `linuxUser` against `/etc/fqd/agy-users.conf` and runs `systemctl start --no-block fqd-check-once@<user>.service`.
+- `fqd-check-once@.service`: a systemd template (`User=%i`, `Type=oneshot`, `SuccessExitStatus=0 10 11`) that runs `fqd-quota-reporter.mjs --recover-blocked --provider antigravity --recovery-probe` as that pool user under the shared `live-query.lock` and pushes the result (`ok`, still-locked, or `error` with `recoveryProbe: true`) back to FQD.

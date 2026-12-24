@@ -157,6 +157,8 @@ export interface AccountEntity {
   latestSnapshot?: UsageSnapshot;
   /** Latest one-shot recovery check state for locked accounts (populated on /api/state). */
   pendingRecoveryCheck?: PendingRecoveryCheck | null;
+  /** Whether a one-shot check-once consumer is registered for this account's host (populated on /api/state). */
+  checkOnceCapable?: boolean;
   /** Active in-flight session indicator (populated on /api/state). */
   activeSession?: ActiveSessionInfo | null;
   createdAt: string;

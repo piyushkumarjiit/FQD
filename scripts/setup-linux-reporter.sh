@@ -20,6 +20,13 @@ SEED=0
 ETC_DIR="${FQD_SETUP_ETC_DIR:-/etc/fqd}"
 BIN_DIR="${FQD_SETUP_BIN_DIR:-/usr/local/bin}"
 TEST_MODE="${FQD_SETUP_TEST_MODE:-0}"
+if [[ -n "${FQD_SETUP_SYSTEMD_DIR:-}" ]]; then
+  SYSTEMD_DIR="$FQD_SETUP_SYSTEMD_DIR"
+elif [[ "$TEST_MODE" == "1" ]]; then
+  SYSTEMD_DIR="${ETC_DIR}/systemd"
+else
+  SYSTEMD_DIR="/etc/systemd/system"
+fi
 
 usage() {
   cat <<'EOF'
@@ -226,4 +233,52 @@ if [[ "$TEST_MODE" != "1" ]]; then
   done
 fi
 
-echo "Done. Reporter installed at ${BIN_DIR}/fqd-quota-reporter.mjs with config ${ETC_DIR}/reporter.env and lock config ${ETC_DIR}/agy-lock.conf."
+# Install root-owned on-demand check-once template and SSE listener units
+install -d -m 0755 "$SYSTEMD_DIR"
+cat > "${SYSTEMD_DIR}/fqd-check-once@.service" <<EOF
+[Unit]
+Description=FQD one-shot Antigravity recovery check for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=%i
+Group=${GROUP_NAME}
+EnvironmentFile=${ETC_DIR}/agy-lock.conf
+EnvironmentFile=${ETC_DIR}/reporter.env
+SuccessExitStatus=0 10 11
+TimeoutStartSec=240
+ExecStart=${RUN_NODE} ${BIN_DIR}/fqd-quota-reporter.mjs --recover-blocked --provider antigravity --recovery-probe
+EOF
+chmod 0644 "${SYSTEMD_DIR}/fqd-check-once@.service"
+
+cat > "${SYSTEMD_DIR}/fqd-check-once-listener.service" <<EOF
+[Unit]
+Description=FQD check-once SSE listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${ETC_DIR}/agy-lock.conf
+EnvironmentFile=${ETC_DIR}/reporter.env
+ExecStart=${RUN_NODE} ${BIN_DIR}/fqd-quota-reporter.mjs --listen-check-requests
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${SYSTEMD_DIR}/fqd-check-once-listener.service"
+
+if [[ "$TEST_MODE" != "1" ]]; then
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload
+    systemctl enable fqd-check-once-listener.service && systemctl restart fqd-check-once-listener.service
+  else
+    echo "Note: systemd not active; run 'systemctl daemon-reload && systemctl enable --now fqd-check-once-listener.service' on the host." >&2
+  fi
+fi
+
+echo "Done. Reporter installed at ${BIN_DIR}/fqd-quota-reporter.mjs with config ${ETC_DIR}/reporter.env, lock config ${ETC_DIR}/agy-lock.conf, and check-once systemd units in ${SYSTEMD_DIR}."
