@@ -360,37 +360,16 @@ async function runServerTests() {
     const soniyaAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
     assert.equal(soniyaAfterExit.activeSession, null);
 
-    // 15. Local host check-once capability gating
+    // 15. Local host check-once capability gating (live SSE stream + antigravity only)
     assert.equal(stateAfterExit.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, false);
     assert.equal(stateAfterExit.accounts.find((a: any) => a.id === 'cpa-unlinked-1').checkOnceCapable, true);
-
-    const capUnauth = await fetch(`${base}/api/local/capabilities`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ linuxHost: 'devbox-01', checkOnce: true }),
-    });
-    assert.equal(capUnauth.status, 401);
-
-    const capBad = await fetch(`${base}/api/local/capabilities`, {
-      method: 'POST',
-      headers: nodeHeaders,
-      body: JSON.stringify({ linuxHost: 'bad host!', checkOnce: true }),
-    });
-    assert.equal(capBad.status, 400);
-
-    const capReg = await fetch(`${base}/api/local/capabilities`, {
-      method: 'POST',
-      headers: nodeHeaders,
-      body: JSON.stringify({ linuxHost: 'devbox-01', checkOnce: true }),
-    });
-    assert.equal(capReg.status, 200);
 
     const nonAgyLockedRes = await fetch(`${base}/api/local/quota`, {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
         linuxUser: 'claude1',
-        linuxHost: 'devbox-01',
+        linuxHost: 'stream-box',
         provider: 'claude',
         email: 'claude1@example.com',
         status: 'needs_verification',
@@ -400,11 +379,7 @@ async function runServerTests() {
     assert.equal(nonAgyLockedRes.status, 200);
     const nonAgyLockedId = ((await nonAgyLockedRes.json()) as any).accountId;
 
-    const stateAfterCap = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
-    assert.equal(stateAfterCap.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, true);
-    assert.equal(stateAfterCap.accounts.find((a: any) => a.id === nonAgyLockedId).checkOnceCapable, false);
-
-    // 16. SSE stream GET /api/local/check-requests/stream auto-registers capability & pushes check-once events
+    // 16. SSE stream GET /api/local/check-requests/stream drives checkOnceCapable & pushes check-once events
     const streamUnauth = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`);
     assert.equal(streamUnauth.status, 401);
     const streamBadHost = await fetch(`${base}/api/local/check-requests/stream?linuxHost=bad%20host`, {
@@ -454,6 +429,7 @@ async function runServerTests() {
     await readUntil('event: ready');
     const stateOnStream = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
     assert.equal(stateOnStream.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable, true);
+    assert.equal(stateOnStream.accounts.find((a: any) => a.id === nonAgyLockedId).checkOnceCapable, false);
 
     const triggerRes = await fetch(`${base}/api/accounts/${encodeURIComponent(streamAccId)}/check-once`, {
       method: 'POST',
@@ -463,6 +439,15 @@ async function runServerTests() {
     await readUntil('"linuxUser":"worker2"');
     streamAbort.abort();
     await reader.cancel().catch(() => {});
+
+    let capableAfterDisconnect = true;
+    const disconnectDeadline = Date.now() + 2_000;
+    while (capableAfterDisconnect && Date.now() < disconnectDeadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      const s = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+      capableAfterDisconnect = s.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable;
+    }
+    assert.equal(capableAfterDisconnect, false);
 
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {

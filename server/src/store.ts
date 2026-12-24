@@ -347,11 +347,6 @@ export class Store {
         outcome TEXT,
         prior_status TEXT
       );
-      CREATE TABLE IF NOT EXISTS local_host_capabilities (
-        linux_host TEXT PRIMARY KEY,
-        check_once INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-      );
     `);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
@@ -674,32 +669,6 @@ export class Store {
          WHERE account_id = ? AND status IN ('pending', 'running')`
       )
       .run(status, outcome, completedAt, accountId);
-  }
-
-  setLocalHostCapability(linuxHost: string, checkOnce: boolean, updatedAt: number = Date.now()): void {
-    this.db
-      .prepare(
-        `INSERT INTO local_host_capabilities (linux_host, check_once, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(linux_host) DO UPDATE SET
-           check_once = excluded.check_once,
-           updated_at = excluded.updated_at`
-      )
-      .run(linuxHost, checkOnce ? 1 : 0, updatedAt);
-  }
-
-  isLocalHostCheckOnceCapable(linuxHost: string): boolean {
-    const row = this.db
-      .prepare('SELECT check_once FROM local_host_capabilities WHERE linux_host = ?')
-      .get(linuxHost) as { check_once: number } | undefined;
-    return row?.check_once === 1;
-  }
-
-  listLocalCheckOnceCapableHosts(): Set<string> {
-    const rows = this.db
-      .prepare('SELECT linux_host FROM local_host_capabilities WHERE check_once = 1')
-      .all() as Array<{ linux_host: string }>;
-    return new Set(rows.map((r) => r.linux_host));
   }
 
   openOrUpdateIncident(

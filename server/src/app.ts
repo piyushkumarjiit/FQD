@@ -547,7 +547,6 @@ async function handleApi(
       'X-Accel-Buffering': 'no',
     });
 
-    store.setLocalHostCapability(linuxHost, true);
     const byHost = getCheckStreamSubscribers(store);
     let subs = byHost.get(linuxHost);
     if (!subs) {
@@ -580,25 +579,6 @@ async function handleApi(
     req.on('close', cleanup);
     res.on('close', cleanup);
     return;
-  }
-
-  if (path === '/api/local/capabilities' && method === 'POST') {
-    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
-    if (!ok) return;
-
-    const body = await readBody(req);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return send(res, 400, { error: 'Request body must be a JSON object' });
-    }
-    const linuxHost = typeof body.linuxHost === 'string' ? body.linuxHost.trim() : '';
-    if (!/^[a-zA-Z0-9._-]{1,128}$/.test(linuxHost)) {
-      return send(res, 400, { error: 'Invalid linuxHost' });
-    }
-    if (typeof body.checkOnce !== 'boolean') {
-      return send(res, 400, { error: 'checkOnce must be a boolean' });
-    }
-    store.setLocalHostCapability(linuxHost, body.checkOnce);
-    return send(res, 200, { ok: true, linuxHost, checkOnce: body.checkOnce });
   }
 
   if ((path === '/api/local/quota' || path === '/api/local/usage') && method === 'POST') {
@@ -1222,7 +1202,6 @@ async function handleApi(
     const checkReqsByAcc = new Map(
       store.listRecoveryCheckRequests().map((r) => [r.accountId, r])
     );
-    const checkOnceCapableHosts = store.listLocalCheckOnceCapableHosts();
     const activeCheckStreams = getCheckStreamSubscribers(store);
     const recentSinceMs = nowMs - ACTIVE_SESSION_WINDOW_MS;
     const recentCpa = store.getRecentActiveCpaSummary(recentSinceMs);
@@ -1294,11 +1273,7 @@ async function handleApi(
           manualHold: holdsByAcc.get(a.id) ?? null,
           pendingRecoveryCheck,
           checkOnceCapable: a.readOnly
-            ? Boolean(
-                a.providerType === 'antigravity' &&
-                a.linuxHost &&
-                (checkOnceCapableHosts.has(a.linuxHost) || activeCheckStreams.has(a.linuxHost))
-              )
+            ? Boolean(a.providerType === 'antigravity' && a.linuxHost && activeCheckStreams.has(a.linuxHost))
             : true,
           activeSession,
         };

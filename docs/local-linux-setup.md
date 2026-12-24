@@ -10,7 +10,7 @@ Add a dedicated write-only `LOCAL_INGEST_TOKEN` to FQD's `.env` on the FQD host:
 LOCAL_INGEST_TOKEN="$(openssl rand -hex 32)"
 ```
 
-`LOCAL_INGEST_TOKEN` is accepted **only** by `/api/local/*` endpoints (`POST /api/local/quota`, `POST /api/local/usage`, `POST /api/local/capabilities`, `GET /api/local/check-requests`, and `GET /api/local/check-requests/stream`). Do not distribute your main admin `API_TOKEN` to user machines.
+`LOCAL_INGEST_TOKEN` is accepted **only** by `/api/local/*` endpoints (`POST /api/local/quota`, `POST /api/local/usage`, `GET /api/local/check-requests`, and `GET /api/local/check-requests/stream`). Do not distribute your main admin `API_TOKEN` to user machines.
 
 > **Trust boundary on shared multi-user servers:** If multiple local Linux users share a single `/etc/fqd/reporter.token` via a Unix group (`fqd-reporters`), any member of that group can technically submit payloads for another `linuxUser` on that host. For untrusted multi-tenant hosts, deploy over HTTPS/Tailscale with per-host or per-user isolation.
 
