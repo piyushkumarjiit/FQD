@@ -586,6 +586,30 @@ function runUiTests() {
   assert.ok(pendingPanelHtml.includes('Check requested (1 pending)'), 'Pending recovery check updates button label');
   assert.ok(pendingPanelHtml.includes('disabled=""'), 'Pending recovery check disables button');
 
+  // 7. AccountPanel on failed recovery check renders persisted failure reason and unlocks button
+  const failedAcc: Account = {
+    ...verifyAcc,
+    pendingRecoveryCheck: {
+      requestId: 'req-fail-1',
+      status: 'failed',
+      requestedAt: new Date(Date.now() - 30_000).toISOString(),
+      completedAt: new Date().toISOString(),
+      outcome: 'Transient network error',
+    },
+  };
+  const failedPanelHtml = renderToStaticMarkup(
+    React.createElement(AccountPanel, {
+      data: makePanelData([failedAcc]),
+      account: failedAcc,
+      onClose: () => {},
+      reload: async () => {},
+      notify: () => {},
+    })
+  );
+  assert.ok(failedPanelHtml.includes('Check failed:'), 'Failed recovery check renders Check failed banner');
+  assert.ok(failedPanelHtml.includes('Transient network error'), 'Failed recovery check renders outcome');
+  assert.ok(!failedPanelHtml.includes('Check requested (1 pending)'), 'Failed recovery check unlocks button');
+
   console.log('  ✓ [PASS] UI helpers, Variant A AccountsPage, and AccountPanel locked/healthy/pending states');
 }
 

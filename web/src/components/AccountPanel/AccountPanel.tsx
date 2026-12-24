@@ -80,6 +80,9 @@ export const AccountPanel: React.FC<{
     setCheckNote(null);
   }, [a.id, a.name]);
   useEffect(() => {
+    setCheckNote(null);
+  }, [pendingCheck?.requestId, pendingCheck?.status, pendingCheck?.completedAt]);
+  useEffect(() => {
     let live = true;
     setUsageDetail(null);
     api
@@ -146,6 +149,12 @@ export const AccountPanel: React.FC<{
           text: res.request.outcome || 'Fresh check succeeded; lock cleared.',
         });
         notify('Account healthy again — lock cleared');
+      } else if (res.request.status === 'failed') {
+        setCheckNote({
+          tone: 'still-locked',
+          text: res.request.outcome || 'Recovery check failed. Try again after cooldown.',
+        });
+        notify('Recovery check failed');
       } else {
         setCheckNote({
           tone: 'still-locked',
@@ -377,6 +386,15 @@ export const AccountPanel: React.FC<{
                   <div className="d-check-state still-locked">
                     <span>
                       <b>Still locked:</b> {pendingCheck.outcome || 'Complete the steps above before requesting another check.'}
+                    </span>
+                  </div>
+                );
+              }
+              if (pendingCheck?.status === 'failed') {
+                return (
+                  <div className="d-check-state still-locked">
+                    <span>
+                      <b>Check failed:</b> {pendingCheck.outcome || 'Recovery check did not complete. Try again after cooldown.'}
                     </span>
                   </div>
                 );
