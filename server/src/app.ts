@@ -125,6 +125,99 @@ function getActiveLocalSessions(store: Store): Map<string, LocalSessionState> {
   return map;
 }
 
+const checkStreamSubscribersByStore = new WeakMap<Store, Map<string, Set<ServerResponse>>>();
+function getCheckStreamSubscribers(store: Store): Map<string, Set<ServerResponse>> {
+  let map = checkStreamSubscribersByStore.get(store);
+  if (!map) {
+    map = new Map();
+    checkStreamSubscribersByStore.set(store, map);
+  }
+  return map;
+}
+
+function listPendingCheckRequestsForHost(store: Store, hostFilter: string, nowMs: number = Date.now()) {
+  const pending = store.listRecoveryCheckRequests('pending');
+  const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
+  const items: Array<{
+    requestId: string;
+    accountId: string;
+    linuxUser: string | null;
+    linuxHost: string | null;
+    provider: string;
+    priorStatus: string;
+    requestedAt: string;
+  }> = [];
+  for (const r of pending) {
+    if (nowMs - r.requestedAt >= PENDING_CHECK_STALE_MS) continue;
+    const acc = store.getAccount(r.accountId);
+    if (!acc || !acc.readOnly) continue;
+    const snapStatus = acc.latestSnapshot?.status;
+    const isLocked =
+      LOCK_STATUSES.has(acc.lastStatus) ||
+      (snapStatus != null && LOCK_STATUSES.has(snapStatus));
+    if (!isLocked) continue;
+    if (hostFilter && acc.linuxHost !== hostFilter) continue;
+    items.push({
+      requestId: r.requestId,
+      accountId: r.accountId,
+      linuxUser: acc.linuxUser ?? null,
+      linuxHost: acc.linuxHost ?? null,
+      provider: acc.providerType,
+      priorStatus: r.priorStatus ?? acc.lastStatus,
+      requestedAt: new Date(r.requestedAt).toISOString(),
+    });
+  }
+  return items;
+}
+
+function formatSseEvent(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function broadcastCheckOnceEvent(
+  store: Store,
+  linuxHost: string | undefined,
+  payload: {
+    requestId: string;
+    accountId: string;
+    linuxUser: string | null;
+    linuxHost: string | null;
+    provider: string;
+    priorStatus: string;
+    requestedAt: string;
+  }
+): void {
+  if (!linuxHost) return;
+  const subs = getCheckStreamSubscribers(store).get(linuxHost);
+  if (!subs || subs.size === 0) return;
+  const frame = formatSseEvent('check-once', payload);
+  for (const res of subs) {
+    if (res.writableEnded || res.destroyed) {
+      subs.delete(res);
+      continue;
+    }
+    try {
+      res.write(frame);
+    } catch {
+      subs.delete(res);
+    }
+  }
+}
+
+function closeAllCheckStreams(store: Store): void {
+  const byHost = checkStreamSubscribersByStore.get(store);
+  if (!byHost) return;
+  for (const subs of byHost.values()) {
+    for (const res of subs) {
+      try {
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } catch {}
+    }
+    subs.clear();
+  }
+  byHost.clear();
+}
+
 export interface AppDeps {
   store: Store;
   tracker: Tracker;
@@ -434,31 +527,59 @@ async function handleApi(
     const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
     if (!ok) return;
     const hostFilter = (url.searchParams.get('linuxHost') || '').trim();
-    const pending = store.listRecoveryCheckRequests('pending');
-    const nowMs = Date.now();
-    const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
-    const items = [];
-    for (const r of pending) {
-      if (nowMs - r.requestedAt >= PENDING_CHECK_STALE_MS) continue;
-      const acc = store.getAccount(r.accountId);
-      if (!acc || !acc.readOnly) continue;
-      const snapStatus = acc.latestSnapshot?.status;
-      const isLocked =
-        LOCK_STATUSES.has(acc.lastStatus) ||
-        (snapStatus != null && LOCK_STATUSES.has(snapStatus));
-      if (!isLocked) continue;
-      if (hostFilter && acc.linuxHost !== hostFilter) continue;
-      items.push({
-        requestId: r.requestId,
-        accountId: r.accountId,
-        linuxUser: acc.linuxUser ?? null,
-        linuxHost: acc.linuxHost ?? null,
-        provider: acc.providerType,
-        priorStatus: r.priorStatus ?? acc.lastStatus,
-        requestedAt: new Date(r.requestedAt).toISOString(),
-      });
-    }
+    const items = listPendingCheckRequestsForHost(store, hostFilter);
     return send(res, 200, { ok: true, requests: items });
+  }
+
+  if (path === '/api/local/check-requests/stream' && method === 'GET') {
+    const ok = await authorizeNodeOrReadRequest({ allowIpAllowlist: false });
+    if (!ok) return;
+    const linuxHost = (url.searchParams.get('linuxHost') || '').trim();
+    if (!/^[a-zA-Z0-9._-]{1,128}$/.test(linuxHost)) {
+      return send(res, 400, { error: 'Invalid linuxHost' });
+    }
+
+    req.socket?.setTimeout(0);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    store.setLocalHostCapability(linuxHost, true);
+    const byHost = getCheckStreamSubscribers(store);
+    let subs = byHost.get(linuxHost);
+    if (!subs) {
+      subs = new Set();
+      byHost.set(linuxHost, subs);
+    }
+    subs.add(res);
+
+    res.write(formatSseEvent('ready', { linuxHost }));
+    for (const item of listPendingCheckRequestsForHost(store, linuxHost)) {
+      res.write(formatSseEvent('check-once', item));
+    }
+
+    const keepalive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(': keepalive\n\n');
+      } catch {}
+    }, 25_000);
+    keepalive.unref();
+
+    const cleanup = () => {
+      clearInterval(keepalive);
+      const hostSubs = byHost.get(linuxHost);
+      if (hostSubs) {
+        hostSubs.delete(res);
+        if (hostSubs.size === 0) byHost.delete(linuxHost);
+      }
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    return;
   }
 
   if (path === '/api/local/capabilities' && method === 'POST') {
@@ -1102,6 +1223,7 @@ async function handleApi(
       store.listRecoveryCheckRequests().map((r) => [r.accountId, r])
     );
     const checkOnceCapableHosts = store.listLocalCheckOnceCapableHosts();
+    const activeCheckStreams = getCheckStreamSubscribers(store);
     const recentSinceMs = nowMs - ACTIVE_SESSION_WINDOW_MS;
     const recentCpa = store.getRecentActiveCpaSummary(recentSinceMs);
     const recentLocal = store.getRecentActiveLocalSummary(recentSinceMs);
@@ -1171,7 +1293,9 @@ async function handleApi(
           cpaLinked,
           manualHold: holdsByAcc.get(a.id) ?? null,
           pendingRecoveryCheck,
-          checkOnceCapable: a.readOnly ? Boolean(a.linuxHost && checkOnceCapableHosts.has(a.linuxHost)) : true,
+          checkOnceCapable: a.readOnly
+            ? Boolean(a.linuxHost && (checkOnceCapableHosts.has(a.linuxHost) || activeCheckStreams.has(a.linuxHost)))
+            : true,
           activeSession,
         };
       }),
@@ -2515,13 +2639,23 @@ async function handleApi(
           outcome: null,
           priorStatus,
         });
+        const requestedAtIso = new Date(nowMs).toISOString();
+        broadcastCheckOnceEvent(store, account.linuxHost, {
+          requestId,
+          accountId: id,
+          linuxUser: account.linuxUser ?? null,
+          linuxHost: account.linuxHost ?? null,
+          provider: account.providerType,
+          priorStatus,
+          requestedAt: requestedAtIso,
+        });
         return send(res, 200, {
           ok: true,
           mode: 'queued',
           request: {
             requestId,
             status: 'pending',
-            requestedAt: new Date(nowMs).toISOString(),
+            requestedAt: requestedAtIso,
             cooldownUntil,
           },
         });
@@ -2826,6 +2960,10 @@ export function createApp(config: AppConfig, deps: AppDeps) {
       console.error(e);
       if (!res.headersSent) send(res, 500, { error: 'internal error' });
     }
+  });
+
+  server.on('close', () => {
+    closeAllCheckStreams(deps.store);
   });
 
   // Node's own parser rejects unparsable request lines/headers before the handler;

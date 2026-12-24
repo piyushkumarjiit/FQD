@@ -2234,6 +2234,7 @@ async function runRecoverBlocked({
   provider = 'antigravity',
   linuxUser = userInfo().username,
   priorStatus = 'needs_verification',
+  recoveryProbe = false,
   cfg = loadConfig(),
   stateDir = resolveAgyStateDir(cfg),
   withLock = withAgyLiveLock,
@@ -2310,6 +2311,27 @@ async function runRecoverBlocked({
   const msg = probeErrMsg || rawUsage || 'agy -p /usage returned no quota rows';
   const classified = classifyAgyCliError(msg);
   if (!BLOCK_STATUSES.has(classified.status)) {
+    if (recoveryProbe) {
+      try {
+        await postFn(
+          `${cfg.baseUrl}/api/local/quota`,
+          cfg.token,
+          {
+            linuxUser,
+            linuxHost: cfg.hostLabel,
+            provider: 'antigravity',
+            email: idInfo.email,
+            plan: '',
+            status: 'error',
+            errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
+            recoveryProbe: true,
+            activeAt: new Date().toISOString(),
+            buckets: [],
+          },
+          cfg.caCertPath
+        );
+      } catch {}
+    }
     return 20;
   }
   try {
@@ -2324,6 +2346,7 @@ async function runRecoverBlocked({
         plan: '',
         status: classified.status,
         errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
+        ...(recoveryProbe ? { recoveryProbe: true } : {}),
         ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
         ...(classified.status === 'reauth_required' && idInfo.credMtime > 0
           ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
@@ -2338,6 +2361,175 @@ async function runRecoverBlocked({
     return 20;
   }
   return classified.status === priorStatus ? 10 : 11;
+}
+
+const LINUX_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+
+function parseSseChunk(buffer, chunk, onEvent) {
+  let next = buffer + chunk;
+  next = next.replace(/\r\n/g, '\n');
+  let sepIdx;
+  while ((sepIdx = next.indexOf('\n\n')) !== -1) {
+    const rawFrame = next.slice(0, sepIdx);
+    next = next.slice(sepIdx + 2);
+    if (!rawFrame.trim()) continue;
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of rawFrame.split('\n')) {
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      onEvent({ event: eventName, data: dataLines.join('\n') });
+    }
+  }
+  return next;
+}
+
+function defaultTriggerCheckOnceUnit(linuxUser) {
+  const child = spawn('systemctl', ['start', '--no-block', `fqd-check-once@${linuxUser}.service`], {
+    stdio: 'ignore',
+    detached: true,
+  });
+  child.unref();
+}
+
+function handleCheckOnceEvent(
+  payload,
+  {
+    hostLabel = '',
+    allowedUsers = null,
+    triggerFn = defaultTriggerCheckOnceUnit,
+  } = {}
+) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.provider !== 'antigravity') return false;
+  if (hostLabel && payload.linuxHost && payload.linuxHost !== hostLabel) return false;
+  const linuxUser = typeof payload.linuxUser === 'string' ? payload.linuxUser.trim() : '';
+  if (!LINUX_USER_RE.test(linuxUser)) return false;
+  if (allowedUsers && allowedUsers.size > 0 && !allowedUsers.has(linuxUser)) return false;
+  triggerFn(linuxUser, payload);
+  return true;
+}
+
+async function runCheckOnceListener({
+  cfg = loadConfig(),
+  usersFile = resolveAgyUsersConf(cfg),
+  triggerFn = defaultTriggerCheckOnceUnit,
+  signal = undefined,
+  onReady = undefined,
+  baseReconnectMs = 2000,
+  maxReconnectMs = 60_000,
+} = {}) {
+  if (!cfg.token) {
+    logError('--listen-check-requests: missing LOCAL_INGEST_TOKEN / FQD_TOKEN_FILE');
+    return 1;
+  }
+  const streamUrl = new URL(
+    `${cfg.baseUrl}/api/local/check-requests/stream?linuxHost=${encodeURIComponent(cfg.hostLabel)}`
+  );
+  const mod = streamUrl.protocol === 'https:' ? https : http;
+  const ca = cfg.caCertPath && existsSync(cfg.caCertPath) ? readFileSync(cfg.caCertPath, 'utf8') : undefined;
+  let attempt = 0;
+
+  while (!signal?.aborted) {
+    const allowedUsersList = readPoolUsers(usersFile);
+    const allowedUsers = allowedUsersList.length > 0 ? new Set(allowedUsersList) : null;
+
+    await new Promise((resolveAttempt) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolveAttempt();
+      };
+
+      let activeRes = null;
+      const onAbort = () => {
+        req.destroy();
+        activeRes?.destroy();
+        done();
+      };
+      const req = mod.request(
+        streamUrl,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${cfg.token}`,
+            Accept: 'text/event-stream',
+          },
+          ...(ca ? { ca } : {}),
+        },
+        (res) => {
+          activeRes = res;
+          if (res.statusCode !== 200) {
+            logError(`--listen-check-requests: HTTP ${res.statusCode}`);
+            res.resume();
+            res.on('end', done);
+            res.on('close', done);
+            return;
+          }
+          attempt = 0;
+          let sseBuf = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            sseBuf = parseSseChunk(sseBuf, chunk, ({ event, data }) => {
+              if (event === 'ready') {
+                if (typeof onReady === 'function') onReady();
+                return;
+              }
+              if (event === 'check-once') {
+                try {
+                  const parsed = JSON.parse(data);
+                  handleCheckOnceEvent(parsed, {
+                    hostLabel: cfg.hostLabel,
+                    allowedUsers,
+                    triggerFn,
+                  });
+                } catch (err) {
+                  logError(`--listen-check-requests: bad event payload: ${err?.message || err}`);
+                }
+              }
+            });
+          });
+          res.on('end', done);
+          res.on('close', done);
+          res.on('error', done);
+        }
+      );
+
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      req.on('error', (err) => {
+        if (!signal?.aborted) {
+          logError(`--listen-check-requests: stream error: ${err?.message || err}`);
+        }
+        done();
+      });
+      req.end();
+    });
+
+    if (signal?.aborted) break;
+    const delayMs = Math.min(maxReconnectMs, baseReconnectMs * Math.pow(2, Math.min(attempt, 5)));
+    attempt += 1;
+    const jitter = Math.floor(Math.random() * Math.min(1000, delayMs * 0.25));
+    await new Promise((r) => {
+      const t = setTimeout(r, delayMs + jitter);
+      const onAbort = () => {
+        clearTimeout(t);
+        r();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  return 0;
 }
 
 async function main() {
@@ -2383,6 +2575,12 @@ async function main() {
     return;
   }
 
+  if (args.includes('--listen-check-requests')) {
+    const code = await runCheckOnceListener();
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
+
   const provIdx = args.indexOf('--provider');
   const rawProv = (provIdx >= 0 ? args[provIdx + 1] : '').toLowerCase();
   const provider = rawProv === 'agy' ? 'antigravity' : rawProv === 'chatgpt' ? 'codex' : rawProv;
@@ -2410,7 +2608,11 @@ async function main() {
   if (args.includes('--recover-blocked')) {
     const pIdx = args.indexOf('--prior-status');
     const priorStatus = pIdx >= 0 && args[pIdx + 1] ? args[pIdx + 1] : 'needs_verification';
-    const code = await runRecoverBlocked({ provider, priorStatus });
+    const code = await runRecoverBlocked({
+      provider,
+      priorStatus,
+      recoveryProbe: args.includes('--recovery-probe'),
+    });
     process.exitCode = code;
     return;
   }
@@ -2436,17 +2638,20 @@ export {
   extractCloudCode,
   getAgyModels,
   getAgyVersion,
+  handleCheckOnceEvent,
   inspectLocalIdentity,
   loadConfig,
   main,
   openSharedPoolFile,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
+  parseSseChunk,
   readFreshPoolState,
   readUserOauthMtimeMs,
   resolveAgyStateDir,
   resolveAgyUsersConf,
   resolveSharedReadingsDir,
+  runCheckOnceListener,
   runProvider,
   runRecoverBlocked,
   runReportError,

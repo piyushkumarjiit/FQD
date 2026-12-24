@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,14 +41,17 @@ async function run() {
     extractActionUrl,
     extractAntigravityCli,
     getAgyVersion,
+    handleCheckOnceEvent,
     inspectLocalIdentity,
     loadConfig,
     openSharedPoolFile,
+    parseSseChunk,
     readFreshPoolState,
     readUserOauthMtimeMs,
     resolveAgyStateDir,
     resolveAgyUsersConf,
     resolveSharedReadingsDir,
+    runCheckOnceListener,
     runRecoverBlocked,
     runReportError,
     withAgyLiveLock,
@@ -1150,6 +1155,179 @@ async function run() {
         else process.env.FQD_AGY_LIVE_TIMEOUT_MS = savedEnv.FQD_AGY_LIVE_TIMEOUT_MS;
         delete process.env.FQD_AGY_USERS_FILE;
       }
+    }
+
+    // Check-once SSE parser, event handler, listener, recoveryProbe flag, and setup-linux-reporter.sh systemd units
+    {
+      const events: Array<{ event: string; data: string }> = [];
+      let buf = '';
+      buf = parseSseChunk(buf, ': keepalive\n\nevent: ready\ndata: {"linuxHost":"h1"}\n\nevent: check-once\n', (ev: any) => events.push(ev));
+      assert.equal(events.length, 1);
+      assert.equal(events[0].event, 'ready');
+      buf = parseSseChunk(buf, 'data: {"linuxUser":"worker1","provider":"antigravity"}\n\n', (ev: any) => events.push(ev));
+      assert.equal(events.length, 2);
+      assert.equal(events[1].event, 'check-once');
+      assert.equal(buf, '');
+
+      const triggered: string[] = [];
+      const allowed = new Set(['worker1']);
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'antigravity', linuxHost: 'h1', linuxUser: 'worker1' },
+          { hostLabel: 'h1', allowedUsers: allowed, triggerFn: (u: string) => triggered.push(u) }
+        ),
+        true
+      );
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'antigravity', linuxHost: 'h1', linuxUser: 'root' },
+          { hostLabel: 'h1', allowedUsers: allowed, triggerFn: (u: string) => triggered.push(u) }
+        ),
+        false
+      );
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'claude', linuxHost: 'h1', linuxUser: 'worker1' },
+          { hostLabel: 'h1', allowedUsers: allowed, triggerFn: (u: string) => triggered.push(u) }
+        ),
+        false
+      );
+      assert.equal(
+        handleCheckOnceEvent(
+          { provider: 'antigravity', linuxHost: 'other-host', linuxUser: 'worker1' },
+          { hostLabel: 'h1', allowedUsers: allowed, triggerFn: (u: string) => triggered.push(u) }
+        ),
+        false
+      );
+      assert.deepEqual(triggered, ['worker1']);
+
+      // runCheckOnceListener connects to SSE stream and triggers unit on check-once event
+      const usersConfPath = join(tmpHome, 'agy-users.conf');
+      writeFileSync(usersConfPath, 'worker1\n', 'utf8');
+      const sseServer = createServer((req, res) => {
+        if (req.url?.startsWith('/api/local/check-requests/stream')) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('event: ready\ndata: {"linuxHost":"h1"}\n\n');
+          res.write('event: check-once\ndata: {"provider":"antigravity","linuxHost":"h1","linuxUser":"worker1"}\n\n');
+          req.on('close', () => res.end());
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((r) => sseServer.listen(0, '127.0.0.1', r));
+      const ssePort = (sseServer.address() as AddressInfo).port;
+      const abortCtrl = new AbortController();
+      const listenerTriggered: string[] = [];
+      try {
+        await runCheckOnceListener({
+          cfg: {
+            baseUrl: `http://127.0.0.1:${ssePort}`,
+            token: 'test-token',
+            hostLabel: 'h1',
+            caCertPath: '',
+          },
+          usersFile: usersConfPath,
+          signal: abortCtrl.signal,
+          triggerFn: (u: string) => {
+            listenerTriggered.push(u);
+            abortCtrl.abort();
+          },
+        });
+        assert.deepEqual(listenerTriggered, ['worker1']);
+      } finally {
+        abortCtrl.abort();
+        sseServer.closeAllConnections?.();
+        await new Promise<void>((r) => sseServer.close(() => r()));
+      }
+
+      // runRecoverBlocked with recoveryProbe: true sends recoveryProbe on still-locked & non-block error
+      const rbStateDir = join(tmpHome, 'rb-probe-state');
+      mkdirSync(rbStateDir, { recursive: true });
+      writeFileSync(join(rbStateDir, 'live-query.lock'), '', { mode: 0o660 });
+      writeFileSync(join(rbStateDir, 'last-live-query'), '', { mode: 0o660 });
+      const postedPayloads: any[] = [];
+      const rbCodeStillLocked = await runRecoverBlocked({
+        provider: 'antigravity',
+        linuxUser: 'worker1',
+        priorStatus: 'needs_verification',
+        recoveryProbe: true,
+        cfg: { baseUrl: 'http://127.0.0.1:8795', token: 'tok', hostLabel: 'h1', caCertPath: '' },
+        stateDir: rbStateDir,
+        withLock: async (_u: string, fn: any) => fn(),
+        execAgy: async () => {
+          throw new Error('Please verify your account at https://accounts.google.com/verify');
+        },
+        postFn: async (_url: string, _tok: string, body: any) => {
+          postedPayloads.push(body);
+          return { ok: true };
+        },
+      });
+      assert.equal(rbCodeStillLocked, 10);
+      assert.equal(postedPayloads[0]?.recoveryProbe, true);
+      assert.equal(postedPayloads[0]?.status, 'needs_verification');
+
+      const rbCodeErr = await runRecoverBlocked({
+        provider: 'antigravity',
+        linuxUser: 'worker1',
+        priorStatus: 'needs_verification',
+        recoveryProbe: true,
+        cfg: { baseUrl: 'http://127.0.0.1:8795', token: 'tok', hostLabel: 'h1', caCertPath: '' },
+        stateDir: rbStateDir,
+        withLock: async (_u: string, fn: any) => fn(),
+        execAgy: async () => {
+          throw new Error('ETIMEDOUT transient network glitch');
+        },
+        postFn: async (_url: string, _tok: string, body: any) => {
+          postedPayloads.push(body);
+          return { ok: true };
+        },
+      });
+      assert.equal(rbCodeErr, 20);
+      assert.equal(postedPayloads[1]?.recoveryProbe, true);
+      assert.equal(postedPayloads[1]?.status, 'error');
+
+      // setup-linux-reporter.sh generates fqd-check-once@.service and fqd-check-once-listener.service
+      const setupRoot = join(tmpHome, 'setup-test');
+      const etcDir = join(setupRoot, 'etc-fqd');
+      const binDir = join(setupRoot, 'bin');
+      const systemdDir = join(setupRoot, 'systemd');
+      const agyDir = join(setupRoot, 'agy-state');
+      execFileSync(
+        'bash',
+        [
+          join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
+          '--fqd-url',
+          'https://fqd.internal:1455',
+          '--token',
+          'test-ingest-token',
+          '--linux-host',
+          'test-host',
+          '--users',
+          'worker1,worker2',
+          '--state-dir',
+          agyDir,
+        ],
+        {
+          env: {
+            ...process.env,
+            FQD_SETUP_TEST_MODE: '1',
+            FQD_SETUP_ETC_DIR: etcDir,
+            FQD_SETUP_BIN_DIR: binDir,
+            FQD_SETUP_SYSTEMD_DIR: systemdDir,
+          },
+        }
+      );
+      const tmplUnit = readFileSync(join(systemdDir, 'fqd-check-once@.service'), 'utf8');
+      assert.ok(tmplUnit.includes('Type=oneshot'));
+      assert.ok(tmplUnit.includes('User=%i'));
+      assert.ok(tmplUnit.includes('SuccessExitStatus=0 10 11'));
+      assert.ok(tmplUnit.includes('--recover-blocked --provider antigravity --recovery-probe'));
+
+      const listenerUnit = readFileSync(join(systemdDir, 'fqd-check-once-listener.service'), 'utf8');
+      assert.ok(listenerUnit.includes('Type=simple'));
+      assert.ok(listenerUnit.includes('--listen-check-requests'));
+      assert.ok(!existsSync(join(systemdDir, 'fqd-check-once.timer')));
     }
 
     console.log('✓ All linux_quota_reporter_tests passed!');

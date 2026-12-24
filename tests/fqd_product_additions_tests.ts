@@ -388,6 +388,66 @@ async function runServerTests() {
     const stateAfterCap = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
     assert.equal(stateAfterCap.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, true);
 
+    // 16. SSE stream GET /api/local/check-requests/stream auto-registers capability & pushes check-once events
+    const streamUnauth = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`);
+    assert.equal(streamUnauth.status, 401);
+    const streamBadHost = await fetch(`${base}/api/local/check-requests/stream?linuxHost=bad%20host`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+    });
+    assert.equal(streamBadHost.status, 400);
+
+    const streamAccRes = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'worker2',
+        linuxHost: 'stream-box',
+        provider: 'antigravity',
+        email: 'worker2@example.com',
+        status: 'needs_verification',
+        buckets: [],
+      }),
+    });
+    assert.equal(streamAccRes.status, 200);
+    const streamAccId = ((await streamAccRes.json()) as any).accountId;
+
+    const stateBeforeStream = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    assert.equal(stateBeforeStream.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable, false);
+
+    const streamAbort = new AbortController();
+    const streamRes = await fetch(`${base}/api/local/check-requests/stream?linuxHost=stream-box`, {
+      headers: { Authorization: `Bearer ${localIngestToken}` },
+      signal: streamAbort.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.headers.get('content-type')?.includes('text/event-stream'));
+
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const readUntil = async (needle: string) => {
+      const deadline = Date.now() + 3_000;
+      while (!sseBuf.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+      }
+      assert.ok(sseBuf.includes(needle), `Expected SSE stream to include ${needle}, got: ${sseBuf}`);
+    };
+
+    await readUntil('event: ready');
+    const stateOnStream = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    assert.equal(stateOnStream.accounts.find((a: any) => a.id === streamAccId).checkOnceCapable, true);
+
+    const triggerRes = await fetch(`${base}/api/accounts/${encodeURIComponent(streamAccId)}/check-once`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(triggerRes.status, 200);
+    await readUntil('"linuxUser":"worker2"');
+    streamAbort.abort();
+    await reader.cancel().catch(() => {});
+
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
