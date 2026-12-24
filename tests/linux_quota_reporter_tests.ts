@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+// Read a file's permission bits and contents from one open descriptor.
+function readModeAndText(path: string): { mode: number; text: string } {
+  const fd = openSync(path, 'r');
+  try {
+    return { mode: fstatSync(fd).mode & 0o777, text: readFileSync(fd, 'utf8') };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 async function run() {
   const tmpHome = mkdtempSync(join(tmpdir(), 'fqd-reporter-test-'));
@@ -978,14 +988,15 @@ async function run() {
       assert.equal(lstatSync(join(customStateDir, 'last-live-query')).mode & 0o777, 0o660);
 
       const lockConfPath = join(cfgEtcDir, 'agy-lock.conf');
-      assert.equal(lstatSync(lockConfPath).mode & 0o777, 0o644);
-      const lockConfText = readFileSync(lockConfPath, 'utf8');
+      const { mode: lockConfMode, text: lockConfText } = readModeAndText(lockConfPath);
+      assert.equal(lockConfMode, 0o644);
       assert.equal(lockConfText, `FQD_AGY_STATE_DIR=${customStateDir}\n`);
       assert.ok(!lockConfText.includes('tok-secret-123'), 'agy-lock.conf must not contain ingest token');
 
       const usersConfPath = join(cfgEtcDir, 'agy-users.conf');
-      assert.equal(lstatSync(usersConfPath).mode & 0o777, 0o644);
-      assert.ok(readFileSync(usersConfPath, 'utf8').includes('worker1\nworker2\n'));
+      const usersConf = readModeAndText(usersConfPath);
+      assert.equal(usersConf.mode, 0o644);
+      assert.ok(usersConf.text.includes('worker1\nworker2\n'));
 
       // Idempotency: preserve existing last-live-query content across re-runs
       writeFileSync(join(customStateDir, 'last-live-query'), '1700000000\tworker1\n');
@@ -1067,7 +1078,7 @@ async function run() {
           encoding: 'utf8',
         }
       );
-      assert.equal(readFileSync(lockConfPath, 'utf8'), `FQD_AGY_STATE_DIR=${customStateDir}\n`);
+      assert.equal(readModeAndText(lockConfPath).text, `FQD_AGY_STATE_DIR=${customStateDir}\n`);
 
       // loadConfig reads agy-lock.conf when FQD_AGY_STATE_DIR env is unset, and ignores FM_AGY_STATE_DIR
       const savedEnv = {
