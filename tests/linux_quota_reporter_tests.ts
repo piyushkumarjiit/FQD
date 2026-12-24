@@ -12,9 +12,13 @@ async function run() {
   mkdirSync(cacheDir, { recursive: true });
 
   const prevHome = process.env.HOME;
-  const prevStateDir = process.env.FM_AGY_STATE_DIR;
+  const prevStateDir = process.env.FQD_AGY_STATE_DIR;
+  const prevSharedDir = process.env.FQD_AGY_SHARED_READINGS_DIR;
+  const prevUsersFile = process.env.FQD_AGY_USERS_FILE;
   process.env.HOME = tmpHome;
-  process.env.FM_AGY_STATE_DIR = stateDir;
+  process.env.FQD_AGY_STATE_DIR = stateDir;
+  delete process.env.FQD_AGY_SHARED_READINGS_DIR;
+  delete process.env.FQD_AGY_USERS_FILE;
 
   const mod: any = await import('../scripts/linux-quota-reporter.mjs' as string);
   const {
@@ -26,9 +30,13 @@ async function run() {
     extractAntigravityCli,
     getAgyVersion,
     inspectLocalIdentity,
+    loadConfig,
     openSharedPoolFile,
     readFreshPoolState,
     readUserOauthMtimeMs,
+    resolveAgyStateDir,
+    resolveAgyUsersConf,
+    resolveSharedReadingsDir,
     runRecoverBlocked,
     runReportError,
     withAgyLiveLock,
@@ -191,8 +199,8 @@ async function run() {
       (err: any) => err?.localFailure === true && err?.code === 'EPERM'
     );
 
-    // 9e. A fresh sticky shared dir (like /tmp/fm-agy-pool, mode 1777) acquires normally, creates a
-    // shareable 0666 regular lock file, and still paces after another user's query.
+    // 9e. A sticky shared dir (mode 1777) acquires normally, never chmods lock files,
+    // and still paces after another user's query.
     const stickyDir = join(tmpHome, 'pool-state-sticky');
     mkdirSync(stickyDir, { recursive: true });
     chmodSync(stickyDir, 0o1777);
@@ -211,7 +219,7 @@ async function run() {
     assert.ok(stickySleeps[0] >= 14_000 && stickySleeps[0] <= 16_000, `expected ~15s pacing sleep, got ${stickySleeps[0]}`);
     const lockStat = lstatSync(join(stickyDir, 'live-query.lock'));
     assert.ok(lockStat.isFile());
-    assert.equal(lockStat.mode & 0o777, 0o666);
+    assert.equal(lockStat.mode & 0o777, 0o600, 'reporter must never chmod lock files to 0666');
     assert.ok(readFileSync(join(stickyDir, 'last-live-query'), 'utf8').endsWith('\tpiyushk\n'));
 
     // 10. No googleapis.com fetch + pool state.json / models.json dedupe + agy CLI fixture execution
@@ -246,9 +254,31 @@ async function run() {
         JSON.stringify({ user: 'piyushk', fetched_at: nowSec - 60, models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high'] })
       );
 
+      // When FQD_AGY_SHARED_READINGS_DIR is unset (default), external <user>.state.json is ignored
+      // and the reporter runs agy -p /usage (under lock) using only its own cache.
+      assert.equal(readFreshPoolState('piyushk', 900), null);
+      const unsetCacheDir = join(tmpHome, 'unset-cache');
+      mkdirSync(unsetCacheDir, { recursive: true });
+      const unsetCalls: string[][] = [];
+      const resUnsetShared = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
+        stateDir,
+        cacheDir: unsetCacheDir,
+        withLock: async (_u: string, fn: () => Promise<any>) => fn(),
+        execAgy: async (args: string[]) => {
+          unsetCalls.push(args);
+          if (args[0] === 'models') return { stdout: 'gemini-4-neon-high\n', stderr: '' };
+          return { stdout: tsvFull, stderr: '' };
+        },
+      });
+      assert.deepEqual(unsetCalls, [['-p', '/usage'], ['models']]);
+      assert.equal(resUnsetShared.status, 'ok');
+      assert.deepEqual(resUnsetShared.availableModels, ['gemini-4-neon-high']);
+
+      // When sharedReadingsDir is explicitly configured, fresh <user>.state.json + <user>.models.json skip calling agy
       let agyCalls = 0;
       const resFromPool = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
         stateDir,
+        sharedReadingsDir: stateDir,
         cacheDir,
         execAgy: async () => {
           agyCalls++;
@@ -267,6 +297,7 @@ async function run() {
       const calls: string[][] = [];
       const resFromCli = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
         stateDir,
+        sharedReadingsDir: stateDir,
         cacheDir,
         withLock: async (_u: string, fn: () => Promise<any>) => fn(),
         execAgy: async (args: string[]) => {
@@ -308,6 +339,7 @@ async function run() {
       let carryAgyCalls = 0;
       const carryOpts = {
         stateDir,
+        sharedReadingsDir: stateDir,
         cacheDir,
         execAgy: async () => {
           carryAgyCalls++;
@@ -493,8 +525,8 @@ async function run() {
               env: {
                 PATH: `${e2eBin}:${process.env.PATH}`,
                 HOME: e2eHome,
-                FM_AGY_STATE_DIR: e2eState,
-                FM_AGY_PACING_SEC: '0',
+                FQD_AGY_STATE_DIR: e2eState,
+                FQD_AGY_PACING_SEC: '0',
                 FQD_URL: `http://127.0.0.1:${port}`,
                 LOCAL_INGEST_TOKEN: 'test-token',
                 E2E_NET_LOG: netLog,
@@ -906,12 +938,122 @@ async function run() {
       }
     }
 
+    // 19. FQD-owned paths, agy-lock.conf, and setup-linux-reporter.sh idempotency
+    {
+      const cfgEtcDir = join(tmpHome, 'etc-fqd');
+      const cfgBinDir = join(tmpHome, 'usr-local-bin');
+      const customStateDir = join(tmpHome, 'var-lib-fqd-agy');
+      mkdirSync(cfgEtcDir, { recursive: true });
+      mkdirSync(cfgBinDir, { recursive: true });
+
+      const setupRes1 = execFileSync(
+        'bash',
+        [
+          join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
+          '--fqd-url',
+          'https://fqd.example.test',
+          '--token',
+          'tok-secret-123',
+          '--linux-host',
+          'host-1',
+          '--state-dir',
+          customStateDir,
+          '--users',
+          'worker1, worker2',
+        ],
+        {
+          env: {
+            ...process.env,
+            FQD_SETUP_TEST_MODE: '1',
+            FQD_SETUP_ETC_DIR: cfgEtcDir,
+            FQD_SETUP_BIN_DIR: cfgBinDir,
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.ok(setupRes1.includes('agy-lock.conf'));
+
+      assert.equal(lstatSync(customStateDir).mode & 0o7777, 0o2770, 'state dir must be mode 2770');
+      assert.equal(lstatSync(join(customStateDir, 'live-query.lock')).mode & 0o777, 0o660);
+      assert.equal(lstatSync(join(customStateDir, 'last-live-query')).mode & 0o777, 0o660);
+
+      const lockConfPath = join(cfgEtcDir, 'agy-lock.conf');
+      assert.equal(lstatSync(lockConfPath).mode & 0o777, 0o644);
+      const lockConfText = readFileSync(lockConfPath, 'utf8');
+      assert.equal(lockConfText, `FQD_AGY_STATE_DIR=${customStateDir}\n`);
+      assert.ok(!lockConfText.includes('tok-secret-123'), 'agy-lock.conf must not contain ingest token');
+
+      const usersConfPath = join(cfgEtcDir, 'agy-users.conf');
+      assert.equal(lstatSync(usersConfPath).mode & 0o777, 0o644);
+      assert.ok(readFileSync(usersConfPath, 'utf8').includes('worker1\nworker2\n'));
+
+      // Idempotency: preserve existing last-live-query content across re-runs
+      writeFileSync(join(customStateDir, 'last-live-query'), '1700000000\tworker1\n');
+      chmodSync(join(customStateDir, 'last-live-query'), 0o600);
+      execFileSync(
+        'bash',
+        [
+          join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
+          '--fqd-url',
+          'https://fqd.example.test',
+          '--token',
+          'tok-secret-123',
+          '--state-dir',
+          customStateDir,
+          '--users',
+          'worker1,worker2',
+        ],
+        {
+          env: {
+            ...process.env,
+            FQD_SETUP_TEST_MODE: '1',
+            FQD_SETUP_ETC_DIR: cfgEtcDir,
+            FQD_SETUP_BIN_DIR: cfgBinDir,
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.equal(readFileSync(join(customStateDir, 'last-live-query'), 'utf8'), '1700000000\tworker1\n');
+      assert.equal(lstatSync(join(customStateDir, 'last-live-query')).mode & 0o777, 0o660);
+
+      // loadConfig reads agy-lock.conf when FQD_AGY_STATE_DIR env is unset, and ignores FM_AGY_STATE_DIR
+      const savedEnv = {
+        FQD_AGY_STATE_DIR: process.env.FQD_AGY_STATE_DIR,
+        FM_AGY_STATE_DIR: process.env.FM_AGY_STATE_DIR,
+        FQD_AGY_SHARED_READINGS_DIR: process.env.FQD_AGY_SHARED_READINGS_DIR,
+      };
+      try {
+        delete process.env.FQD_AGY_STATE_DIR;
+        delete process.env.FQD_AGY_SHARED_READINGS_DIR;
+        process.env.FM_AGY_STATE_DIR = '/var/lib/firstmate/agy-pool';
+        const lockCfg = loadConfig({
+          lockConfPath,
+          systemEnvPath: join(cfgEtcDir, 'reporter.env'),
+        });
+        assert.equal(resolveAgyStateDir(lockCfg), customStateDir);
+        assert.equal(resolveSharedReadingsDir(lockCfg), '');
+        assert.equal(resolveAgyUsersConf({ agyUsersFile: '' }), '/etc/fqd/agy-users.conf');
+        assert.equal(resolveAgyStateDir({ agyStateDir: '' }), '/var/lib/fqd/agy');
+      } finally {
+        if (savedEnv.FQD_AGY_STATE_DIR === undefined) delete process.env.FQD_AGY_STATE_DIR;
+        else process.env.FQD_AGY_STATE_DIR = savedEnv.FQD_AGY_STATE_DIR;
+        if (savedEnv.FM_AGY_STATE_DIR === undefined) delete process.env.FM_AGY_STATE_DIR;
+        else process.env.FM_AGY_STATE_DIR = savedEnv.FM_AGY_STATE_DIR;
+        if (savedEnv.FQD_AGY_SHARED_READINGS_DIR === undefined) delete process.env.FQD_AGY_SHARED_READINGS_DIR;
+        else process.env.FQD_AGY_SHARED_READINGS_DIR = savedEnv.FQD_AGY_SHARED_READINGS_DIR;
+      }
+    }
+
     console.log('✓ All linux_quota_reporter_tests passed!');
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
-    if (prevStateDir === undefined) delete process.env.FM_AGY_STATE_DIR;
-    else process.env.FM_AGY_STATE_DIR = prevStateDir;
+    if (prevStateDir === undefined) delete process.env.FQD_AGY_STATE_DIR;
+    else process.env.FQD_AGY_STATE_DIR = prevStateDir;
+    if (prevSharedDir === undefined) delete process.env.FQD_AGY_SHARED_READINGS_DIR;
+    else process.env.FQD_AGY_SHARED_READINGS_DIR = prevSharedDir;
+    if (prevUsersFile === undefined) delete process.env.FQD_AGY_USERS_FILE;
+    else process.env.FQD_AGY_USERS_FILE = prevUsersFile;
     rmSync(tmpHome, { recursive: true, force: true });
   }
 }

@@ -14,7 +14,6 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
-  fchmodSync,
   fstatSync,
   ftruncateSync,
   lstatSync,
@@ -44,13 +43,12 @@ const LOCAL_DEBOUNCE_SEC = Number(process.env.FQD_LOCAL_DEBOUNCE_SEC ?? 60);
 const PAUSED_CHECK_TTL_MS = 15 * 60 * 1000;
 const PROFILE_TTL_MS = 12 * 3600 * 1000;
 const AGY_BIN = 'agy';
-const DEFAULT_POOL_STATE_DIR = '/var/lib/firstmate/agy-pool';
-const FALLBACK_POOL_STATE_DIR = '/tmp/fm-agy-pool';
-const POOL_CONF_PATH = '/etc/firstmate/gpro-pool.conf';
+const DEFAULT_AGY_STATE_DIR = '/var/lib/fqd/agy';
+const DEFAULT_AGY_USERS_CONF = '/etc/fqd/agy-users.conf';
+const DEFAULT_AGY_LOCK_CONF = '/etc/fqd/agy-lock.conf';
 const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
-let loggedStateDirFallback = false;
 
-function validatePoolStateDir(rawDir) {
+function validateAgyStateDir(rawDir) {
   if (typeof rawDir !== 'string') {
     throw Object.assign(new Error('Invalid agy stateDir'), { code: 'EINVAL' });
   }
@@ -59,13 +57,10 @@ function validatePoolStateDir(rawDir) {
     throw Object.assign(new Error(`Invalid agy stateDir: ${rawDir}`), { code: 'EINVAL' });
   }
   const resolved = resolve(trimmed);
-  const allowedRoots = [DEFAULT_POOL_STATE_DIR, FALLBACK_POOL_STATE_DIR, resolve(tmpdir()), '/var/lib/firstmate'];
-  for (const root of allowedRoots) {
-    const base = resolve(root);
-    if (resolved === base) return base;
-    if (resolved.startsWith(`${base}${sep}`)) return resolved;
+  if (resolved === '/') {
+    throw Object.assign(new Error('Invalid agy stateDir: /'), { code: 'EINVAL' });
   }
-  throw Object.assign(new Error(`agy stateDir outside allowed roots: ${resolved}`), { code: 'EACCES' });
+  return resolved;
 }
 
 // Resolve a single entry inside an already validated directory and refuse anything that escapes it.
@@ -82,27 +77,36 @@ function openPoolEntry(dir, name, flags) {
   return openSync(safeJoin(dir, name), flags, 0o600);
 }
 
-function resolveAgyStateDir() {
-  if (process.env.FM_AGY_STATE_DIR) return validatePoolStateDir(process.env.FM_AGY_STATE_DIR);
-  const lockFile = join(DEFAULT_POOL_STATE_DIR, 'live-query.lock');
-  const lastFile = join(DEFAULT_POOL_STATE_DIR, 'last-live-query');
-  try {
-    accessSync(lockFile, fsConstants.W_OK);
-    accessSync(lastFile, fsConstants.W_OK);
-    return DEFAULT_POOL_STATE_DIR;
-  } catch {
-    if (!loggedStateDirFallback) {
-      loggedStateDirFallback = true;
-      logError(`antigravity: ${DEFAULT_POOL_STATE_DIR} lock files not writable; falling back to ${FALLBACK_POOL_STATE_DIR}`);
-    }
-    return FALLBACK_POOL_STATE_DIR;
-  }
+function resolveAgyStateDir(cfg = loadConfig()) {
+  return validateAgyStateDir(cfg.agyStateDir || DEFAULT_AGY_STATE_DIR);
 }
+
+function resolveSharedReadingsDir(cfg = loadConfig()) {
+  const raw = cfg.sharedReadingsDir;
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) return '';
+  const resolved = resolve(trimmed);
+  return resolved === '/' ? '' : resolved;
+}
+
+function resolveAgyUsersConf(cfg = loadConfig()) {
+  const raw = cfg.agyUsersFile;
+  if (typeof raw === 'string' && raw.trim() && !raw.includes('\0') && isAbsolute(raw.trim())) {
+    return resolve(raw.trim());
+  }
+  return DEFAULT_AGY_USERS_CONF;
+}
+
 const AGY_LIVE_TIMEOUT_MS =
-  Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) ||
-  (Number(process.env.FM_AGY_LIVE_TIMEOUT) > 0 ? Number(process.env.FM_AGY_LIVE_TIMEOUT) * 1000 : 30_000);
-const AGY_PACING_SEC = Number(process.env.FM_AGY_PACING_SEC ?? 60);
-const AGY_LOCK_WAIT_SEC = Number(process.env.FQD_AGY_LOCK_WAIT_SEC ?? 75);
+  Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) > 0 ? Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) : 30_000;
+const AGY_PACING_SEC = Number.isFinite(Number(process.env.FQD_AGY_PACING_SEC))
+  ? Number(process.env.FQD_AGY_PACING_SEC)
+  : 60;
+const AGY_LOCK_WAIT_SEC =
+  Number.isFinite(Number(process.env.FQD_AGY_LOCK_WAIT_SEC)) && Number(process.env.FQD_AGY_LOCK_WAIT_SEC) > 0
+    ? Number(process.env.FQD_AGY_LOCK_WAIT_SEC)
+    : 75;
 const AGY_MODELS_TTL_MS = 24 * 3600 * 1000;
 
 const MODEL_PRICING_PER_1M = [
@@ -184,9 +188,13 @@ function parseEnvFile(filePath, out) {
   } catch {}
 }
 
-function loadConfig() {
+function loadConfig({
+  lockConfPath = DEFAULT_AGY_LOCK_CONF,
+  systemEnvPath = '/etc/fqd/reporter.env',
+} = {}) {
   const cfg = {};
-  parseEnvFile('/etc/fqd/reporter.env', cfg);
+  parseEnvFile(lockConfPath, cfg);
+  parseEnvFile(systemEnvPath, cfg);
   parseEnvFile(join(HOME, '.config', 'fqd', 'ingest.env'), cfg);
   const jsonCfg = readJsonSafe(join(HOME, '.config', 'fqd', 'reporter.json'));
   if (jsonCfg && typeof jsonCfg === 'object') {
@@ -203,6 +211,12 @@ function loadConfig() {
     'FQD_TOKEN_FILE',
     'FQD_CA_CERT',
     'NODE_EXTRA_CA_CERTS',
+    'FQD_AGY_STATE_DIR',
+    'FQD_AGY_USERS_FILE',
+    'FQD_AGY_SHARED_READINGS_DIR',
+    'FQD_AGY_PACING_SEC',
+    'FQD_AGY_LOCK_WAIT_SEC',
+    'FQD_AGY_LIVE_TIMEOUT_MS',
   ]) {
     if (process.env[k]) cfg[k] = process.env[k];
   }
@@ -229,7 +243,25 @@ function loadConfig() {
   }
 
   const hostLabel = (cfg.FQD_HOST_LABEL || cfg.LINUX_HOST || '').trim() || hostname();
-  return { baseUrl, token, caCertPath, hostLabel };
+  const agyStateDir = (cfg.FQD_AGY_STATE_DIR || '').trim();
+  const agyUsersFile = (cfg.FQD_AGY_USERS_FILE || '').trim();
+  const sharedReadingsDir = (cfg.FQD_AGY_SHARED_READINGS_DIR || '').trim();
+  const rawPacing = Number(cfg.FQD_AGY_PACING_SEC);
+  const agyPacingSec = cfg.FQD_AGY_PACING_SEC !== undefined && Number.isFinite(rawPacing) ? rawPacing : AGY_PACING_SEC;
+  const rawWait = Number(cfg.FQD_AGY_LOCK_WAIT_SEC);
+  const agyLockWaitSec =
+    cfg.FQD_AGY_LOCK_WAIT_SEC !== undefined && Number.isFinite(rawWait) && rawWait > 0 ? rawWait : AGY_LOCK_WAIT_SEC;
+  return {
+    baseUrl,
+    token,
+    caCertPath,
+    hostLabel,
+    agyStateDir,
+    agyUsersFile,
+    sharedReadingsDir,
+    agyPacingSec,
+    agyLockWaitSec,
+  };
 }
 
 function fqdPostJson(urlStr, token, payload, caCertPath) {
@@ -318,14 +350,12 @@ function acquireLock(provider) {
   }
 }
 
-// Files in the shared pool state dir (default /tmp/fm-agy-pool, mode 1777) are shared by every pool
-// Linux user. Open an existing file without following symlinks (O_NONBLOCK so a planted FIFO cannot
-// hang us) and require a regular file. Open before create so fs.protected_regular=2 does not reject
-// another user's file. A new file is created exclusively with an owner-only mode and only then
-// widened through its own descriptor, so no path is ever re-resolved after creation.
+// Files in the shared agy state dir (default /var/lib/fqd/agy, mode 2770, pre-created 0660)
+// are shared by every pool Linux user. Open an existing file without following symlinks
+// (O_NONBLOCK so a planted FIFO cannot hang us) and require a regular file. Never chmod lock files.
 function openSharedPoolFile(filePath, accessMode) {
   const resolvedFile = resolve(filePath);
-  const safeDir = validatePoolStateDir(dirname(resolvedFile));
+  const safeDir = validateAgyStateDir(dirname(resolvedFile));
   const name = basename(resolvedFile);
   const flags = accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
   let fd;
@@ -344,19 +374,6 @@ function openSharedPoolFile(filePath, accessMode) {
     const st = fstatSync(fd);
     if (!st.isFile()) {
       throw Object.assign(new Error(`${join(safeDir, name)} is not a regular file`), { code: 'EFTYPE' });
-    }
-    let isWorldWritableDir = false;
-    try {
-      const dirSt = lstatSync(safeDir);
-      isWorldWritableDir = (dirSt.mode & 0o002) !== 0;
-    } catch {}
-    if (
-      isWorldWritableDir &&
-      typeof process.getuid === 'function' &&
-      st.uid === process.getuid() &&
-      (st.mode & 0o777) !== 0o666
-    ) {
-      fchmodSync(fd, 0o666);
     }
     return fd;
   } catch (err) {
@@ -394,14 +411,16 @@ function markLocalFailure(err) {
 }
 
 async function withAgyLiveLock(linuxUser, fn, opts = {}) {
+  const cfg = opts.cfg || loadConfig();
   let stateDir;
   try {
-    stateDir = validatePoolStateDir(opts.stateDir || resolveAgyStateDir());
+    stateDir = validateAgyStateDir(opts.stateDir || resolveAgyStateDir(cfg));
   } catch (err) {
     throw markLocalFailure(err);
   }
-  const pacingSec = opts.pacingSec ?? AGY_PACING_SEC;
-  const waitSec = opts.waitSec ?? AGY_LOCK_WAIT_SEC;
+  const pacingSec = opts.pacingSec ?? cfg.agyPacingSec;
+  const rawWaitSec = opts.waitSec ?? cfg.agyLockWaitSec;
+  const waitSec = Number.isFinite(Number(rawWaitSec)) && Number(rawWaitSec) > 0 ? Number(rawWaitSec) : AGY_LOCK_WAIT_SEC;
   const nowSecFn = opts.nowSecFn || (() => Math.floor(Date.now() / 1000));
   const sleepFn = opts.sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
 
@@ -1400,8 +1419,9 @@ function classifyAgyCliError(msg) {
   return { status: 'error', httpCode: 500, kind: 'error', actionUrl: null };
 }
 
-function readFreshPoolState(linuxUser, debounceSec, stateDir = resolveAgyStateDir(), nowSec = Math.floor(Date.now() / 1000)) {
-  const stateFile = join(stateDir, `${linuxUser}.state.json`);
+function readFreshPoolState(linuxUser, debounceSec, sharedReadingsDir = resolveSharedReadingsDir(), nowSec = Math.floor(Date.now() / 1000)) {
+  if (!sharedReadingsDir) return null;
+  const stateFile = join(sharedReadingsDir, `${linuxUser}.state.json`);
   const data = readJsonSafe(stateFile);
   const gem = data?.quota?.['Gemini Models'];
   if (!gem || typeof gem.checked_at !== 'number') return null;
@@ -1475,21 +1495,23 @@ function execAgyCli(args, opts = {}) {
 }
 
 async function getAgyModels(linuxUser, opts = {}) {
-  const stateDir = opts.stateDir || resolveAgyStateDir();
+  const sharedReadingsDir = opts.sharedReadingsDir ?? resolveSharedReadingsDir();
   const cacheDir = opts.cacheDir || CACHE_DIR;
   const nowMs = opts.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
-  const poolModelsFile = join(stateDir, `${linuxUser}.models.json`);
-  const poolModels = readJsonSafe(poolModelsFile);
-  if (
-    poolModels &&
-    typeof poolModels.fetched_at === 'number' &&
-    nowSec - poolModels.fetched_at < AGY_MODELS_TTL_MS / 1000 &&
-    Array.isArray(poolModels.models) &&
-    poolModels.models.length > 0
-  ) {
-    return poolModels.models;
+  if (sharedReadingsDir) {
+    const poolModelsFile = join(sharedReadingsDir, `${linuxUser}.models.json`);
+    const poolModels = readJsonSafe(poolModelsFile);
+    if (
+      poolModels &&
+      typeof poolModels.fetched_at === 'number' &&
+      nowSec - poolModels.fetched_at < AGY_MODELS_TTL_MS / 1000 &&
+      Array.isArray(poolModels.models) &&
+      poolModels.models.length > 0
+    ) {
+      return poolModels.models;
+    }
   }
 
   const localCacheFile = join(cacheDir, 'fqd-agy-models.json');
@@ -1537,16 +1559,16 @@ function carriedForwardBuckets(cacheDir, email, poolBuckets) {
 }
 
 async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts = {}) {
-  const stateDir = opts.stateDir || resolveAgyStateDir();
+  const sharedReadingsDir = opts.sharedReadingsDir ?? resolveSharedReadingsDir();
   const cacheDir = opts.cacheDir || CACHE_DIR;
   const lockFn = opts.withLock || withAgyLiveLock;
 
-  // Dedupe: if fm-agy-pool.sh already queried this user within the debounce window, ingest its state.json
-  if (!opts.skipPoolCache) {
-    const poolFresh = readFreshPoolState(linuxUser, debounceSec, stateDir);
+  // Dedupe: if an external tool (configured via FQD_AGY_SHARED_READINGS_DIR) already queried this user within the debounce window, ingest its state.json
+  if (!opts.skipPoolCache && sharedReadingsDir) {
+    const poolFresh = readFreshPoolState(linuxUser, debounceSec, sharedReadingsDir);
     if (poolFresh) {
       clearUpstreamErrors(state);
-      const availableModels = await getAgyModels(linuxUser, opts);
+      const availableModels = await getAgyModels(linuxUser, { ...opts, sharedReadingsDir });
       return {
         status: 'ok',
         source: 'pool_cache',
@@ -2104,7 +2126,7 @@ function drainStdinShort(maxBytes = 65536, timeoutMs = 200) {
   });
 }
 
-function readPoolUsers(confPath = POOL_CONF_PATH) {
+function readPoolUsers(confPath = resolveAgyUsersConf()) {
   if (!existsSync(confPath)) return null;
   try {
     const raw = readFileSync(confPath, 'utf8');
@@ -2152,10 +2174,10 @@ async function runReportError({
   linuxUser,
   interactive = false,
   message = '',
-  poolConfPath = POOL_CONF_PATH,
+  cfg = loadConfig(),
+  poolConfPath = resolveAgyUsersConf(cfg),
   execSyncFn = execFileSync,
   postFn = fqdPostJson,
-  cfg = loadConfig(),
 } = {}) {
   if (provider !== 'antigravity') return 0;
   if (!linuxUser || !/^[a-z_][a-z0-9_-]{0,31}$/.test(linuxUser)) {
@@ -2209,16 +2231,16 @@ async function runRecoverBlocked({
   provider = 'antigravity',
   linuxUser = userInfo().username,
   priorStatus = 'needs_verification',
-  stateDir = process.env.FM_AGY_STATE_DIR || DEFAULT_POOL_STATE_DIR,
+  cfg = loadConfig(),
+  stateDir = resolveAgyStateDir(cfg),
   withLock = withAgyLiveLock,
   postFn = fqdPostJson,
-  cfg = loadConfig(),
   ...opts
 } = {}) {
   if (provider !== 'antigravity') return 20;
   let safeStateDir;
   try {
-    safeStateDir = validatePoolStateDir(stateDir);
+    safeStateDir = validateAgyStateDir(stateDir);
   } catch (err) {
     logError(`--recover-blocked: invalid stateDir ${stateDir}: ${err?.message || err}`);
     return 20;
@@ -2412,6 +2434,7 @@ export {
   getAgyModels,
   getAgyVersion,
   inspectLocalIdentity,
+  loadConfig,
   main,
   openSharedPoolFile,
   parseAgyModelsOutput,
@@ -2419,6 +2442,8 @@ export {
   readFreshPoolState,
   readUserOauthMtimeMs,
   resolveAgyStateDir,
+  resolveAgyUsersConf,
+  resolveSharedReadingsDir,
   runProvider,
   runRecoverBlocked,
   runReportError,

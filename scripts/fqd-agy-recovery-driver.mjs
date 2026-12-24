@@ -13,8 +13,8 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import * as tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
-const DEFAULT_POOL_CONF = '/etc/firstmate/gpro-pool.conf';
-const DEFAULT_RECOVERY_PATH = '/var/lib/firstmate/agy-pool/recovery.json';
+const DEFAULT_POOL_CONF = '/etc/fqd/agy-users.conf';
+const DEFAULT_RECOVERY_PATH = '/var/lib/fqd/agy/recovery.json';
 const DEFAULT_REPORTER_PATH = '/usr/local/bin/fqd-quota-reporter.mjs';
 const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
 const SEVEN_DAYS_MS = 7 * 86400_000;
@@ -24,7 +24,7 @@ const HOST_LABEL_RE = /^[a-zA-Z0-9._-]{1,253}$/;
 const BLOCKED_METADATA_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', '100.100.100.200']);
 
 function getAllowedConfigRoots() {
-  return [resolve(homedir(), '.config'), '/etc/fqd', '/etc/firstmate'];
+  return [resolve(homedir(), '.config'), '/etc/fqd'];
 }
 
 function getAllowedCaRoots() {
@@ -110,6 +110,7 @@ function parseEnvFile(filePath, out, allowedRoots) {
 }
 
 function loadDriverConfig({
+  lockConfPath = '/etc/fqd/agy-lock.conf',
   systemEnvPath = '/etc/fqd/reporter.env',
   systemCaPath = '/etc/fqd/caddy-root.crt',
 } = {}) {
@@ -118,6 +119,7 @@ function loadDriverConfig({
   const caRoots = getAllowedCaRoots();
   const cfg = new Map();
 
+  parseEnvFile(lockConfPath, cfg, configRoots);
   parseEnvFile(systemEnvPath, cfg, configRoots);
   parseEnvFile(join(home, '.config', 'fqd', 'ingest.env'), cfg, configRoots);
 
