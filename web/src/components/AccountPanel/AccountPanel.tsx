@@ -71,6 +71,7 @@ export const AccountPanel: React.FC<{
   const lockGuidance = lockStepsOf(st, a);
   const pendingCheck = a.pendingRecoveryCheck ?? null;
   const isCheckPending = pendingCheck?.status === 'pending' || pendingCheck?.status === 'running';
+  const canCheckOnce = !a.readOnly || a.checkOnceCapable === true;
   const checkTipId = `check-once-tip-${a.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
   useEffect(() => {
@@ -302,6 +303,7 @@ export const AccountPanel: React.FC<{
                 <li key={i}>{step}</li>
               ))}
             </ol>
+            {canCheckOnce && (
             <div className="d-check-row">
               <div className="d-tip-anchor">
                 <button
@@ -361,6 +363,7 @@ export const AccountPanel: React.FC<{
               </div>
               <span className="muted small">1 check per click · does not unlock by itself</span>
             </div>
+            )}
             {(() => {
               if (checkNote) {
                 return (

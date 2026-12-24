@@ -360,6 +360,34 @@ async function runServerTests() {
     const soniyaAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
     assert.equal(soniyaAfterExit.activeSession, null);
 
+    // 15. Local host check-once capability gating
+    assert.equal(stateAfterExit.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, false);
+    assert.equal(stateAfterExit.accounts.find((a: any) => a.id === 'cpa-unlinked-1').checkOnceCapable, true);
+
+    const capUnauth = await fetch(`${base}/api/local/capabilities`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ linuxHost: 'devbox-01', checkOnce: true }),
+    });
+    assert.equal(capUnauth.status, 401);
+
+    const capBad = await fetch(`${base}/api/local/capabilities`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({ linuxHost: 'bad host!', checkOnce: true }),
+    });
+    assert.equal(capBad.status, 400);
+
+    const capReg = await fetch(`${base}/api/local/capabilities`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({ linuxHost: 'devbox-01', checkOnce: true }),
+    });
+    assert.equal(capReg.status, 200);
+
+    const stateAfterCap = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    assert.equal(stateAfterCap.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, true);
+
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -536,11 +564,28 @@ function runUiTests() {
   assert.ok(inUseHtml.includes('soniya@devbox-01'));
   assert.ok(!inUseHtml.includes('naveen@devbox-01'));
 
-  // 4. AccountPanel on locked account renders recovery steps, check-once button, and tooltip
+  // 4. AccountPanel on locked local_linux account WITHOUT checkOnceCapable hides check-once button, keeps steps
   for (const locked of [verifyAcc, quarantinedAcc, reauthAcc]) {
     const panelHtml = renderToStaticMarkup(
       React.createElement(AccountPanel, {
         data,
+        account: locked,
+        onClose: () => {},
+        reload: async () => {},
+        notify: () => {},
+      })
+    );
+    assert.ok(!panelHtml.includes('I verified it — check once'), `AccountPanel hides check-once button when capability absent for ${locked.id}`);
+    assert.ok(panelHtml.includes('d-steps'), `AccountPanel renders recovery steps list for ${locked.id}`);
+  }
+
+  // 4b. AccountPanel on locked local_linux account WITH checkOnceCapable: true and direct locked account shows check-once button & tooltip
+  const verifyCapableAcc: Account = { ...verifyAcc, checkOnceCapable: true };
+  const directLockedAcc: Account = { ...claudeDirect, lastStatus: 'reauth_required' };
+  for (const locked of [verifyCapableAcc, directLockedAcc]) {
+    const panelHtml = renderToStaticMarkup(
+      React.createElement(AccountPanel, {
+        data: makePanelData([locked]),
         account: locked,
         onClose: () => {},
         reload: async () => {},
@@ -569,7 +614,7 @@ function runUiTests() {
 
   // 6. AccountPanel on pending recovery check disables button and shows pending bar
   const pendingAcc: Account = {
-    ...verifyAcc,
+    ...verifyCapableAcc,
     pendingRecoveryCheck: {
       requestId: 'req-1',
       status: 'pending',
@@ -590,7 +635,7 @@ function runUiTests() {
 
   // 7. AccountPanel on failed recovery check renders persisted failure reason and unlocks button
   const failedAcc: Account = {
-    ...verifyAcc,
+    ...verifyCapableAcc,
     pendingRecoveryCheck: {
       requestId: 'req-fail-1',
       status: 'failed',
