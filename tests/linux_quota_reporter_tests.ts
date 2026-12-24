@@ -1016,16 +1016,73 @@ async function run() {
       assert.equal(readFileSync(join(customStateDir, 'last-live-query'), 'utf8'), '1700000000\tworker1\n');
       assert.equal(lstatSync(join(customStateDir, 'last-live-query')).mode & 0o777, 0o660);
 
+      // Reject --state-dir // and strip multiple trailing slashes
+      assert.throws(
+        () =>
+          execFileSync(
+            'bash',
+            [
+              join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
+              '--fqd-url',
+              'https://fqd.example.test',
+              '--token',
+              'tok-secret-123',
+              '--state-dir',
+              '//',
+            ],
+            {
+              env: {
+                ...process.env,
+                FQD_SETUP_TEST_MODE: '1',
+                FQD_SETUP_ETC_DIR: cfgEtcDir,
+                FQD_SETUP_BIN_DIR: cfgBinDir,
+              },
+              encoding: 'utf8',
+              stdio: 'pipe',
+            }
+          ),
+        /non-root absolute path/
+      );
+
+      execFileSync(
+        'bash',
+        [
+          join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
+          '--fqd-url',
+          'https://fqd.example.test',
+          '--token',
+          'tok-secret-123',
+          '--state-dir',
+          `${customStateDir}///`,
+          '--users',
+          'worker1,worker2',
+        ],
+        {
+          env: {
+            ...process.env,
+            FQD_SETUP_TEST_MODE: '1',
+            FQD_SETUP_ETC_DIR: cfgEtcDir,
+            FQD_SETUP_BIN_DIR: cfgBinDir,
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.equal(readFileSync(lockConfPath, 'utf8'), `FQD_AGY_STATE_DIR=${customStateDir}\n`);
+
       // loadConfig reads agy-lock.conf when FQD_AGY_STATE_DIR env is unset, and ignores FM_AGY_STATE_DIR
       const savedEnv = {
         FQD_AGY_STATE_DIR: process.env.FQD_AGY_STATE_DIR,
         FM_AGY_STATE_DIR: process.env.FM_AGY_STATE_DIR,
         FQD_AGY_SHARED_READINGS_DIR: process.env.FQD_AGY_SHARED_READINGS_DIR,
+        FQD_AGY_PACING_SEC: process.env.FQD_AGY_PACING_SEC,
+        FQD_AGY_LIVE_TIMEOUT_MS: process.env.FQD_AGY_LIVE_TIMEOUT_MS,
       };
       try {
         delete process.env.FQD_AGY_STATE_DIR;
         delete process.env.FQD_AGY_SHARED_READINGS_DIR;
         process.env.FM_AGY_STATE_DIR = '/var/lib/firstmate/agy-pool';
+        process.env.FQD_AGY_PACING_SEC = '   ';
+        process.env.FQD_AGY_LIVE_TIMEOUT_MS = '45000';
         const lockCfg = loadConfig({
           lockConfPath,
           systemEnvPath: join(cfgEtcDir, 'reporter.env'),
@@ -1034,6 +1091,41 @@ async function run() {
         assert.equal(resolveSharedReadingsDir(lockCfg), '');
         assert.equal(resolveAgyUsersConf({ agyUsersFile: '' }), '/etc/fqd/agy-users.conf');
         assert.equal(resolveAgyStateDir({ agyStateDir: '' }), '/var/lib/fqd/agy');
+        assert.equal(lockCfg.agyPacingSec, 60, 'whitespace FQD_AGY_PACING_SEC must fall back to 60');
+        assert.equal(lockCfg.agyLiveTimeoutMs, 45000);
+
+        process.env.FQD_AGY_PACING_SEC = '-5';
+        assert.equal(
+          loadConfig({ lockConfPath, systemEnvPath: join(cfgEtcDir, 'reporter.env') }).agyPacingSec,
+          60,
+          'negative FQD_AGY_PACING_SEC must fall back to 60'
+        );
+
+        // Recovery driver reads FQD_AGY_STATE_DIR from lockConfPath and uses it in runRecoveryTick
+        const drvLockConf = join(tmpHome, '.config', 'fqd', 'driver-agy-lock.conf');
+        const drvStateDir = join(tmpHome, 'driver-custom-state');
+        const drvUsersConf = join(tmpHome, 'driver-users.conf');
+        mkdirSync(drvStateDir, { recursive: true });
+        writeFileSync(drvLockConf, `FQD_AGY_STATE_DIR=${drvStateDir}\n`);
+        writeFileSync(drvUsersConf, 'worker1\n');
+        process.env.FQD_AGY_USERS_FILE = drvUsersConf;
+        const drvCfg = loadDriverConfig({
+          lockConfPath: drvLockConf,
+          systemEnvPath: join(tmpHome, '.config', 'fqd', 'no-system.env'),
+          systemCaPath: join(tmpHome, '.config', 'fqd', 'no-system.crt'),
+        });
+        assert.equal(drvCfg.agyStateDir, drvStateDir);
+        assert.equal(drvCfg.agyUsersFile, drvUsersConf);
+        await runRecoveryTick({
+          cfg: drvCfg,
+          now: 1_700_000_000_000,
+          fetchQuotaFn: async () => ({
+            accounts: [{ linuxUser: 'worker1', status: 'needs_verification', isActive: true }],
+          }),
+          probeFn: () => ({ code: 0, stderr: '' }),
+        });
+        const drvRecovery = JSON.parse(readFileSync(join(drvStateDir, 'recovery.json'), 'utf8'));
+        assert.equal(drvRecovery.worker1.lastClearedAt, 1_700_000_000_000);
       } finally {
         if (savedEnv.FQD_AGY_STATE_DIR === undefined) delete process.env.FQD_AGY_STATE_DIR;
         else process.env.FQD_AGY_STATE_DIR = savedEnv.FQD_AGY_STATE_DIR;
@@ -1041,6 +1133,11 @@ async function run() {
         else process.env.FM_AGY_STATE_DIR = savedEnv.FM_AGY_STATE_DIR;
         if (savedEnv.FQD_AGY_SHARED_READINGS_DIR === undefined) delete process.env.FQD_AGY_SHARED_READINGS_DIR;
         else process.env.FQD_AGY_SHARED_READINGS_DIR = savedEnv.FQD_AGY_SHARED_READINGS_DIR;
+        if (savedEnv.FQD_AGY_PACING_SEC === undefined) delete process.env.FQD_AGY_PACING_SEC;
+        else process.env.FQD_AGY_PACING_SEC = savedEnv.FQD_AGY_PACING_SEC;
+        if (savedEnv.FQD_AGY_LIVE_TIMEOUT_MS === undefined) delete process.env.FQD_AGY_LIVE_TIMEOUT_MS;
+        else process.env.FQD_AGY_LIVE_TIMEOUT_MS = savedEnv.FQD_AGY_LIVE_TIMEOUT_MS;
+        delete process.env.FQD_AGY_USERS_FILE;
       }
     }
 

@@ -14,7 +14,8 @@ import * as tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_POOL_CONF = '/etc/fqd/agy-users.conf';
-const DEFAULT_RECOVERY_PATH = '/var/lib/fqd/agy/recovery.json';
+const DEFAULT_AGY_STATE_DIR = '/var/lib/fqd/agy';
+const DEFAULT_RECOVERY_PATH = join(DEFAULT_AGY_STATE_DIR, 'recovery.json');
 const DEFAULT_REPORTER_PATH = '/usr/local/bin/fqd-quota-reporter.mjs';
 const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
 const SEVEN_DAYS_MS = 7 * 86400_000;
@@ -73,6 +74,23 @@ function validateBaseUrl(rawUrl, fallback = 'http://127.0.0.1:8795') {
     throw new Error('Disallowed FQD baseUrl hostname');
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+function validateAgyPath(rawPath, label, fallback) {
+  if (rawPath === undefined || rawPath === null) return fallback;
+  if (typeof rawPath !== 'string') {
+    throw Object.assign(new Error(`Invalid ${label}`), { code: 'EINVAL' });
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.includes('\0') || !isAbsolute(trimmed)) {
+    throw Object.assign(new Error(`Invalid ${label}: ${rawPath}`), { code: 'EINVAL' });
+  }
+  const resolved = resolve(trimmed);
+  if (resolved === '/') {
+    throw Object.assign(new Error(`Invalid ${label}: /`), { code: 'EINVAL' });
+  }
+  return resolved;
 }
 
 function validateHostLabel(rawLabel, fallback = hostname()) {
@@ -135,7 +153,15 @@ function loadDriverConfig({
     } catch {}
   }
 
-  for (const k of ['FQD_URL', 'FQD_HOST_LABEL', 'LINUX_HOST', 'FQD_CA_CERT', 'NODE_EXTRA_CA_CERTS']) {
+  for (const k of [
+    'FQD_URL',
+    'FQD_HOST_LABEL',
+    'LINUX_HOST',
+    'FQD_CA_CERT',
+    'NODE_EXTRA_CA_CERTS',
+    'FQD_AGY_STATE_DIR',
+    'FQD_AGY_USERS_FILE',
+  ]) {
     if (process.env[k]) cfg.set(k, process.env[k]);
   }
 
@@ -155,6 +181,8 @@ function loadDriverConfig({
     baseUrl: validateBaseUrl(rawUrl, 'http://127.0.0.1:8795'),
     hostLabel: validateHostLabel(cfg.get('FQD_HOST_LABEL') || cfg.get('LINUX_HOST') || ''),
     caCertPath: safeCaPath || '',
+    agyStateDir: validateAgyPath(cfg.get('FQD_AGY_STATE_DIR'), 'FQD_AGY_STATE_DIR', DEFAULT_AGY_STATE_DIR),
+    agyUsersFile: validateAgyPath(cfg.get('FQD_AGY_USERS_FILE'), 'FQD_AGY_USERS_FILE', DEFAULT_POOL_CONF),
   };
 }
 
@@ -287,8 +315,8 @@ function invokeRecoverProbe(user, priorStatus, reporterPath = DEFAULT_REPORTER_P
 }
 
 async function runRecoveryTick({
-  poolConfPath = DEFAULT_POOL_CONF,
-  recoveryPath = DEFAULT_RECOVERY_PATH,
+  poolConfPath,
+  recoveryPath,
   reporterPath = DEFAULT_REPORTER_PATH,
   now = Date.now(),
   fetchQuotaFn,
@@ -298,12 +326,15 @@ async function runRecoveryTick({
   logFn = console.log,
   cfg = loadDriverConfig(),
 } = {}) {
-  const users = readPoolUsers(poolConfPath);
+  const effectivePoolConfPath = poolConfPath || cfg.agyUsersFile || DEFAULT_POOL_CONF;
+  const effectiveRecoveryPath =
+    recoveryPath || join(cfg.agyStateDir || DEFAULT_AGY_STATE_DIR, 'recovery.json');
+  const users = readPoolUsers(effectivePoolConfPath);
   if (users.length === 0) return { probedUser: null, code: null };
 
   const quotaView = fetchQuotaFn ? await fetchQuotaFn(cfg) : await fetchQuotaSnapshot(cfg);
   const accounts = Array.isArray(quotaView?.accounts) ? quotaView.accounts : [];
-  const stateMap = new Map(Object.entries(loadRecoveryState(recoveryPath)));
+  const stateMap = new Map(Object.entries(loadRecoveryState(effectiveRecoveryPath)));
   const eligible = [];
 
   for (const user of users) {
@@ -372,7 +403,7 @@ async function runRecoveryTick({
   }
 
   if (eligible.length === 0) {
-    saveRecoveryState(recoveryPath, Object.fromEntries(stateMap));
+    saveRecoveryState(effectiveRecoveryPath, Object.fromEntries(stateMap));
     return { probedUser: null, code: null };
   }
 
@@ -396,7 +427,7 @@ async function runRecoveryTick({
     logFn(`recovery probe unexpected exit ${code} for ${chosen.user}: ${stderr || ''}`.trim());
   }
 
-  saveRecoveryState(recoveryPath, Object.fromEntries(stateMap));
+  saveRecoveryState(effectiveRecoveryPath, Object.fromEntries(stateMap));
   return { probedUser: chosen.user, code };
 }
 

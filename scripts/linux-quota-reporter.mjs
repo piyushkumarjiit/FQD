@@ -98,15 +98,19 @@ function resolveAgyUsersConf(cfg = loadConfig()) {
   return DEFAULT_AGY_USERS_CONF;
 }
 
-const AGY_LIVE_TIMEOUT_MS =
-  Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) > 0 ? Number(process.env.FQD_AGY_LIVE_TIMEOUT_MS) : 30_000;
-const AGY_PACING_SEC = Number.isFinite(Number(process.env.FQD_AGY_PACING_SEC))
-  ? Number(process.env.FQD_AGY_PACING_SEC)
-  : 60;
-const AGY_LOCK_WAIT_SEC =
-  Number.isFinite(Number(process.env.FQD_AGY_LOCK_WAIT_SEC)) && Number(process.env.FQD_AGY_LOCK_WAIT_SEC) > 0
-    ? Number(process.env.FQD_AGY_LOCK_WAIT_SEC)
-    : 75;
+function parseNumericConfig(raw, fallback, { allowZero = true } = {}) {
+  if (raw === undefined || raw === null) return fallback;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return fallback;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return fallback;
+  if (allowZero ? num < 0 : num <= 0) return fallback;
+  return num;
+}
+
+const AGY_LIVE_TIMEOUT_MS = parseNumericConfig(process.env.FQD_AGY_LIVE_TIMEOUT_MS, 30_000, { allowZero: false });
+const AGY_PACING_SEC = parseNumericConfig(process.env.FQD_AGY_PACING_SEC, 60, { allowZero: true });
+const AGY_LOCK_WAIT_SEC = parseNumericConfig(process.env.FQD_AGY_LOCK_WAIT_SEC, 75, { allowZero: false });
 const AGY_MODELS_TTL_MS = 24 * 3600 * 1000;
 
 const MODEL_PRICING_PER_1M = [
@@ -246,11 +250,9 @@ function loadConfig({
   const agyStateDir = (cfg.FQD_AGY_STATE_DIR || '').trim();
   const agyUsersFile = (cfg.FQD_AGY_USERS_FILE || '').trim();
   const sharedReadingsDir = (cfg.FQD_AGY_SHARED_READINGS_DIR || '').trim();
-  const rawPacing = Number(cfg.FQD_AGY_PACING_SEC);
-  const agyPacingSec = cfg.FQD_AGY_PACING_SEC !== undefined && Number.isFinite(rawPacing) ? rawPacing : AGY_PACING_SEC;
-  const rawWait = Number(cfg.FQD_AGY_LOCK_WAIT_SEC);
-  const agyLockWaitSec =
-    cfg.FQD_AGY_LOCK_WAIT_SEC !== undefined && Number.isFinite(rawWait) && rawWait > 0 ? rawWait : AGY_LOCK_WAIT_SEC;
+  const agyPacingSec = parseNumericConfig(cfg.FQD_AGY_PACING_SEC, AGY_PACING_SEC, { allowZero: true });
+  const agyLockWaitSec = parseNumericConfig(cfg.FQD_AGY_LOCK_WAIT_SEC, AGY_LOCK_WAIT_SEC, { allowZero: false });
+  const agyLiveTimeoutMs = parseNumericConfig(cfg.FQD_AGY_LIVE_TIMEOUT_MS, AGY_LIVE_TIMEOUT_MS, { allowZero: false });
   return {
     baseUrl,
     token,
@@ -261,6 +263,7 @@ function loadConfig({
     sharedReadingsDir,
     agyPacingSec,
     agyLockWaitSec,
+    agyLiveTimeoutMs,
   };
 }
 
@@ -1467,7 +1470,7 @@ function execAgyCli(args, opts = {}) {
   }
   const agyBin = opts.agyBin || AGY_BIN;
   const homeDir = opts.homeDir || HOME;
-  const timeoutMs = opts.timeoutMs || AGY_LIVE_TIMEOUT_MS;
+  const timeoutMs = opts.timeoutMs || loadConfig().agyLiveTimeoutMs || AGY_LIVE_TIMEOUT_MS;
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       agyBin,

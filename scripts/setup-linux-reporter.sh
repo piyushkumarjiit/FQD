@@ -63,11 +63,13 @@ if [[ -z "$FQD_URL" || -z "$TOKEN" ]]; then
   exit 1
 fi
 
+while [[ "$AGY_STATE_DIR" == */ && "$AGY_STATE_DIR" != "/" ]]; do
+  AGY_STATE_DIR="${AGY_STATE_DIR%/}"
+done
 if [[ "$AGY_STATE_DIR" != /* || "$AGY_STATE_DIR" == "/" ]]; then
   echo "Error: --state-dir must be a non-root absolute path." >&2
   exit 1
 fi
-AGY_STATE_DIR="${AGY_STATE_DIR%/}"
 
 if [[ "$TEST_MODE" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
   echo "Error: please run as root (e.g. sudo bash $0 ...)." >&2
@@ -129,11 +131,11 @@ if [[ -L "$AGY_STATE_DIR" ]]; then
   echo "Error: $AGY_STATE_DIR must not be a symlink." >&2
   exit 1
 fi
-install -d -m 2770 "$AGY_STATE_DIR"
-chmod 2770 "$AGY_STATE_DIR"
+install -d -m 0700 "$AGY_STATE_DIR"
 if [[ "$TEST_MODE" != "1" ]]; then
   chown "root:$GROUP_NAME" "$AGY_STATE_DIR"
 fi
+chmod 2770 "$AGY_STATE_DIR"
 
 for lock_name in live-query.lock last-live-query; do
   lock_path="${AGY_STATE_DIR}/${lock_name}"
@@ -146,12 +148,12 @@ for lock_name in live-query.lock last-live-query; do
     exit 1
   fi
   if [[ ! -e "$lock_path" ]]; then
-    : > "$lock_path"
+    install -m 0600 /dev/null "$lock_path"
   fi
-  chmod 0660 "$lock_path"
   if [[ "$TEST_MODE" != "1" ]]; then
     chown "root:$GROUP_NAME" "$lock_path"
   fi
+  chmod 0660 "$lock_path"
 done
 
 # Non-secret, world-readable lock config so other tools can locate live-query.lock
