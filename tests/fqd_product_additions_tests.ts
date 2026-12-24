@@ -211,6 +211,153 @@ async function runServerTests() {
     assert.equal(clearedAcc.lastStatus, 'ok');
     assert.equal(clearedAcc.pendingRecoveryCheck?.status, 'cleared');
 
+    // 11. review-1: recoveryProbe: true with non-ok, non-block status ('error') preserves sticky lock & marks failed
+    await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'piyushk',
+        linuxHost: 'devbox-01',
+        provider: 'antigravity',
+        email: 'piyushk@example.com',
+        status: 'needs_verification',
+        errorMessage: 'Locked again',
+        buckets: [],
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 1_600));
+    const checkErr = await fetch(`${base}/api/accounts/${encodeURIComponent(lockedId)}/check-once`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(checkErr.status, 200);
+    const errProbePost = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'piyushk',
+        linuxHost: 'devbox-01',
+        provider: 'antigravity',
+        email: 'piyushk@example.com',
+        status: 'error',
+        errorMessage: 'Transient network error',
+        recoveryProbe: true,
+        buckets: [],
+      }),
+    });
+    assert.equal(errProbePost.status, 200);
+    const stateErrProbe = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    const errProbeAcc = stateErrProbe.accounts.find((a: any) => a.id === lockedId);
+    assert.equal(errProbeAcc.lastStatus, 'needs_verification');
+    assert.equal(errProbeAcc.pendingRecoveryCheck?.status, 'failed');
+
+    // 12. review-1: Direct check-once on unlinked CPA account fails instead of clearing lock
+    store.upsertAccount({
+      id: 'cpa-unlinked-1',
+      name: 'cpa-unlinked',
+      providerType: 'antigravity',
+      plan: 'Pro',
+      email: 'cpa-unlinked@example.com',
+      orderIndex: 99,
+      isActive: true,
+      lastStatus: 'quarantined',
+      createdAt: new Date().toISOString(),
+    });
+    store.setCredentials('cpa-unlinked-1', { authType: 'cpa', quarantined: true });
+    store.upsertCpaLink({
+      accountId: 'cpa-unlinked-1',
+      cpaFileId: 'cpa-file-1',
+      cpaProvider: 'antigravity',
+      state: 'unlinked',
+      lastSyncedAt: new Date().toISOString(),
+    });
+    const cpaCheckRes = await fetch(`${base}/api/accounts/cpa-unlinked-1/check-once`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(cpaCheckRes.status, 200);
+    const cpaCheckBody = (await cpaCheckRes.json()) as any;
+    assert.equal(cpaCheckBody.request.status, 'failed');
+    assert.equal(store.getCredentials('cpa-unlinked-1')?.quarantined, true);
+
+    // 13. review-2: GET /api/local/check-requests filters stale pending requests & non-probe logout clears pending request
+    await new Promise((r) => setTimeout(r, 1_600));
+    const checkBeforeLogout = await fetch(`${base}/api/accounts/${encodeURIComponent(lockedId)}/check-once`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(checkBeforeLogout.status, 200);
+    // Non-probe not_configured (logout) clears the pending recovery check request
+    const logoutPost = await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'piyushk',
+        linuxHost: 'devbox-01',
+        provider: 'antigravity',
+        status: 'not_configured',
+        buckets: [],
+      }),
+    });
+    assert.equal(logoutPost.status, 200);
+    const reqsAfterLogout = (await (
+      await fetch(`${base}/api/local/check-requests?linuxHost=devbox-01`, { headers: nodeHeaders })
+    ).json()) as any;
+    assert.equal(reqsAfterLogout.requests.length, 0);
+
+    // Stale pending request (> 10 minutes old) is excluded from GET /api/local/check-requests
+    await fetch(`${base}/api/local/quota`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'piyushk',
+        linuxHost: 'devbox-01',
+        provider: 'antigravity',
+        email: 'piyushk@example.com',
+        status: 'needs_verification',
+        buckets: [],
+      }),
+    });
+    store.upsertRecoveryCheckRequest({
+      accountId: lockedId,
+      requestId: 'stale-req-1',
+      status: 'pending',
+      requestedAt: Date.now() - 11 * 60_000,
+      completedAt: null,
+      outcome: null,
+      priorStatus: 'needs_verification',
+    });
+    const staleList = (await (
+      await fetch(`${base}/api/local/check-requests?linuxHost=devbox-01`, { headers: nodeHeaders })
+    ).json()) as any;
+    assert.equal(staleList.requests.length, 0);
+
+    // 14. review-3: sessionActive: false clears activeSession even when usage events were pushed within 5 minutes
+    const exitUsageRes = await fetch(`${base}/api/local/usage`, {
+      method: 'POST',
+      headers: nodeHeaders,
+      body: JSON.stringify({
+        linuxUser: 'soniya',
+        linuxHost: 'devbox-01',
+        provider: 'antigravity',
+        email: 'soniya@example.com',
+        sessionActive: false,
+        events: [
+          {
+            requestId: 'exit-turn-1',
+            model: 'gemini-2.5-pro',
+            inputTokens: 100,
+            outputTokens: 50,
+            ts: Date.now() - 1_000,
+          },
+        ],
+      }),
+    });
+    assert.equal(exitUsageRes.status, 200);
+    const stateAfterExit = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
+    const soniyaAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
+    assert.equal(soniyaAfterExit.activeSession, null);
+
     console.log('  ✓ [PASS] Server check-once, cooldown (429), single-flight (409), host queue, and activeSession');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -394,11 +394,17 @@ export class Tracker {
     if (creds.authType === 'cpa') {
       const link = this.store.getCpaLink(accountId);
       if (link && link.state === 'unlinked') {
+        if (recoveryProbe) {
+          throw new Error('Cannot probe unlinked CPA account.');
+        }
         return;
       }
       if (creds.cpaStatus === 'disabled') {
         const owner = holdOwner(this.store, accountId);
         if (owner !== 'fqd') {
+          if (recoveryProbe) {
+            throw new Error('Cannot probe disabled CPA account without an FQD hold.');
+          }
           return;
         }
       }
@@ -451,6 +457,16 @@ export class Tracker {
     }
 
     const BLOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
+    const wasLocked =
+      BLOCK_STATUSES.has(account.lastStatus) ||
+      Boolean(account.latestSnapshot?.status && BLOCK_STATUSES.has(account.latestSnapshot.status)) ||
+      Boolean(creds.quarantined);
+    if (recoveryProbe && result.snapshot.status !== 'ok' && !BLOCK_STATUSES.has(result.snapshot.status)) {
+      if (wasLocked) {
+        throw new Error(result.snapshot.errorMessage || `Recovery probe failed (${result.snapshot.status})`);
+      }
+    }
+
     const snapshot = mergeWithPrevious(result.snapshot, account.latestSnapshot);
     const previousStatus = account.lastStatus;
     const nowIso = new Date().toISOString();
@@ -526,7 +542,7 @@ export class Tracker {
       !emailChanged &&
       Boolean(existing?.lastStatus && BLOCK_STATUSES.has(existing.lastStatus)) &&
       !BLOCK_STATUSES.has(snapshot.status) &&
-      input.recoveryProbe !== true;
+      (input.recoveryProbe !== true || snapshot.status !== 'ok');
 
     let mergedSnapshot: UsageSnapshot;
     let previousStatus: string;
@@ -614,20 +630,13 @@ export class Tracker {
         );
       } else if (existing?.lastStatus && BLOCK_STATUSES.has(existing.lastStatus)) {
         this.store.clearOpenIncidents(accountId, mergedSnapshot.status, serverNowIso);
-      }
-      if (input.recoveryProbe === true) {
-        if (BLOCK_STATUSES.has(mergedSnapshot.status)) {
+        if (input.recoveryProbe !== true) {
           this.store.markRecoveryCheckCompleted(
             accountId,
-            'still_locked',
-            mergedSnapshot.errorMessage || `Still ${mergedSnapshot.status}`,
-            Date.now()
-          );
-        } else {
-          this.store.markRecoveryCheckCompleted(
-            accountId,
-            'cleared',
-            'Host probe succeeded; lock cleared.',
+            'failed',
+            isLoggedOut
+              ? 'Account logged out before recovery check completed.'
+              : 'Account status changed before recovery check completed.',
             Date.now()
           );
         }
@@ -637,6 +646,31 @@ export class Tracker {
       }
       if (account.isActive) {
         await this.checkAlerts(account, mergedSnapshot, previousStatus);
+      }
+    }
+
+    if (input.recoveryProbe === true) {
+      if (!stickyBlocked && BLOCK_STATUSES.has(mergedSnapshot.status)) {
+        this.store.markRecoveryCheckCompleted(
+          accountId,
+          'still_locked',
+          mergedSnapshot.errorMessage || `Still ${mergedSnapshot.status}`,
+          Date.now()
+        );
+      } else if (!stickyBlocked && !isLoggedOut && !emailChanged && mergedSnapshot.status === 'ok') {
+        this.store.markRecoveryCheckCompleted(
+          accountId,
+          'cleared',
+          'Host probe succeeded; lock cleared.',
+          Date.now()
+        );
+      } else {
+        this.store.markRecoveryCheckCompleted(
+          accountId,
+          'failed',
+          snapshot.errorMessage || `Host probe failed (${snapshot.status}).`,
+          Date.now()
+        );
       }
     }
 

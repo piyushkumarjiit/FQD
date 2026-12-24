@@ -111,6 +111,7 @@ const LOCAL_SESSION_HEARTBEAT_TTL_MS = 15 * 60_000;
 interface LocalSessionState {
   startedAt: string;
   expiresAt: number;
+  endedAt?: number;
   host?: string;
   label?: string;
 }
@@ -434,10 +435,18 @@ async function handleApi(
     if (!ok) return;
     const hostFilter = (url.searchParams.get('linuxHost') || '').trim();
     const pending = store.listRecoveryCheckRequests('pending');
+    const nowMs = Date.now();
+    const LOCK_STATUSES = new Set(['needs_verification', 'quarantined', 'reauth_required']);
     const items = [];
     for (const r of pending) {
+      if (nowMs - r.requestedAt >= PENDING_CHECK_STALE_MS) continue;
       const acc = store.getAccount(r.accountId);
       if (!acc || !acc.readOnly) continue;
+      const snapStatus = acc.latestSnapshot?.status;
+      const isLocked =
+        LOCK_STATUSES.has(acc.lastStatus) ||
+        (snapStatus != null && LOCK_STATUSES.has(snapStatus));
+      if (!isLocked) continue;
       if (hostFilter && acc.linuxHost !== hostFilter) continue;
       items.push({
         requestId: r.requestId,
@@ -603,19 +612,25 @@ async function handleApi(
             ? body.sessionLabel.trim().slice(0, 120)
             : prev?.label;
         sessions.set(accId, {
-          startedAt: prev && prev.expiresAt > nowMs ? prev.startedAt : new Date(nowMs).toISOString(),
+          startedAt: prev && !prev.endedAt && prev.expiresAt > nowMs ? prev.startedAt : new Date(nowMs).toISOString(),
           expiresAt: nowMs + LOCAL_SESSION_HEARTBEAT_TTL_MS,
           host,
           label,
         });
       } else if (body.sessionActive === false) {
-        sessions.delete(accId);
+        const nowMs = Date.now();
+        sessions.set(accId, {
+          startedAt: new Date(nowMs).toISOString(),
+          expiresAt: nowMs + ACTIVE_SESSION_WINDOW_MS,
+          endedAt: nowMs,
+          host,
+        });
       }
     };
 
     if (path === '/api/local/usage') {
-      updateLocalSession(accountId, linuxHost);
       const inserted = ingestUsageEvents(body.events ?? body.usageEvents);
+      updateLocalSession(accountId, linuxHost);
       const stateInfo = summarizeLocalState(existingAcc);
       return send(res, 200, { ok: true, accountId, inserted, ...stateInfo });
     }
@@ -762,8 +777,8 @@ async function handleApi(
         email,
       },
     });
-    updateLocalSession(account.id, linuxHost);
     const insertedUsage = ingestUsageEvents(body.usageEvents);
+    updateLocalSession(account.id, linuxHost);
     quotaCache?.invalidateImmediate();
     const stateInfo = summarizeLocalState(account);
     return send(res, 200, {
@@ -1104,7 +1119,7 @@ async function handleApi(
 
         let activeSession = null;
         const explicitLocal = localSessions.get(a.id);
-        if (explicitLocal && explicitLocal.expiresAt > nowMs) {
+        if (explicitLocal && !explicitLocal.endedAt && explicitLocal.expiresAt > nowMs) {
           activeSession = {
             startedAt: explicitLocal.startedAt,
             host: explicitLocal.host ?? a.linuxHost,
@@ -1112,7 +1127,8 @@ async function handleApi(
           };
         } else if (a.readOnly) {
           const loc = recentLocal.get(a.id);
-          if (loc && loc.count > 0) {
+          const endedAt = explicitLocal?.endedAt ?? 0;
+          if (loc && loc.count > 0 && loc.lastTs > endedAt) {
             activeSession = {
               startedAt: new Date(loc.firstTs).toISOString(),
               host: a.linuxHost,
@@ -2528,15 +2544,20 @@ async function handleApi(
 
       quotaCache?.invalidateImmediate();
       const updatedAcc = store.getAccount(id);
+      const updatedCreds = store.getCredentials(id);
       const stillBlocked = Boolean(
         updatedAcc &&
           (LOCK_STATUSES.has(updatedAcc.lastStatus) ||
-            (updatedAcc.latestSnapshot?.status && LOCK_STATUSES.has(updatedAcc.latestSnapshot.status)))
+            (updatedAcc.latestSnapshot?.status && LOCK_STATUSES.has(updatedAcc.latestSnapshot.status)) ||
+            updatedCreds?.quarantined)
       );
-      const finalStatus = stillBlocked ? 'still_locked' : 'cleared';
+      const probeOk = updatedAcc?.lastStatus === 'ok' && !stillBlocked;
+      const finalStatus = stillBlocked ? 'still_locked' : probeOk ? 'cleared' : 'failed';
       const outcome = stillBlocked
         ? updatedAcc?.latestSnapshot?.errorMessage || updatedAcc?.lastError || 'Account is still locked.'
-        : 'Fresh check succeeded; lock cleared.';
+        : probeOk
+          ? 'Fresh check succeeded; lock cleared.'
+          : updatedAcc?.latestSnapshot?.errorMessage || updatedAcc?.lastError || 'Recovery check did not succeed.';
       const completedAt = Date.now();
       store.markRecoveryCheckCompleted(id, finalStatus, outcome, completedAt);
       return send(res, 200, {
