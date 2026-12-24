@@ -224,6 +224,20 @@ export const api = {
     }>('/api/state'),
   refreshAll: () => call('/api/refresh', { method: 'POST' }),
   refresh: (id: string) => call<{ account: Account; skipped?: boolean; reason?: string }>(`/api/accounts/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
+  checkOnce: (id: string) =>
+    call<{
+      ok: true;
+      mode: 'queued' | 'direct';
+      account?: Account;
+      request: {
+        requestId: string;
+        status: 'pending' | 'running' | 'cleared' | 'still_locked' | 'failed';
+        requestedAt: string;
+        completedAt?: string | null;
+        outcome?: string | null;
+        cooldownUntil?: string | null;
+      };
+    }>(`/api/accounts/${encodeURIComponent(id)}/check-once`, { method: 'POST' }),
   rename: (id: string, name: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ name }) }),
   setActive: (id: string, isActive: boolean) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: json({ isActive }) }),
   remove: (id: string) => call(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
