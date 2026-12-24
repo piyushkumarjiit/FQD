@@ -2492,8 +2492,10 @@ async function runCheckOnceListener({
         }
       };
       const req = mod.request(
-        streamUrl,
         {
+          hostname: streamUrl.hostname,
+          port: streamUrl.port || (isHttps ? 443 : 80),
+          path: streamUrl.pathname + streamUrl.search,
           method: 'GET',
           headers: {
             Authorization: `Bearer ${cfg.token}`,
