@@ -1462,12 +1462,30 @@ async function run() {
         const bare401 = await runCase('HTTP 401 Unauthorized');
         assert.equal(bare401.status, 'error', 'bare 401 should push error');
         assert.equal(bare401.credMtimeMs, undefined);
+        const stateAfter401 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfter401.quarantinedIdKey, '', 'bare 401 downgrade must clear quarantinedIdKey');
+        assert.equal(stateAfter401.haltedCredMtimeMs, 0, 'bare 401 downgrade must clear haltedCredMtimeMs');
+        assert.ok(stateAfter401.backoffUntil > Date.now(), 'bare 401 downgrade must set transient backoffUntil');
 
         const bareUnauth = await runCase('rpc error: code = Unauthenticated desc = UNAUTHENTICATED');
         assert.equal(bareUnauth.status, 'error', 'bare UNAUTHENTICATED should push error');
 
         const bare403 = await runCase('HTTP 403 Forbidden');
         assert.equal(bare403.status, 'error', 'bare 403 should push error');
+        const stateAfter403 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfter403.quarantinedIdKey, '', 'bare 403 downgrade must clear quarantinedIdKey');
+        assert.equal(stateAfter403.haltedCredMtimeMs, 0, 'bare 403 downgrade must clear haltedCredMtimeMs');
+        assert.ok(stateAfter403.backoffUntil > Date.now(), 'bare 403 downgrade must set transient backoffUntil');
+
+        // Subsequent healthy run after bare 403 must not be locally halted
+        const beforeRecover = pushedQuotas.length;
+        await runProvider('antigravity', {
+          force: true,
+          withLock: async (_u: string, fn: any) => fn(),
+          execAgy: async () => ({ stdout: tsvFull, stderr: '' }),
+        });
+        assert.equal(pushedQuotas.length, beforeRecover + 1, 'healthy run after bare 403 must not be locally halted');
+        assert.equal(pushedQuotas[pushedQuotas.length - 1].status, 'ok');
 
         const barePermDenied = await runCase('rpc error: code = PermissionDenied desc = PERMISSION_DENIED');
         assert.equal(barePermDenied.status, 'error', 'bare PERMISSION_DENIED should push error');
@@ -1480,6 +1498,15 @@ async function run() {
 
         const explicitTos = await runCase('403 TOS_VIOLATION');
         assert.equal(explicitTos.status, 'quarantined', 'explicit TOS_VIOLATION should still push quarantined');
+
+        const longPrefix = 'x'.repeat(320) + ' ';
+        const longTos = await runCase(`${longPrefix}403 TOS_VIOLATION`);
+        assert.equal(longTos.status, 'quarantined', 'strong TOS_VIOLATION after >300-char preamble must push quarantined');
+        assert.equal(longTos.errorMessage.length, 300, 'errorMessage pushed to FQD must remain 300-char truncated');
+
+        const longReauth = await runCase(`${longPrefix}401 invalid_grant`);
+        assert.equal(longReauth.status, 'reauth_required', 'strong invalid_grant after >300-char preamble must push reauth_required');
+        assert.equal(longReauth.errorMessage.length, 300, 'errorMessage pushed to FQD must remain 300-char truncated');
       } finally {
         if (prevUrl === undefined) delete process.env.FQD_URL;
         else process.env.FQD_URL = prevUrl;

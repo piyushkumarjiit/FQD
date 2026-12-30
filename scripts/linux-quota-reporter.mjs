@@ -1612,6 +1612,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      rawErrorText: msg,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -1635,6 +1636,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: rawUsage.trim().slice(0, 300),
+      rawErrorText: rawUsage,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -1660,6 +1662,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      rawErrorText: msg,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -2075,8 +2078,19 @@ async function runProvider(provider, opts) {
 
     const pushStatus =
       provider === 'antigravity'
-        ? resolveAgyPushStatus(extracted.status, extracted.errorMessage)
+        ? resolveAgyPushStatus(extracted.status, extracted.rawErrorText ?? extracted.errorMessage)
         : extracted.status || 'ok';
+
+    if (
+      provider === 'antigravity' &&
+      pushStatus === 'error' &&
+      (extracted.status === 'quarantined' || extracted.status === 'reauth_required')
+    ) {
+      state.quarantinedIdKey = '';
+      state.haltedCredMtimeMs = 0;
+      const errs = Math.max(1, state.consecutiveErrors || 1);
+      state.backoffUntil = Date.now() + Math.min(3600 * 1000, 300_000 * 2 ** Math.min(3, errs - 1));
+    }
 
     state.lastStatus = pushStatus;
     if (pushStatus === 'quarantined' || pushStatus === 'rate_limited' || pushStatus === 'reauth_required') {
