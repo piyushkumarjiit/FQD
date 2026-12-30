@@ -1477,7 +1477,9 @@ async function run() {
         assert.equal(stateAfter403.haltedCredMtimeMs, 0, 'bare 403 downgrade must clear haltedCredMtimeMs');
         assert.ok(stateAfter403.backoffUntil > Date.now(), 'bare 403 downgrade must set transient backoffUntil');
 
-        // Subsequent healthy run after bare 403 must not be locally halted
+        // Subsequent healthy run after bare 403 (once transient backoff expires) must not be locally halted
+        stateAfter403.backoffUntil = 0;
+        writeFileSync(stateFile, JSON.stringify(stateAfter403));
         const beforeRecover = pushedQuotas.length;
         await runProvider('antigravity', {
           force: true,
@@ -1486,6 +1488,23 @@ async function run() {
         });
         assert.equal(pushedQuotas.length, beforeRecover + 1, 'healthy run after bare 403 must not be locally halted');
         assert.equal(pushedQuotas[pushedQuotas.length - 1].status, 'ok');
+
+        // SessionStart recovery probe hitting bare 403 must not persist new halt state
+        writeFileSync(
+          stateFile,
+          JSON.stringify({ lastFqdStatus: 'needs_verification', quarantinedIdKey: '', haltedCredMtimeMs: 0 })
+        );
+        await runProvider('antigravity', {
+          event: 'SessionStart',
+          withLock: async (_u: string, fn: any) => fn(),
+          execAgy: async () => {
+            throw new Error('HTTP 403 Forbidden');
+          },
+        });
+        const stateAfterRecovery403 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfterRecovery403.quarantinedIdKey, '', 'SessionStart bare 403 must not persist quarantinedIdKey');
+        assert.equal(stateAfterRecovery403.haltedCredMtimeMs, 0, 'SessionStart bare 403 must not persist haltedCredMtimeMs');
+        assert.ok(stateAfterRecovery403.backoffUntil > Date.now(), 'SessionStart bare 403 must set transient backoffUntil');
 
         const barePermDenied = await runCase('rpc error: code = PermissionDenied desc = PERMISSION_DENIED');
         assert.equal(barePermDenied.status, 'error', 'bare PERMISSION_DENIED should push error');

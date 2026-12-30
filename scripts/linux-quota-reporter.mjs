@@ -2054,21 +2054,18 @@ async function runProvider(provider, opts) {
 
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     let extracted = null;
+    let prevQuarantinedIdKey = '';
+    let prevHaltedCredMtimeMs = 0;
     if (provider === 'claude') extracted = await extractClaude(idInfo, state, signal);
     else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force, !isManualMode);
     else if (provider === 'gemini') extracted = await extractCloudCode(provider, idInfo, state, signal);
     else if (provider === 'antigravity') {
+      prevQuarantinedIdKey = state.quarantinedIdKey || '';
+      prevHaltedCredMtimeMs = state.haltedCredMtimeMs || 0;
       extracted = await extractAntigravityCli(idInfo, state, linuxUser, debounceSec, {
         ...opts,
         ...(isSessionStartRecovery ? { skipPoolCache: true } : {}),
       });
-      if (isSessionStartRecovery) {
-        if (!extracted || extracted.status !== 'ok' || !Array.isArray(extracted.buckets) || extracted.buckets.length === 0) {
-          saveState(provider, state);
-          return;
-        }
-        extracted.recoveryProbe = true;
-      }
     }
 
     if (!extracted) {
@@ -2086,10 +2083,18 @@ async function runProvider(provider, opts) {
       pushStatus === 'error' &&
       (extracted.status === 'quarantined' || extracted.status === 'reauth_required')
     ) {
-      state.quarantinedIdKey = '';
-      state.haltedCredMtimeMs = 0;
+      state.quarantinedIdKey = prevQuarantinedIdKey;
+      state.haltedCredMtimeMs = prevHaltedCredMtimeMs;
       const errs = Math.max(1, state.consecutiveErrors || 1);
       state.backoffUntil = Date.now() + Math.min(3600 * 1000, 300_000 * 2 ** Math.min(3, errs - 1));
+    }
+
+    if (isSessionStartRecovery) {
+      if (extracted.status !== 'ok' || !Array.isArray(extracted.buckets) || extracted.buckets.length === 0) {
+        saveState(provider, state);
+        return;
+      }
+      extracted.recoveryProbe = true;
     }
 
     state.lastStatus = pushStatus;
