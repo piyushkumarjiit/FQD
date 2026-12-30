@@ -52,6 +52,7 @@ async function run() {
     resolveAgyUsersConf,
     resolveSharedReadingsDir,
     runCheckOnceListener,
+    runProvider,
     runRecoverBlocked,
     runReportError,
     withAgyLiveLock,
@@ -1408,6 +1409,179 @@ async function run() {
       assert.ok(listenerUnit.includes('Type=simple'));
       assert.ok(listenerUnit.includes('--listen-check-requests'));
       assert.ok(!existsSync(join(systemdDir, 'fqd-check-once.timer')));
+    }
+
+    // 19. Weak-evidence bare 401/403 from agy /usage pushes 'error', while strong evidence pushes lock status
+    {
+      const agyCredFile = join(tmpHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      mkdirSync(join(tmpHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      writeFileSync(
+        agyCredFile,
+        JSON.stringify({ token: { access_token: 'tok', refresh_token: 'ref' }, id_token_email: 'worker1@example.com' })
+      );
+      const stateFile = join(tmpHome, '.cache', 'fqd-state-antigravity.json');
+      const pushedQuotas: any[] = [];
+      const pushServer = createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => {
+          body += c;
+        });
+        req.on('end', () => {
+          if (req.url === '/api/local/quota') {
+            pushedQuotas.push(JSON.parse(body));
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: JSON.parse(body).status }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        });
+      });
+      await new Promise<void>((r) => pushServer.listen(0, '127.0.0.1', () => r()));
+      const prevUrl = process.env.FQD_URL;
+      const prevTok = process.env.LOCAL_INGEST_TOKEN;
+      try {
+        const port = (pushServer.address() as AddressInfo).port;
+        process.env.FQD_URL = `http://127.0.0.1:${port}`;
+        process.env.LOCAL_INGEST_TOKEN = 'test-token';
+
+        const runCase = async (errMsg: string) => {
+          rmSync(stateFile, { force: true });
+          const before = pushedQuotas.length;
+          await runProvider('antigravity', {
+            force: true,
+            withLock: async (_u: string, fn: any) => fn(),
+            execAgy: async () => {
+              throw new Error(errMsg);
+            },
+          });
+          assert.equal(pushedQuotas.length, before + 1, `expected quota push for: ${errMsg}`);
+          return pushedQuotas[pushedQuotas.length - 1];
+        };
+
+        const bare401 = await runCase('HTTP 401 Unauthorized');
+        assert.equal(bare401.status, 'error', 'bare 401 should push error');
+        assert.equal(bare401.credMtimeMs, undefined);
+        const stateAfter401 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfter401.quarantinedIdKey, '', 'bare 401 downgrade must clear quarantinedIdKey');
+        assert.equal(stateAfter401.haltedCredMtimeMs, 0, 'bare 401 downgrade must clear haltedCredMtimeMs');
+        assert.ok(stateAfter401.backoffUntil > Date.now(), 'bare 401 downgrade must set transient backoffUntil');
+
+        const bareUnauth = await runCase('rpc error: code = Unauthenticated desc = UNAUTHENTICATED');
+        assert.equal(bareUnauth.status, 'error', 'bare UNAUTHENTICATED should push error');
+
+        const bare403 = await runCase('HTTP 403 Forbidden');
+        assert.equal(bare403.status, 'error', 'bare 403 should push error');
+        const stateAfter403 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfter403.quarantinedIdKey, '', 'bare 403 downgrade must clear quarantinedIdKey');
+        assert.equal(stateAfter403.haltedCredMtimeMs, 0, 'bare 403 downgrade must clear haltedCredMtimeMs');
+        assert.ok(stateAfter403.backoffUntil > Date.now(), 'bare 403 downgrade must set transient backoffUntil');
+
+        // Subsequent healthy run after bare 403 (once transient backoff expires) must not be locally halted
+        stateAfter403.backoffUntil = 0;
+        writeFileSync(stateFile, JSON.stringify(stateAfter403));
+        const beforeRecover = pushedQuotas.length;
+        await runProvider('antigravity', {
+          force: true,
+          withLock: async (_u: string, fn: any) => fn(),
+          execAgy: async () => ({ stdout: tsvFull, stderr: '' }),
+        });
+        assert.equal(pushedQuotas.length, beforeRecover + 1, 'healthy run after bare 403 must not be locally halted');
+        assert.equal(pushedQuotas[pushedQuotas.length - 1].status, 'ok');
+
+        // SessionStart recovery probe hitting bare 403 must not persist new halt state
+        writeFileSync(
+          stateFile,
+          JSON.stringify({ lastFqdStatus: 'needs_verification', quarantinedIdKey: '', haltedCredMtimeMs: 0 })
+        );
+        await runProvider('antigravity', {
+          event: 'SessionStart',
+          withLock: async (_u: string, fn: any) => fn(),
+          execAgy: async () => {
+            throw new Error('HTTP 403 Forbidden');
+          },
+        });
+        const stateAfterRecovery403 = JSON.parse(readFileSync(stateFile, 'utf8'));
+        assert.equal(stateAfterRecovery403.quarantinedIdKey, '', 'SessionStart bare 403 must not persist quarantinedIdKey');
+        assert.equal(stateAfterRecovery403.haltedCredMtimeMs, 0, 'SessionStart bare 403 must not persist haltedCredMtimeMs');
+        assert.ok(stateAfterRecovery403.backoffUntil > Date.now(), 'SessionStart bare 403 must set transient backoffUntil');
+
+        const barePermDenied = await runCase('rpc error: code = PermissionDenied desc = PERMISSION_DENIED');
+        assert.equal(barePermDenied.status, 'error', 'bare PERMISSION_DENIED should push error');
+
+        const explicitVerify = await runCase('Error: VALIDATION_REQUIRED Please verify your account to continue');
+        assert.equal(explicitVerify.status, 'needs_verification', 'explicit verification message should still push needs_verification');
+
+        const explicitReauth = await runCase('401 invalid_grant');
+        assert.equal(explicitReauth.status, 'reauth_required', 'explicit invalid_grant should still push reauth_required');
+
+        const explicitTos = await runCase('403 TOS_VIOLATION');
+        assert.equal(explicitTos.status, 'quarantined', 'explicit TOS_VIOLATION should still push quarantined');
+
+        const longPrefix = 'x'.repeat(320) + ' ';
+        const longTos = await runCase(`${longPrefix}403 TOS_VIOLATION`);
+        assert.equal(longTos.status, 'quarantined', 'strong TOS_VIOLATION after >300-char preamble must push quarantined');
+        assert.equal(longTos.errorMessage.length, 300, 'errorMessage pushed to FQD must remain 300-char truncated');
+
+        const longReauth = await runCase(`${longPrefix}401 invalid_grant`);
+        assert.equal(longReauth.status, 'reauth_required', 'strong invalid_grant after >300-char preamble must push reauth_required');
+        assert.equal(longReauth.errorMessage.length, 300, 'errorMessage pushed to FQD must remain 300-char truncated');
+      } finally {
+        if (prevUrl === undefined) delete process.env.FQD_URL;
+        else process.env.FQD_URL = prevUrl;
+        if (prevTok === undefined) delete process.env.LOCAL_INGEST_TOKEN;
+        else process.env.LOCAL_INGEST_TOKEN = prevTok;
+        pushServer.closeAllConnections?.();
+        await new Promise<void>((r) => pushServer.close(() => r()));
+      }
+
+      // Also verify runRecoverBlocked push site treats bare 401/403 as error, not lock status
+      const rbWeakStateDir = join(tmpHome, 'rb-weak-state');
+      mkdirSync(rbWeakStateDir, { recursive: true });
+      writeFileSync(join(rbWeakStateDir, 'live-query.lock'), '', { mode: 0o660 });
+      writeFileSync(join(rbWeakStateDir, 'last-live-query'), '', { mode: 0o660 });
+      const rbPayloads: any[] = [];
+      for (const [label, errMsg] of [
+        ['bare 401', 'HTTP 401 Unauthorized'],
+        ['bare 403', 'HTTP 403 Forbidden'],
+      ]) {
+        const rc = await runRecoverBlocked({
+          provider: 'antigravity',
+          linuxUser: 'worker1',
+          priorStatus: 'reauth_required',
+          recoveryProbe: true,
+          cfg: { baseUrl: 'http://127.0.0.1:8795', token: 'tok', hostLabel: 'h1', caCertPath: '' },
+          stateDir: rbWeakStateDir,
+          withLock: async (_u: string, fn: any) => fn(),
+          execAgy: async () => {
+            throw new Error(errMsg);
+          },
+          postFn: async (_url: string, _tok: string, body: any) => {
+            rbPayloads.push(body);
+            return { ok: true };
+          },
+        });
+        assert.equal(rc, 20, `${label} in runRecoverBlocked should return 20`);
+        assert.equal(rbPayloads[rbPayloads.length - 1]?.status, 'error', `${label} in runRecoverBlocked should push error`);
+      }
+      const rcVerify = await runRecoverBlocked({
+        provider: 'antigravity',
+        linuxUser: 'worker1',
+        priorStatus: 'needs_verification',
+        recoveryProbe: true,
+        cfg: { baseUrl: 'http://127.0.0.1:8795', token: 'tok', hostLabel: 'h1', caCertPath: '' },
+        stateDir: rbWeakStateDir,
+        withLock: async (_u: string, fn: any) => fn(),
+        execAgy: async () => {
+          throw new Error('VALIDATION_REQUIRED');
+        },
+        postFn: async (_url: string, _tok: string, body: any) => {
+          rbPayloads.push(body);
+          return { ok: true };
+        },
+      });
+      assert.equal(rcVerify, 10);
+      assert.equal(rbPayloads[rbPayloads.length - 1]?.status, 'needs_verification');
     }
 
     console.log('✓ All linux_quota_reporter_tests passed!');

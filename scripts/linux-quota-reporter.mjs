@@ -1612,6 +1612,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      rawErrorText: msg,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -1635,6 +1636,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: rawUsage.trim().slice(0, 300),
+      rawErrorText: rawUsage,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -1660,6 +1662,7 @@ async function extractAntigravityCli(idInfo, state, linuxUser, debounceSec, opts
       plan: '',
       buckets: [],
       errorMessage: msg.slice(0, 300),
+      rawErrorText: msg,
       ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
     };
   }
@@ -1878,6 +1881,26 @@ function applyRemoteSettings(state, json, now) {
   }
 }
 
+const STRONG_QUARANTINE_EVIDENCE_RE =
+  /\bTOS_VIOLATION\b|\bWORKSPACE_TOS_VIOLATION\b|terms of service|appeal_url|account\s+(?:has\s+been\s+|is\s+|was\s+)?(?:disabled|suspended|banned)|\bINELIGIBLE_ACCOUNT\b|\bUNSUPPORTED_LOCATION\b|\bRESTRICTED_AGE\b|\bRESTRICTED_DASHER_USER\b|(?:this|your current)\s+account\s+is\s+not\s+eligible\s+for\s+antigravity/i;
+const STRONG_REAUTH_EVIDENCE_RE =
+  /invalid_grant|invalid_scope|run\s+\/logout\s+to\s+sign\s+in\s+again|reauth|not logged in|login required/i;
+
+/**
+ * Downgrade weak-evidence agy /usage lock statuses (bare 401/UNAUTHENTICATED or bare 403/PERMISSION_DENIED)
+ * to transient 'error' at the push site so a temporary Google error does not lock a healthy account.
+ */
+function resolveAgyPushStatus(status, messageText) {
+  const text = String(messageText || '').replace(/\s+/g, ' ').trim();
+  if (status === 'quarantined' && !STRONG_QUARANTINE_EVIDENCE_RE.test(text)) {
+    return 'error';
+  }
+  if (status === 'reauth_required' && !STRONG_REAUTH_EVIDENCE_RE.test(text)) {
+    return 'error';
+  }
+  return status || 'ok';
+}
+
 async function runProvider(provider, opts) {
   const cfg = loadConfig();
   if (!cfg.token) {
@@ -2031,21 +2054,18 @@ async function runProvider(provider, opts) {
 
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     let extracted = null;
+    let prevQuarantinedIdKey = '';
+    let prevHaltedCredMtimeMs = 0;
     if (provider === 'claude') extracted = await extractClaude(idInfo, state, signal);
     else if (provider === 'codex') extracted = await extractCodex(idInfo, state, signal, opts.force, !isManualMode);
     else if (provider === 'gemini') extracted = await extractCloudCode(provider, idInfo, state, signal);
     else if (provider === 'antigravity') {
+      prevQuarantinedIdKey = state.quarantinedIdKey || '';
+      prevHaltedCredMtimeMs = state.haltedCredMtimeMs || 0;
       extracted = await extractAntigravityCli(idInfo, state, linuxUser, debounceSec, {
         ...opts,
         ...(isSessionStartRecovery ? { skipPoolCache: true } : {}),
       });
-      if (isSessionStartRecovery) {
-        if (!extracted || extracted.status !== 'ok' || !Array.isArray(extracted.buckets) || extracted.buckets.length === 0) {
-          saveState(provider, state);
-          return;
-        }
-        extracted.recoveryProbe = true;
-      }
     }
 
     if (!extracted) {
@@ -2053,11 +2073,35 @@ async function runProvider(provider, opts) {
       return;
     }
 
-    state.lastStatus = extracted.status;
-    if (extracted.status === 'quarantined' || extracted.status === 'rate_limited' || extracted.status === 'reauth_required') {
+    const pushStatus =
+      provider === 'antigravity'
+        ? resolveAgyPushStatus(extracted.status, extracted.rawErrorText ?? extracted.errorMessage)
+        : extracted.status || 'ok';
+
+    if (
+      provider === 'antigravity' &&
+      pushStatus === 'error' &&
+      (extracted.status === 'quarantined' || extracted.status === 'reauth_required')
+    ) {
+      state.quarantinedIdKey = prevQuarantinedIdKey;
+      state.haltedCredMtimeMs = prevHaltedCredMtimeMs;
+      const errs = Math.max(1, state.consecutiveErrors || 1);
+      state.backoffUntil = Date.now() + Math.min(3600 * 1000, 300_000 * 2 ** Math.min(3, errs - 1));
+    }
+
+    if (isSessionStartRecovery) {
+      if (extracted.status !== 'ok' || !Array.isArray(extracted.buckets) || extracted.buckets.length === 0) {
+        saveState(provider, state);
+        return;
+      }
+      extracted.recoveryProbe = true;
+    }
+
+    state.lastStatus = pushStatus;
+    if (pushStatus === 'quarantined' || pushStatus === 'rate_limited' || pushStatus === 'reauth_required') {
       clearGuidanceMarker(provider);
-      if (extracted.status === 'quarantined' || extracted.status === 'rate_limited') {
-        syncCooldownMarker(provider, { provider, status: extracted.status, reason: extracted.errorMessage });
+      if (pushStatus === 'quarantined' || pushStatus === 'rate_limited') {
+        syncCooldownMarker(provider, { provider, status: pushStatus, reason: extracted.errorMessage });
       }
     }
     saveState(provider, state);
@@ -2071,10 +2115,10 @@ async function runProvider(provider, opts) {
         provider: apiProvider,
         email: extracted.email,
         plan: extracted.plan || '',
-        status: extracted.status || 'ok',
+        status: pushStatus,
         errorMessage: extracted.errorMessage,
         ...(extracted.actionUrl ? { actionUrl: extracted.actionUrl } : {}),
-        ...(extracted.status === 'reauth_required' && idInfo.credMtime > 0
+        ...(pushStatus === 'reauth_required' && idInfo.credMtime > 0
           ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
           : {}),
         ...(extracted.recoveryProbe ? { recoveryProbe: true } : {}),
@@ -2339,7 +2383,8 @@ async function runRecoverBlocked({
 
   const msg = probeErrMsg || rawUsage || 'agy -p /usage returned no quota rows';
   const classified = classifyAgyCliError(msg);
-  if (!BLOCK_STATUSES.has(classified.status)) {
+  const pushStatus = resolveAgyPushStatus(classified.status, msg);
+  if (!BLOCK_STATUSES.has(pushStatus)) {
     await postRecoveryProbeError(msg, idInfo.email);
     return 20;
   }
@@ -2353,11 +2398,11 @@ async function runRecoverBlocked({
         provider: 'antigravity',
         email: idInfo.email,
         plan: '',
-        status: classified.status,
+        status: pushStatus,
         errorMessage: msg.replace(/\s+/g, ' ').trim().slice(0, 300),
         ...(recoveryProbe ? { recoveryProbe: true } : {}),
         ...(classified.actionUrl ? { actionUrl: classified.actionUrl } : {}),
-        ...(classified.status === 'reauth_required' && idInfo.credMtime > 0
+        ...(pushStatus === 'reauth_required' && idInfo.credMtime > 0
           ? { credMtimeMs: Math.floor(idInfo.credMtime / 1000) * 1000 }
           : {}),
         activeAt: new Date().toISOString(),
@@ -2369,7 +2414,7 @@ async function runRecoverBlocked({
   } catch {
     return 20;
   }
-  return classified.status === priorStatus ? 10 : 11;
+  return pushStatus === priorStatus ? 10 : 11;
 }
 
 const LINUX_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
