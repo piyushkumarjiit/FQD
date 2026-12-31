@@ -58,13 +58,13 @@ export function parseChatGPTUsage(payload: any): { buckets: QuotaBucket[]; plan?
   }
 
   const rl = payload.rate_limit ?? payload.rateLimits ?? {};
-  const primary = parseWindowSafe('primary', 'Codex · 5h', rl.primary_window || rl.primary);
-  const secondary = parseWindowSafe('secondary', 'Codex · Weekly', rl.secondary_window || rl.secondary);
+  const primary = toQuotaBucket('primary', 'Codex · 5h', rl.primary_window || rl.primary);
+  const secondary = toQuotaBucket('secondary', 'Codex · Weekly', rl.secondary_window || rl.secondary);
   if (primary) buckets.push(primary);
   if (secondary) buckets.push(secondary);
 
   const reviewWin = payload.code_review_rate_limit?.primary_window;
-  const reviewBucket = parseWindowSafe('code_review', 'Code Review', reviewWin);
+  const reviewBucket = toQuotaBucket('code_review', 'Code Review', reviewWin);
   if (reviewBucket) {
     reviewBucket.label = 'Code Review';
     buckets.push(reviewBucket);
@@ -85,10 +85,6 @@ export function parseChatGPTUsage(payload: any): { buckets: QuotaBucket[]; plan?
   };
 }
 
-function parseWindowSafe(id: string, defaultLabel: string, win: any): QuotaBucket | null {
-  return toQuotaBucket(id, defaultLabel, win);
-}
-
 export class ChatGPTProvider implements UsageProvider {
   readonly id = 'chatgpt';
   readonly type = 'chatgpt' as const;
@@ -107,6 +103,14 @@ export class ChatGPTProvider implements UsageProvider {
 
     let creds = credentials;
     let mutated = false;
+    const getUpdatedCredentials = (): AccountCredentials | undefined => {
+      if (!mutated) return undefined;
+      if (credentials.authType !== 'oauth' && !credentials.accessToken) {
+        const { accessToken: _ephemeral, ...rest } = creds;
+        return rest;
+      }
+      return creds;
+    };
 
     try {
       if (creds.authType === 'oauth' && needsRefresh(creds.expiresAt)) {
@@ -169,7 +173,7 @@ export class ChatGPTProvider implements UsageProvider {
         }
       }
 
-      const updatedCredentials = mutated ? creds : undefined;
+      const updatedCredentials = getUpdatedCredentials();
 
       if (response.status === 401 || response.status === 403) {
         return {
@@ -208,12 +212,6 @@ export class ChatGPTProvider implements UsageProvider {
         subscription: plan ? { planTitle: plan, isActive: plan !== 'Free' } : undefined,
       };
 
-      // In cookie-only mode, do not persist the ephemeral accessToken fetched from /api/auth/session
-      if (credentials.authType !== 'oauth' && !credentials.accessToken) {
-        const { accessToken: _ephemeral, ...rest } = creds;
-        return { snapshot, updatedCredentials: mutated ? rest : undefined };
-      }
-
       return { snapshot, updatedCredentials };
     } catch (err: any) {
       return {
@@ -223,7 +221,7 @@ export class ChatGPTProvider implements UsageProvider {
           'error',
           err?.name === 'AbortError' ? 'ChatGPT did not respond in time' : err?.message || 'Connection to ChatGPT failed'
         ),
-        updatedCredentials: mutated ? creds : undefined,
+        updatedCredentials: getUpdatedCredentials(),
       };
     }
   }

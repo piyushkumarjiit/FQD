@@ -46,8 +46,10 @@ async function postClaudeToken(payload: Record<string, string>): Promise<any> {
   let lastError = 'Claude authorization server unavailable';
 
   for (const tokenEndpoint of CLAUDE_OAUTH.tokenUrls) {
+    let response: Response;
+    let json: any;
     try {
-      const response = await isolatedFetch(tokenEndpoint, {
+      response = await isolatedFetch(tokenEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -55,22 +57,21 @@ async function postClaudeToken(payload: Record<string, string>): Promise<any> {
         },
         body: JSON.stringify(payload),
       });
-      const json = await readJsonSafe(response);
-      if (response.ok && json?.access_token) {
-        return json;
-      }
-      if (response.status === 400 || response.status === 401) {
-        throw new Error(
-          json?.error_description || json?.error?.message || json?.error || 'Authorization code rejected'
-        );
-      }
-      lastError = `HTTP ${response.status}`;
+      json = await readJsonSafe(response);
     } catch (err: any) {
-      if (err?.message && !/network|abort/i.test(err.message)) {
-        throw err;
-      }
       lastError = err?.message || lastError;
+      continue;
     }
+
+    if (response.ok && json?.access_token) {
+      return json;
+    }
+    if (response.status === 400 || response.status === 401) {
+      throw new Error(
+        json?.error_description || json?.error?.message || json?.error || 'Authorization code rejected'
+      );
+    }
+    lastError = `HTTP ${response.status}`;
   }
 
   throw new Error(lastError);

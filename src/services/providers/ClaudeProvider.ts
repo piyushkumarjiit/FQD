@@ -133,7 +133,8 @@ export class ClaudeProvider implements UsageProvider {
     let creds = original;
     let mutated = false;
 
-    if (needsRefresh(creds.expiresAt)) {
+    try {
+      if (needsRefresh(creds.expiresAt)) {
       try {
         creds = await refreshClaudeToken(creds);
         mutated = true;
@@ -211,18 +212,30 @@ export class ClaudeProvider implements UsageProvider {
       }
     }
 
-    return {
-      snapshot: {
-        accountId,
-        providerType: 'claude',
-        planName: plan ?? '',
-        status: 'ok',
-        fetchedAt: new Date().toISOString(),
-        buckets,
-        email: creds.email,
-      },
-      updatedCredentials: mutated ? creds : undefined,
-    };
+      return {
+        snapshot: {
+          accountId,
+          providerType: 'claude',
+          planName: plan ?? '',
+          status: 'ok',
+          fetchedAt: new Date().toISOString(),
+          buckets,
+          email: creds.email,
+        },
+        updatedCredentials: mutated ? creds : undefined,
+      };
+    } catch (err: any) {
+      const aborted = err?.name === 'AbortError';
+      return {
+        snapshot: failureSnapshot(
+          accountId,
+          'claude',
+          'error',
+          aborted ? 'Claude did not respond in time' : err?.message || 'Network error while requesting Claude'
+        ),
+        updatedCredentials: mutated ? creds : undefined,
+      };
+    }
   }
 
   private async fetchWithCookies(
