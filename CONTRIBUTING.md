@@ -15,7 +15,7 @@ Requires Node.js 22 or 24.
 ```bash
 git clone https://github.com/caldvik/FQD.git
 cd FQD
-npm ci
+npm ci --ignore-scripts --legacy-peer-deps
 npm run build
 cp .env.example .env   # set ADMIN_PASSWORD and APP_SECRET (openssl rand -hex 32)
 set -a && . ./.env && set +a && DATA_DIR=./data npm run server
