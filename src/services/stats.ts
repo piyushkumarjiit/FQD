@@ -1,265 +1,182 @@
-/**
- * Usage statistics derived purely from the history of limit measurements.
- * No provider exposes message or token counts for subscriptions, so every
- * number here is computed from how the "% used" of each window changes over time.
- *
- * Pure TypeScript — shared by the mobile app, the self-hosted server and the web panel.
- */
-
-export interface StatPoint {
-  accountId: string;
-  /** epoch ms */
-  t: number;
-  /** % used of the session (5h) window */
-  session: number | null;
-  /** % used of the weekly window */
-  weekly: number | null;
-}
-
-export interface AccountStats {
-  accountId: string;
-  avgSession: number | null;
-  peakSession: number | null;
-  limitHits: number;
-  redZoneMinutes: number;
-  activeDays: number;
-  /** share of all detected activity, 0-100 */
-  activityShare: number;
-}
-
-export interface UsageStats {
-  currentStreak: number;
-  longestStreak: number;
-  activeDays: number;
-  totalDays: number;
-  /** YYYY-MM-DD (in the requested time zone) → activity intensity */
-  calendar: Record<string, number>;
-  limitHits: number;
-  redZoneMinutes: number;
-  /** activity by local hour 0-23 */
-  byHour: number[];
-  /** activity by weekday, 0 = Monday … 6 = Sunday */
-  byWeekday: number[];
-  busiestHour: number | null;
-  busiestWeekday: number | null;
-  perAccount: AccountStats[];
-  measurements: number;
-}
-
-export interface Forecast {
-  /** % per hour, null when not enough recent data or usage is flat */
-  burnRatePerHour: number | null;
-  /** epoch ms when the window would hit 100% at the current pace */
-  exhaustAt: number | null;
-  /** true when the window resets before it would run out */
-  safeUntilReset: boolean;
-}
-
-/** Gaps longer than this are not counted as continuous time in the red zone. */
-const MAX_GAP_MS = 30 * 60 * 1000;
-const RED_ZONE = 80;
-
-function localParts(t: number, timeZone?: string): { date: string; hour: number; weekday: number } {
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-    weekday: 'short',
-  });
-  const parts: Record<string, string> = {};
-  for (const p of fmt.formatToParts(new Date(t))) parts[p.type] = p.value;
-  const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  return {
-    date: `${parts.year}-${parts.month}-${parts.day}`,
-    hour: Number(parts.hour) % 24,
-    weekday: Math.max(0, weekdays.indexOf(parts.weekday)),
-  };
-}
-
-function shiftDate(date: string, days: number): string {
-  const d = new Date(`${date}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-/**
- * Activity = growth of "% used" between two consecutive measurements of one account.
- * A drop means the window reset; the new value itself is then the activity since the reset.
- */
-function increase(prev: number | null, next: number | null): number {
-  if (next === null) return 0;
-  if (prev === null) return 0;
-  if (next >= prev) return next - prev;
-  return next; // window reset in between
-}
-
-export function computeStats(
-  points: StatPoint[],
-  accountIds: string[],
-  options: { timeZone?: string; now?: number; days?: number } = {}
-): UsageStats {
-  const now = options.now ?? Date.now();
-  const tz = options.timeZone;
-  const byAccount = new Map<string, StatPoint[]>();
-  for (const id of accountIds) byAccount.set(id, []);
-  for (const p of points) {
-    if (!byAccount.has(p.accountId)) byAccount.set(p.accountId, []);
-    byAccount.get(p.accountId)!.push(p);
-  }
-
-  const calendar: Record<string, number> = {};
-  const byHour = new Array(24).fill(0);
-  const byWeekday = new Array(7).fill(0);
-  let limitHits = 0;
-  let redZoneMinutes = 0;
-  const perAccount: AccountStats[] = [];
-  let totalActivity = 0;
-  const activityByAccount: Record<string, number> = {};
-
-  for (const [accountId, list] of byAccount) {
-    list.sort((a, b) => a.t - b.t);
-    let sum = 0;
-    let count = 0;
-    let peak: number | null = null;
-    let hits = 0;
-    let red = 0;
-    let activity = 0;
-    const days = new Set<string>();
-
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      if (p.session !== null) {
-        sum += p.session;
-        count++;
-        peak = peak === null ? p.session : Math.max(peak, p.session);
-      }
-      if (i === 0) continue;
-      const prev = list[i - 1];
-
-      // Limit hit: crossing into 100% on either window
-      const hitNow = (p.session ?? 0) >= 100 || (p.weekly ?? 0) >= 100;
-      const hitBefore = (prev.session ?? 0) >= 100 || (prev.weekly ?? 0) >= 100;
-      if (hitNow && !hitBefore) hits++;
-
-      const gap = p.t - prev.t;
-      if (gap <= MAX_GAP_MS && (prev.session ?? 0) >= RED_ZONE) red += gap / 60000;
-
-      // Weekly growth catches activity even when the phone/server synced rarely
-      const grow = Math.max(increase(prev.session, p.session), increase(prev.weekly, p.weekly));
-      if (grow > 0) {
-        const lp = localParts(p.t, tz);
-        calendar[lp.date] = (calendar[lp.date] || 0) + grow;
-        byHour[lp.hour] += grow;
-        byWeekday[lp.weekday] += grow;
-        days.add(lp.date);
-        activity += grow;
-      }
-    }
-
-    limitHits += hits;
-    redZoneMinutes += red;
-    totalActivity += activity;
-    activityByAccount[accountId] = activity;
-    perAccount.push({
-      accountId,
-      avgSession: count ? Math.round((sum / count) * 10) / 10 : null,
-      peakSession: peak,
-      limitHits: hits,
-      redZoneMinutes: Math.round(red),
-      activeDays: days.size,
-      activityShare: 0,
-    });
-  }
-
-  for (const a of perAccount) {
-    a.activityShare = totalActivity > 0 ? Math.round((activityByAccount[a.accountId] / totalActivity) * 100) : 0;
-  }
-
-  // Streaks over local calendar days
-  const activeDates = Object.keys(calendar).sort();
-  let longest = 0;
-  let run = 0;
-  let prevDate: string | null = null;
-  for (const d of activeDates) {
-    run = prevDate && shiftDate(prevDate, 1) === d ? run + 1 : 1;
-    longest = Math.max(longest, run);
-    prevDate = d;
-  }
-  const today = localParts(now, tz).date;
-  let current = 0;
-  // Today may simply not have activity yet — the streak is still alive if yesterday was active
-  let cursor = calendar[today] ? today : shiftDate(today, -1);
-  while (calendar[cursor]) {
-    current++;
-    cursor = shiftDate(cursor, -1);
-  }
-
-  const maxIndex = (arr: number[]) => {
-    let best = -1;
-    let idx: number | null = null;
-    arr.forEach((v, i) => {
-      if (v > best && v > 0) {
-        best = v;
-        idx = i;
-      }
-    });
-    return idx;
-  };
-
-  return {
-    currentStreak: current,
-    longestStreak: longest,
-    activeDays: activeDates.length,
-    totalDays: options.days ?? 0,
-    calendar,
-    limitHits,
-    redZoneMinutes: Math.round(redZoneMinutes),
-    byHour: byHour.map((v) => Math.round(v * 10) / 10),
-    byWeekday: byWeekday.map((v) => Math.round(v * 10) / 10),
-    busiestHour: maxIndex(byHour),
-    busiestWeekday: maxIndex(byWeekday),
-    perAccount,
-    measurements: points.length,
-  };
-}
-
-/**
- * Pace-based forecast for one window: how fast "% used" grew over the last
- * `lookbackMs`, and when it would reach 100% if that pace continues.
- */
-export function forecastWindow(
-  points: Array<{ t: number; value: number | null }>,
-  current: number | null,
-  resetsAt: string | null,
-  options: { now?: number; lookbackMs?: number } = {}
-): Forecast {
-  const now = options.now ?? Date.now();
-  const lookback = options.lookbackMs ?? 90 * 60 * 1000;
-  const recent = points.filter((p) => p.value !== null && p.t >= now - lookback).sort((a, b) => a.t - b.t);
-  const resetT = resetsAt ? new Date(resetsAt).getTime() : null;
-
-  if (current === null || recent.length < 2) {
-    return { burnRatePerHour: null, exhaustAt: null, safeUntilReset: true };
-  }
-  // Only use the part after the last reset
-  let start = 0;
-  for (let i = 1; i < recent.length; i++) if (recent[i].value! < recent[i - 1].value!) start = i;
-  const seg = recent.slice(start);
-  if (seg.length < 2) return { burnRatePerHour: null, exhaustAt: null, safeUntilReset: true };
-
-  const first = seg[0];
-  const last = seg[seg.length - 1];
-  const hours = (last.t - first.t) / 3600000;
-  const rate = hours > 0 ? (last.value! - first.value!) / hours : 0;
-  if (rate <= 0.5) return { burnRatePerHour: rate > 0 ? Math.round(rate * 10) / 10 : 0, exhaustAt: null, safeUntilReset: true };
-
-  const exhaustAt = now + ((100 - current) / rate) * 3600000;
-  return {
-    burnRatePerHour: Math.round(rate * 10) / 10,
-    exhaustAt: current >= 100 ? now : exhaustAt,
-    safeUntilReset: resetT !== null && resetT <= exhaustAt,
-  };
-}
+// Pure TypeScript usage analytics and pace forecasting derived from historical
+// quota-utilization snapshots across sessions and weekly windows.
+export type StatPoint = {
+  accountId: string; // owning account identifier
+  t: number; // measurement timestamp in epoch ms
+  session: number | null; // 5-hour session window % used
+  weekly: number | null; // weekly window % used
+};
+export type AccountStats = {
+  accountId: string; // owning account identifier
+  avgSession: number | null; // mean non-null session % used
+  peakSession: number | null; // maximum non-null session % used
+  limitHits: number; // transitions into >=100% on either window
+  redZoneMinutes: number; // minutes spent at >=80% session utilization
+  activeDays: number; // distinct local dates with positive activity
+  activityShare: number; // rounded 0-100% share of total activity
+};
+export type UsageStats = {
+  currentStreak: number; // consecutive active days ending today or yesterday
+  longestStreak: number; // longest run of consecutive active days
+  activeDays: number; // total distinct active local dates
+  totalDays: number; // requested window length in days
+  calendar: Record<string, number>; // YYYY-MM-DD -> activity total
+  limitHits: number; // sum of limitHits across accounts
+  redZoneMinutes: number; // sum of redZoneMinutes across accounts
+  byHour: number[]; // 24-element hourly activity totals
+  byWeekday: number[]; // 7-element weekday totals (0=Mon..6=Sun)
+  busiestHour: number | null; // index of peak hourly activity
+  busiestWeekday: number | null; // index of peak weekday activity
+  perAccount: AccountStats[]; // per-account breakdown
+  measurements: number; // total input StatPoint count
+};
+export type Forecast = {
+  burnRatePerHour: number | null; // %/hour growth rate or null
+  exhaustAt: number | null; // projected epoch ms of 100% utilization
+  safeUntilReset: boolean; // true if reset precedes projected exhaustion
+};
+type StatsOptions = { timeZone?: string; now?: number; days?: number };
+type ForecastPoint = { t: number; value: number | null };
+type ForecastOptions = { now?: number; lookbackMs?: number };
+const RED_ZONE_THRESHOLD = 80;
+const CONTINUOUS_GAP_LIMIT_MS = 30 * 60 * 1000;
+const DEFAULT_FORECAST_LOOKBACK_MS = 90 * 60 * 1000;
+const MS_PER_HOUR = 3_600_000;
+const MS_PER_MINUTE = 60_000;
+const MON_FIRST_WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
+const getLocalTimeParts = (epochMs: number, timeZone?: string) => {
+  const fmtOpts: Intl.DateTimeFormatOptions = { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' };
+  const formatter = new Intl.DateTimeFormat('en-CA', fmtOpts);
+  const tokens: Record<string, string> = {};
+  for (const part of formatter.formatToParts(new Date(epochMs))) tokens[part.type] = part.value;
+  const weekdayIdx = MON_FIRST_WEEKDAYS.indexOf(tokens.weekday as (typeof MON_FIRST_WEEKDAYS)[number]);
+  return { dateKey: `${tokens.year}-${tokens.month}-${tokens.day}`, hour: Number(tokens.hour) % 24, weekday: weekdayIdx >= 0 ? weekdayIdx : 0 };
+};
+const addDaysToDateKey = (dateKey: string, deltaDays: number): string => {
+  const utcMidday = new Date(`${dateKey}T12:00:00Z`);
+  utcMidday.setUTCDate(utcMidday.getUTCDate() + deltaDays);
+  return utcMidday.toISOString().slice(0, 10);
+};
+const positiveDelta = (previous: number | null, current: number | null): number => {
+  if (previous === null || current === null) return 0;
+  // A decrease indicates the quota window reset; count usage accumulated since reset.
+  return current >= previous ? current - previous : current;
+};
+const roundOneDecimal = (value: number): number => Math.round(value * 10) / 10;
+const indexOfMaxPositive = (values: number[]): number | null => {
+  let maxVal = 0;
+  let maxIdx: number | null = null;
+  for (let i = 0; i < values.length; i++) { if (values[i] > maxVal) { maxVal = values[i]; maxIdx = i; } }
+  return maxIdx;
+};
+const computeStreaks = (calendar: Record<string, number>, nowMs: number, timeZone?: string) => {
+  const sortedDates = Object.keys(calendar).sort();
+  let longestStreak = 0;
+  let currentRun = 0;
+  let lastDate: string | null = null;
+  for (const dateKey of sortedDates) {
+    currentRun = lastDate !== null && addDaysToDateKey(lastDate, 1) === dateKey ? currentRun + 1 : 1;
+    if (currentRun > longestStreak) longestStreak = currentRun;
+    lastDate = dateKey; }
+  const todayKey = getLocalTimeParts(nowMs, timeZone).dateKey;
+  let currentStreak = 0;
+  // Preserve active streak when today has no activity yet but yesterday did.
+  let probeKey = calendar[todayKey] ? todayKey : addDaysToDateKey(todayKey, -1);
+  while (calendar[probeKey]) { currentStreak++; probeKey = addDaysToDateKey(probeKey, -1); }
+  return { currentStreak, longestStreak, activeDays: sortedDates.length };
+};
+const summarizeAccountSeries = (
+  accountId: string,
+  series: StatPoint[],
+  tz: string | undefined,
+  calendar: Record<string, number>,
+  hourBuckets: number[],
+  weekdayBuckets: number[]
+) => {
+  series.sort((a, b) => a.t - b.t);
+  let sessionSum = 0, sessionCount = 0, hitCount = 0, redZoneMs = 0, activityTotal = 0;
+  let peakSession: number | null = null;
+  const activeDateSet = new Set<string>();
+  for (let i = 0; i < series.length; i++) {
+    const curr = series[i];
+    if (curr.session !== null) {
+      sessionSum += curr.session;
+      sessionCount++;
+      peakSession = peakSession === null ? curr.session : Math.max(peakSession, curr.session); }
+    if (i > 0) {
+      const prev = series[i - 1];
+      const wasAtLimit = (prev.session ?? 0) >= 100 || (prev.weekly ?? 0) >= 100;
+      const isAtLimit = (curr.session ?? 0) >= 100 || (curr.weekly ?? 0) >= 100;
+      if (isAtLimit && !wasAtLimit) hitCount++;
+      const elapsedMs = curr.t - prev.t;
+      if (elapsedMs <= CONTINUOUS_GAP_LIMIT_MS && (prev.session ?? 0) >= RED_ZONE_THRESHOLD) redZoneMs += elapsedMs;
+      const growth = Math.max(positiveDelta(prev.session, curr.session), positiveDelta(prev.weekly, curr.weekly));
+      if (growth > 0) {
+        const local = getLocalTimeParts(curr.t, tz);
+        calendar[local.dateKey] = (calendar[local.dateKey] ?? 0) + growth;
+        hourBuckets[local.hour] += growth;
+        weekdayBuckets[local.weekday] += growth;
+        activeDateSet.add(local.dateKey);
+        activityTotal += growth; } } }
+  const stats: AccountStats = {
+    accountId, avgSession: sessionCount > 0 ? roundOneDecimal(sessionSum / sessionCount) : null,
+    peakSession, limitHits: hitCount, redZoneMinutes: Math.round(redZoneMs / MS_PER_MINUTE),
+    activeDays: activeDateSet.size, activityShare: 0 };
+  return { stats, hitCount, redZoneMs, activityTotal };
+};
+export const computeStats = (points: StatPoint[], accountIds: string[], options: StatsOptions = {}): UsageStats => {
+  const nowMs = options.now ?? Date.now();
+  const timeZone = options.timeZone;
+  const grouped = new Map<string, StatPoint[]>();
+  for (const id of accountIds) grouped.set(id, []);
+  for (const pt of points) {
+    const existing = grouped.get(pt.accountId);
+    if (existing) existing.push(pt);
+    else grouped.set(pt.accountId, [pt]); }
+  const calendarMap: Record<string, number> = {};
+  const hourBuckets = new Array<number>(24).fill(0);
+  const weekdayBuckets = new Array<number>(7).fill(0);
+  const accountList: AccountStats[] = [];
+  const accountActivities = new Map<string, number>();
+  let totalLimitHits = 0, totalRedZoneMs = 0, overallActivity = 0;
+  for (const [accountId, series] of grouped) {
+    const summary = summarizeAccountSeries(accountId, series, timeZone, calendarMap, hourBuckets, weekdayBuckets);
+    totalLimitHits += summary.hitCount;
+    totalRedZoneMs += summary.redZoneMs;
+    overallActivity += summary.activityTotal;
+    accountActivities.set(accountId, summary.activityTotal);
+    accountList.push(summary.stats); }
+  for (const entry of accountList) {
+    const share = overallActivity > 0 ? ((accountActivities.get(entry.accountId) ?? 0) / overallActivity) * 100 : 0;
+    entry.activityShare = Math.round(share); }
+  const streaks = computeStreaks(calendarMap, nowMs, timeZone);
+  const statsResult: UsageStats = {
+    currentStreak: streaks.currentStreak, longestStreak: streaks.longestStreak, activeDays: streaks.activeDays,
+    totalDays: options.days ?? 0, calendar: calendarMap, limitHits: totalLimitHits,
+    redZoneMinutes: Math.round(totalRedZoneMs / MS_PER_MINUTE), byHour: hourBuckets.map(roundOneDecimal),
+    byWeekday: weekdayBuckets.map(roundOneDecimal), busiestHour: indexOfMaxPositive(hourBuckets),
+    busiestWeekday: indexOfMaxPositive(weekdayBuckets), perAccount: accountList, measurements: points.length };
+  return statsResult;
+};
+// Estimates burn rate (%/hour) from recent measurements and projects when the
+// window will reach 100% if that pace holds.
+export const forecastWindow = (points: ForecastPoint[], current: number | null, resetsAt: string | null, options: ForecastOptions = {}): Forecast => {
+  const nowMs = options.now ?? Date.now();
+  const lookbackMs = options.lookbackMs ?? DEFAULT_FORECAST_LOOKBACK_MS;
+  const resetMs = resetsAt ? new Date(resetsAt).getTime() : null;
+  const recent = points.filter((pt) => pt.value !== null && pt.t >= nowMs - lookbackMs).sort((a, b) => a.t - b.t);
+  if (current === null || recent.length < 2) return { burnRatePerHour: null, exhaustAt: null, safeUntilReset: true };
+  // Discard points before the most recent window reset.
+  let segmentStart = 0;
+  for (let i = 1; i < recent.length; i++) { if (recent[i].value! < recent[i - 1].value!) segmentStart = i; }
+  const segment = recent.slice(segmentStart);
+  if (segment.length < 2) return { burnRatePerHour: null, exhaustAt: null, safeUntilReset: true };
+  const first = segment[0];
+  const last = segment[segment.length - 1];
+  const elapsedHours = (last.t - first.t) / MS_PER_HOUR;
+  const ratePerHour = elapsedHours > 0 ? (last.value! - first.value!) / elapsedHours : 0;
+  if (ratePerHour <= 0.5) { return { burnRatePerHour: ratePerHour > 0 ? roundOneDecimal(ratePerHour) : 0, exhaustAt: null, safeUntilReset: true }; }
+  const projectedExhaustAt = nowMs + ((100 - current) / ratePerHour) * MS_PER_HOUR;
+  const exhaustAt = current >= 100 ? nowMs : projectedExhaustAt;
+  return { burnRatePerHour: roundOneDecimal(ratePerHour), exhaustAt, safeUntilReset: resetMs !== null && resetMs <= exhaustAt };
+};
