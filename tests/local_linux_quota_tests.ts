@@ -228,10 +228,10 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'deepak',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'worker-a',
+        linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'deepak@example.com',
+        email: 'worker-a@example.com',
         plan: 'Consumer',
         buckets: [
           { id: 'gemini_5h', label: 'gemini 5h', family: 'gemini', windowType: 'session_5h', usedPct: 30, resetsAt: futureReset },
@@ -253,7 +253,7 @@ async function run() {
     );
 
     // Pausing AGY account reflects in /api/local/usage and /metrics (alt_account_up = 0)
-    await fetch(`${base}/api/accounts/${encodeURIComponent('local:192.168.2.162:deepak:antigravity')}`, {
+    await fetch(`${base}/api/accounts/${encodeURIComponent('local:203.0.113.10:worker-a:antigravity')}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
       body: JSON.stringify({ isActive: false }),
@@ -261,7 +261,7 @@ async function run() {
     const agyUsageCheck = await fetch(`${base}/api/local/usage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
-      body: JSON.stringify({ linuxUser: 'deepak', linuxHost: '192.168.2.162', provider: 'antigravity', events: [] }),
+      body: JSON.stringify({ linuxUser: 'worker-a', linuxHost: '203.0.113.10', provider: 'antigravity', events: [] }),
     });
     assert.equal(agyUsageCheck.status, 200);
     const agyUsageBody = (await agyUsageCheck.json()) as any;
@@ -270,17 +270,17 @@ async function run() {
 
     const pausedMetrics = await (await fetch(`${base}/metrics`, { headers: { Authorization: `Bearer ${metricsToken}` } })).text();
     assert.ok(
-      pausedMetrics.includes('alt_account_up{provider="antigravity",account="local:192.168.2.162:deepak:antigravity",auth_index="",email="deepak@example.com",status="paused"} 0')
+      pausedMetrics.includes('alt_account_up{provider="antigravity",account="local:203.0.113.10:worker-a:antigravity",auth_index="",email="worker-a@example.com",status="paused"} 0')
     );
 
     // logged_out clears stale email & buckets
     const logoutResp = await fetch(`${base}/api/local/quota`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
-      body: JSON.stringify({ linuxUser: 'deepak', linuxHost: '192.168.2.162', provider: 'antigravity', status: 'logged_out', buckets: [] }),
+      body: JSON.stringify({ linuxUser: 'worker-a', linuxHost: '203.0.113.10', provider: 'antigravity', status: 'logged_out', buckets: [] }),
     });
     assert.equal(logoutResp.status, 200);
-    const loggedOutAcc = store.getAccount('local:192.168.2.162:deepak:antigravity');
+    const loggedOutAcc = store.getAccount('local:203.0.113.10:worker-a:antigravity');
     assert.equal(loggedOutAcc?.email, undefined);
     assert.equal(loggedOutAcc?.latestSnapshot?.buckets.length, 0);
 
@@ -356,10 +356,10 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'soniya',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'worker-b',
+        linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'soniya@example.com',
+        email: 'worker-b@example.com',
         status: 'ok',
         buckets: [{ id: 'g5h', label: 'Gemini 5h', windowType: 'session_5h', usedPct: 85, resetsAt: new Date(nowMs + 3 * 3600000).toISOString() }],
       }),
@@ -381,17 +381,17 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'neon-user',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'alpha-user',
+        linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'neon@example.com',
+        email: 'alpha@example.com',
         status: 'ok',
         buckets: [
           { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 80, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
           { id: 'gemini_5h', label: 'gemini 5h', family: 'gemini', windowType: 'session_5h', remainingPct: null, resetsAt: null, reason: 'quota info unavailable' },
           { id: 'other_veo_models_weekly', label: 'veo_models weekly', family: 'other', windowType: 'weekly_7d', remainingPct: 50, resetsAt: null },
         ],
-        availableModels: ['gemini-4-neon-high', 'gemini-4-hydrogen-high'],
+        availableModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
       }),
     });
 
@@ -399,34 +399,34 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'hydro-user',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'beta-user',
+        linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'hydro@example.com',
+        email: 'beta@example.com',
         status: 'ok',
         buckets: [
           { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 90, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
         ],
-        availableModels: ['gemini-4-hydrogen-high'],
+        availableModels: ['gemini-2.5-flash'],
       }),
     });
 
-    const modelFilterResp = await fetch(`${base}/api/quota/recommend?provider=antigravity&linuxHost=192.168.2.162&model=gemini-4-neon-high`, {
+    const modelFilterResp = await fetch(`${base}/api/quota/recommend?provider=antigravity&linuxHost=203.0.113.10&model=gemini-2.5-pro`, {
       headers: { Authorization: `Bearer ${apiToken}` },
     });
     assert.equal(modelFilterResp.status, 200);
     const modelFilterBody = (await modelFilterResp.json()) as any;
     assert.equal(modelFilterBody.candidates.length, 1);
-    assert.equal(modelFilterBody.candidates[0].linuxUser, 'neon-user');
-    const neonWin5h = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'gemini_5h');
-    assert.equal(neonWin5h.reason, 'quota info unavailable');
+    assert.equal(modelFilterBody.candidates[0].linuxUser, 'alpha-user');
+    const alphaWin5h = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'gemini_5h');
+    assert.equal(alphaWin5h.reason, 'quota info unavailable');
     const veoWin = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'other_veo_models_weekly');
     assert.ok(veoWin, 'other_<slug>_weekly id must be preserved');
 
     // C1: session_5h older than 5h with no future resetsAt becomes per-window stale without making account stale
     const sixHoursAgo = new Date(nowMs - 6 * 3600_000).toISOString();
     const stale5hAcc = {
-      id: 'local:192.168.2.162:idle-user:antigravity',
+      id: 'local:203.0.113.10:idle-user:antigravity',
       name: 'idle-user',
       providerType: 'antigravity' as const,
       plan: 'Pro',
@@ -434,11 +434,11 @@ async function run() {
       isActive: true,
       readOnly: true,
       linuxUser: 'idle-user',
-      linuxHost: '192.168.2.162',
+      linuxHost: '203.0.113.10',
       createdAt: sixHoursAgo,
       lastStatus: 'ok' as const,
       latestSnapshot: {
-        accountId: 'local:192.168.2.162:idle-user:antigravity',
+        accountId: 'local:203.0.113.10:idle-user:antigravity',
         providerType: 'antigravity' as const,
         planName: 'Pro',
         status: 'ok' as const,
@@ -523,12 +523,12 @@ async function run() {
       linuxUser: 'banuser',
       linuxHost: 'workstation',
       provider: 'antigravity',
-      email: 'banuser@gmail.com',
+      email: 'banuser@example.com',
       status: 'ok',
       buckets: [
         { id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 80, resetsAt: new Date(Date.now() + 3600_000).toISOString() },
       ],
-      availableModels: [{ id: 'gemini-4-neon', displayName: 'Gemini Neon', family: 'gemini', remainingPct: 80, resetsAt: null }],
+      availableModels: [{ id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', family: 'gemini', remainingPct: 80, resetsAt: null }],
     });
     assert.equal(rInitOk.status, 200);
 

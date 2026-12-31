@@ -113,8 +113,8 @@ async function run() {
     assert.equal(bOther[0].usedPct, 60);
 
     // 5. parseAgyModelsOutput
-    const modelsOut = 'Fetching models...\r\ngemini-4-neon-high\tGemini 4 Neon\r\nclaude-opus-5-5-high\r\ngemini-4-neon-high\r\nerror\r\n';
-    assert.deepEqual(parseAgyModelsOutput(modelsOut), ['gemini-4-neon-high', 'claude-opus-5-5-high']);
+    const modelsOut = 'Fetching models...\r\ngemini-2.5-pro\tGemini 2.5 Pro\r\nclaude-opus-5-5-high\r\ngemini-2.5-pro\r\nerror\r\n';
+    assert.deepEqual(parseAgyModelsOutput(modelsOut), ['gemini-2.5-pro', 'claude-opus-5-5-high']);
 
     // 6. getAgyVersion invalidates cache on binary mtime/size change
     const fakeBin = join(tmpHome, 'fake-agy');
@@ -153,7 +153,7 @@ async function run() {
     let sleptMs = 0;
     writeFileSync(join(stateDir, 'last-live-query'), `${Math.floor(Date.now() / 1000) - 10}\totheruser\n`);
     await withAgyLiveLock(
-      'piyushk',
+      'fqd-worker',
       async () => 'ok',
       {
         stateDir,
@@ -166,7 +166,7 @@ async function run() {
     );
     assert.ok(sleptMs >= 45_000 && sleptMs <= 60_000, `Expected ~50s pacing sleep, got ${sleptMs}`);
     const lastLine = readFileSync(join(stateDir, 'last-live-query'), 'utf8').trim();
-    assert.ok(lastLine.endsWith('\tpiyushk'));
+    assert.ok(lastLine.endsWith('\tfqd-worker'));
 
     // 9b. Shared (world-writable) state dir: a planted symlink at the lock path
     // must not be followed, so another local user cannot redirect our writes.
@@ -176,7 +176,7 @@ async function run() {
     writeFileSync(victim, 'untouched');
     symlinkSync(victim, join(symDir, 'live-query.lock'));
     await assert.rejects(
-      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: symDir, pacingSec: 0, waitSec: 1 }),
+      withAgyLiveLock('fqd-worker', async () => 'ok', { stateDir: symDir, pacingSec: 0, waitSec: 1 }),
       (err: any) => err?.localFailure === true && err?.code === 'ELOOP'
     );
     assert.equal(readFileSync(victim, 'utf8'), 'untouched');
@@ -187,14 +187,14 @@ async function run() {
     execFileSync('mkfifo', [join(fifoDir, 'live-query.lock')]);
     let fifoRan = false;
     await assert.rejects(
-      withAgyLiveLock('piyushk', async () => (fifoRan = true), { stateDir: fifoDir, pacingSec: 0, waitSec: 1 }),
+      withAgyLiveLock('fqd-worker', async () => (fifoRan = true), { stateDir: fifoDir, pacingSec: 0, waitSec: 1 }),
       (err: any) => err?.localFailure === true
     );
     assert.equal(fifoRan, false);
     const dirLockDir = join(tmpHome, 'pool-state-dirlock');
     mkdirSync(join(dirLockDir, 'live-query.lock'), { recursive: true });
     await assert.rejects(
-      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: dirLockDir, pacingSec: 0, waitSec: 1 }),
+      withAgyLiveLock('fqd-worker', async () => 'ok', { stateDir: dirLockDir, pacingSec: 0, waitSec: 1 }),
       (err: any) => err?.localFailure === true
     );
 
@@ -204,14 +204,14 @@ async function run() {
     const linkDir = join(tmpHome, 'pool-state-link');
     symlinkSync(realDir, linkDir);
     await assert.rejects(
-      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: linkDir, pacingSec: 0, waitSec: 1 }),
+      withAgyLiveLock('fqd-worker', async () => 'ok', { stateDir: linkDir, pacingSec: 0, waitSec: 1 }),
       (err: any) => err?.localFailure === true && err?.code === 'ENOTDIR'
     );
     const openDir = join(tmpHome, 'pool-state-nosticky');
     mkdirSync(openDir, { recursive: true });
     chmodSync(openDir, 0o777);
     await assert.rejects(
-      withAgyLiveLock('piyushk', async () => 'ok', { stateDir: openDir, pacingSec: 0, waitSec: 1 }),
+      withAgyLiveLock('fqd-worker', async () => 'ok', { stateDir: openDir, pacingSec: 0, waitSec: 1 }),
       (err: any) => err?.localFailure === true && err?.code === 'EPERM'
     );
 
@@ -222,7 +222,7 @@ async function run() {
     chmodSync(stickyDir, 0o1777);
     writeFileSync(join(stickyDir, 'last-live-query'), `${Math.floor(Date.now() / 1000) - 45}\totheruser\n`);
     const stickySleeps: number[] = [];
-    const stickyRes = await withAgyLiveLock('piyushk', async () => 'acquired', {
+    const stickyRes = await withAgyLiveLock('fqd-worker', async () => 'acquired', {
       stateDir: stickyDir,
       pacingSec: 60,
       waitSec: 2,
@@ -236,7 +236,7 @@ async function run() {
     const lockStat = lstatSync(join(stickyDir, 'live-query.lock'));
     assert.ok(lockStat.isFile());
     assert.equal(lockStat.mode & 0o777, 0o600, 'reporter must never chmod lock files to 0666');
-    assert.ok(readFileSync(join(stickyDir, 'last-live-query'), 'utf8').endsWith('\tpiyushk\n'));
+    assert.ok(readFileSync(join(stickyDir, 'last-live-query'), 'utf8').endsWith('\tfqd-worker\n'));
 
     // 10. No googleapis.com fetch + pool state.json / models.json dedupe + agy CLI fixture execution
     const origFetch = globalThis.fetch;
@@ -251,9 +251,9 @@ async function run() {
     try {
       const nowSec = Math.floor(Date.now() / 1000);
       writeFileSync(
-        join(stateDir, 'piyushk.state.json'),
+        join(stateDir, 'fqd-worker.state.json'),
         JSON.stringify({
-          user: 'piyushk',
+          user: 'fqd-worker',
           quota: {
             'Gemini Models': {
               weekly_pct: 7,
@@ -266,33 +266,33 @@ async function run() {
         })
       );
       writeFileSync(
-        join(stateDir, 'piyushk.models.json'),
-        JSON.stringify({ user: 'piyushk', fetched_at: nowSec - 60, models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high'] })
+        join(stateDir, 'fqd-worker.models.json'),
+        JSON.stringify({ user: 'fqd-worker', fetched_at: nowSec - 60, models: ['gemini-2.5-pro', 'gemini-2.5-flash'] })
       );
 
       // When FQD_AGY_SHARED_READINGS_DIR is unset (default), external <user>.state.json is ignored
       // and the reporter runs agy -p /usage (under lock) using only its own cache.
-      assert.equal(readFreshPoolState('piyushk', 900), null);
+      assert.equal(readFreshPoolState('fqd-worker', 900), null);
       const unsetCacheDir = join(tmpHome, 'unset-cache');
       mkdirSync(unsetCacheDir, { recursive: true });
       const unsetCalls: string[][] = [];
-      const resUnsetShared = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
+      const resUnsetShared = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, {
         stateDir,
         cacheDir: unsetCacheDir,
         withLock: async (_u: string, fn: () => Promise<any>) => fn(),
         execAgy: async (args: string[]) => {
           unsetCalls.push(args);
-          if (args[0] === 'models') return { stdout: 'gemini-4-neon-high\n', stderr: '' };
+          if (args[0] === 'models') return { stdout: 'gemini-2.5-pro\n', stderr: '' };
           return { stdout: tsvFull, stderr: '' };
         },
       });
       assert.deepEqual(unsetCalls, [['-p', '/usage'], ['models']]);
       assert.equal(resUnsetShared.status, 'ok');
-      assert.deepEqual(resUnsetShared.availableModels, ['gemini-4-neon-high']);
+      assert.deepEqual(resUnsetShared.availableModels, ['gemini-2.5-pro']);
 
       // When sharedReadingsDir is explicitly configured, fresh <user>.state.json + <user>.models.json skip calling agy
       let agyCalls = 0;
-      const resFromPool = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
+      const resFromPool = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, {
         stateDir,
         sharedReadingsDir: stateDir,
         cacheDir,
@@ -306,12 +306,12 @@ async function run() {
       assert.equal(resFromPool.buckets.length, 2);
       assert.equal(resFromPool.buckets[0].remainingPct, 7);
       assert.equal(resFromPool.buckets[0].usedPct, 93);
-      assert.deepEqual(resFromPool.availableModels, ['gemini-4-neon-high', 'gemini-4-hydrogen-high']);
+      assert.deepEqual(resFromPool.availableModels, ['gemini-2.5-pro', 'gemini-2.5-flash']);
 
       // When pool state is stale, extractAntigravityCli runs agy -p /usage (under lock) even if token expiry is in the past
-      rmSync(join(stateDir, 'piyushk.state.json'));
+      rmSync(join(stateDir, 'fqd-worker.state.json'));
       const calls: string[][] = [];
-      const resFromCli = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
+      const resFromCli = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, {
         stateDir,
         sharedReadingsDir: stateDir,
         cacheDir,
@@ -327,7 +327,7 @@ async function run() {
 
       // Error handling: non-zero exit / rate limit maps to rate_limited with empty buckets and no retry
       let errCalls = 0;
-      const errRes = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, {
+      const errRes = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, {
         stateDir,
         cacheDir,
         withLock: async (_u: string, fn: () => Promise<any>) => fn(),
@@ -345,9 +345,9 @@ async function run() {
       const poolCheckedAt = Math.floor(Date.now() / 1000) - 45;
       const writePoolState = () =>
         writeFileSync(
-          join(stateDir, 'piyushk.state.json'),
+          join(stateDir, 'fqd-worker.state.json'),
           JSON.stringify({
-            user: 'piyushk',
+            user: 'fqd-worker',
             quota: { 'Gemini Models': { weekly_pct: 7, weekly_reset: '2026-12-13T05:42:15Z', five_hour_pct: 86, five_hour_reset: '2026-12-11T07:55:33Z', checked_at: poolCheckedAt } },
           })
         );
@@ -362,7 +362,7 @@ async function run() {
           return { stdout: '', stderr: '' };
         },
       };
-      const carryRes = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      const carryRes = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, carryOpts);
       assert.equal(carryAgyCalls, 0);
       assert.equal(carryRes.activeAt, new Date(poolCheckedAt * 1000).toISOString());
       assert.deepEqual(
@@ -387,7 +387,7 @@ async function run() {
           rawUsage: 'Claude and GPT models\tWeekly\t60%\t2026-12-13T00:00:00Z\nClaude and GPT models\t5h\t40%\t\n',
         })
       );
-      const staleCarry = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      const staleCarry = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, carryOpts);
       writeFileSync(
         rawCacheFile,
         JSON.stringify({
@@ -396,7 +396,7 @@ async function run() {
           rawUsage: 'Claude and GPT models\t5h\t40%\t\n',
         })
       );
-      const recentCarry = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      const recentCarry = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, carryOpts);
       assert.equal(recentCarry.buckets.find((b: any) => b.id === '3p_5h').remainingPct, null);
       const stale3p5h = staleCarry.buckets.find((b: any) => b.id === '3p_5h');
       assert.equal(stale3p5h.remainingPct, null);
@@ -405,9 +405,9 @@ async function run() {
 
       // A cache written for a different account is never carried forward
       writeFileSync(rawCacheFile, JSON.stringify({ ...cachedRaw, email: 'someone-else@example.com' }));
-      const otherAcct = await extractAntigravityCli(idInfo, {}, 'piyushk', 900, carryOpts);
+      const otherAcct = await extractAntigravityCli(idInfo, {}, 'fqd-worker', 900, carryOpts);
       assert.deepEqual(otherAcct.buckets.map((b: any) => b.id), ['gemini_weekly', 'gemini_5h']);
-      rmSync(join(stateDir, 'piyushk.state.json'));
+      rmSync(join(stateDir, 'fqd-worker.state.json'));
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -437,7 +437,7 @@ async function run() {
     if (!isRoot) {
       const eaccesState: any = {};
       let eaccesAgyCalls = 0;
-      const eaccesRes = await extractAntigravityCli(idInfo, eaccesState, 'piyushk', 900, {
+      const eaccesRes = await extractAntigravityCli(idInfo, eaccesState, 'fqd-worker', 900, {
         stateDir: lockStateDir,
         cacheDir,
         waitSec: 1,
@@ -458,7 +458,7 @@ async function run() {
     try {
       await new Promise((r) => setTimeout(r, 300));
       const timeoutState: any = {};
-      const timeoutRes = await extractAntigravityCli(idInfo, timeoutState, 'piyushk', 900, {
+      const timeoutRes = await extractAntigravityCli(idInfo, timeoutState, 'fqd-worker', 900, {
         stateDir: lockStateDir,
         cacheDir,
         waitSec: 1,
@@ -491,7 +491,7 @@ async function run() {
         fakeAgy,
         [
           '#!/bin/sh',
-          'if [ "$1" = "models" ]; then printf "gemini-4-neon-high\\n"; exit 0; fi',
+          'if [ "$1" = "models" ]; then printf "gemini-2.5-pro\\n"; exit 0; fi',
           'printf "Gemini Models\\tWeekly\\t9%%\\t2026-12-13T05:42:15Z\\n"',
           'printf "Claude and GPT models\\t5h\\t85\\t2026-12-11T11:00:00Z\\n"',
           '',
@@ -597,7 +597,7 @@ async function run() {
     }
 
     const permIneligibleTui = [
-      'Gemini Hydrogen · medium⚠ Eligibility Check',
+      'Gemini 2.5 Pro · medium⚠ Eligibility Check',
       '  ⎿  Eligibility check failed: This account is not eligible for Antigravity.',
     ].join('\n');
     const permRes = classifyAgyExitTail(permIneligibleTui, { interactive: true });
@@ -607,15 +607,15 @@ async function run() {
     const healthyQuote = readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/healthy-quote.log'), 'utf8');
     // Note: in healthy-quote.log, the worker is quoting the error mid-log; non-interactive tail ends with "Done! All tests passed cleanly."
     assert.equal(classifyAgyExitTail(healthyQuote, { interactive: false }).status, 'error');
-    // Spec §2.1 N1: a healthy worker quoting the deepak error returns `error` in interactive mode too.
+    // Spec §2.1 N1: a healthy worker quoting the eligibility error returns `error` in interactive mode too.
     assert.equal(classifyAgyExitTail(healthyQuote, { interactive: true }).status, 'error');
     // A healthy interactive session whose worker later prints a real refusal log (after agy's
     // prompt footer is redrawn for the first turn) must not be flagged either.
     const healthySession = [
-      '? for shortcuts\t\t  Gemini Hydrogen (Medium)',
+      '? for shortcuts\t\t  Gemini 2.5 Pro (Medium)',
       '/home/worker/repo',
       '',
-      '? for shortcutsGemini Hydrogen · medium',
+      '? for shortcutsGemini 2.5 Pro · medium',
       sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
     ].join('\n');
     assert.equal(classifyAgyExitTail(healthySession, { interactive: true }).status, 'error');
@@ -921,10 +921,10 @@ async function run() {
       writeFileSync(autoCaPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n');
       writeFileSync(
         join(fqdCfgDir, 'ingest.env'),
-        'FQD_URL="https://fqd.internal:8443/api/local/quota/"\nLINUX_HOST="pool-host-1"\n'
+        'FQD_URL="https://fqd.example.test:8443/api/local/quota/"\nLINUX_HOST="pool-host-1"\n'
       );
       const envFileCfg = loadDriverConfig(testSysOpts);
-      assert.equal(envFileCfg.baseUrl, 'https://fqd.internal:8443');
+      assert.equal(envFileCfg.baseUrl, 'https://fqd.example.test:8443');
       assert.equal(envFileCfg.hostLabel, 'pool-host-1');
       assert.equal(envFileCfg.caCertPath, autoCaPath);
 
@@ -1097,7 +1097,7 @@ async function run() {
       try {
         delete process.env.FQD_AGY_STATE_DIR;
         delete process.env.FQD_AGY_SHARED_READINGS_DIR;
-        process.env.FM_AGY_STATE_DIR = '/var/lib/firstmate/agy-pool';
+        process.env.FM_AGY_STATE_DIR = '/var/lib/fqd/agy-pool';
         process.env.FQD_AGY_PACING_SEC = '   ';
         process.env.FQD_AGY_LIVE_TIMEOUT_MS = '45000';
         const lockCfg = loadConfig({
@@ -1379,7 +1379,7 @@ async function run() {
         [
           join(process.cwd(), 'scripts', 'setup-linux-reporter.sh'),
           '--fqd-url',
-          'https://fqd.internal:1455',
+          'https://fqd.example.test:1455',
           '--token',
           'test-ingest-token',
           '--linux-host',

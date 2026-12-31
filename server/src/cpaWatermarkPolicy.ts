@@ -988,7 +988,7 @@ const MAX_POLICY_PATH_LENGTH = 4096;
 export function defaultAllowedPolicyRoots(): string[] {
   return [
     '/app/config',
-    '/opt/agentic-services/tracker',
+    '/opt/fqd',
     process.cwd(),
     os.tmpdir(),
     '/tmp',
@@ -1236,7 +1236,7 @@ export class CpaPolicyLoader {
    * 1. customFilePath (constructor option)
    * 2. CPA_WATERMARK_POLICY_FILE (environment variable)
    * 3. /app/config/policy.yaml
-   * 4. /opt/agentic-services/tracker/watermark-policy.yaml
+   * 4. /opt/fqd/watermark-policy.yaml
    * 5. ./watermark-policy.yaml
    */
   public resolveCandidatePaths(): string[] {
@@ -1249,7 +1249,7 @@ export class CpaPolicyLoader {
       list.push(envPath);
     }
     list.push('/app/config/policy.yaml');
-    list.push('/opt/agentic-services/tracker/watermark-policy.yaml');
+    list.push('/opt/fqd/watermark-policy.yaml');
     list.push(path.resolve(process.cwd(), 'watermark-policy.yaml'));
     return list;
   }

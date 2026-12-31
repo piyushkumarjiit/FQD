@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Host recovery driver for blocked Antigravity pool accounts.
- * Runs as `agentic` via fqd-agy-recovery.timer; owns recovery.json.
+ * Runs as `fqd-worker` via fqd-agy-recovery.timer; owns recovery.json.
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';

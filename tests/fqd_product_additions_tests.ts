@@ -67,10 +67,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'soniya',
+        linuxUser: 'worker-a',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'soniya@example.com',
+        email: 'worker-a@example.com',
         sessionActive: true,
         sessionLabel: 'worker-01',
         buckets: [{ id: 'five_hour', label: '5-hour', windowType: 'session_5h', usedPct: 30 }],
@@ -84,10 +84,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'needs_verification',
         errorMessage: 'Please verify your account in the Antigravity app.',
         buckets: [],
@@ -164,10 +164,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'needs_verification',
         errorMessage: 'Still needs verification',
         recoveryProbe: true,
@@ -196,10 +196,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'ok',
         recoveryProbe: true,
         buckets: [{ id: 'five_hour', label: '5-hour', windowType: 'session_5h', usedPct: 10 }],
@@ -216,10 +216,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'needs_verification',
         errorMessage: 'Locked again',
         buckets: [],
@@ -235,10 +235,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'error',
         errorMessage: 'Transient network error',
         recoveryProbe: true,
@@ -294,7 +294,7 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
         status: 'not_configured',
@@ -312,10 +312,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'piyushk',
+        linuxUser: 'worker-b',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'piyushk@example.com',
+        email: 'worker-b@example.com',
         status: 'needs_verification',
         buckets: [],
       }),
@@ -339,10 +339,10 @@ async function runServerTests() {
       method: 'POST',
       headers: nodeHeaders,
       body: JSON.stringify({
-        linuxUser: 'soniya',
+        linuxUser: 'worker-a',
         linuxHost: 'devbox-01',
         provider: 'antigravity',
-        email: 'soniya@example.com',
+        email: 'worker-a@example.com',
         sessionActive: false,
         events: [
           {
@@ -357,8 +357,8 @@ async function runServerTests() {
     });
     assert.equal(exitUsageRes.status, 200);
     const stateAfterExit = (await (await fetch(`${base}/api/state`, { headers: adminHeaders })).json()) as any;
-    const soniyaAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
-    assert.equal(soniyaAfterExit.activeSession, null);
+    const workerAAfterExit = stateAfterExit.accounts.find((a: any) => a.id === healthyId);
+    assert.equal(workerAAfterExit.activeSession, null);
 
     // 15. Local host check-once capability gating (live SSE stream + antigravity only)
     assert.equal(stateAfterExit.accounts.find((a: any) => a.id === lockedId).checkOnceCapable, false);
@@ -541,24 +541,24 @@ function runUiTests() {
 
   const healthyIdle = makeAccount({
     id: 'agy-1',
-    name: 'naveen@devbox-01',
+    name: 'worker-c@devbox-01',
     readOnly: true,
-    linuxUser: 'naveen',
+    linuxUser: 'worker-c',
     linuxHost: 'devbox-01',
   });
   const healthyInUse = makeAccount({
     id: 'agy-2',
-    name: 'soniya@devbox-01',
+    name: 'worker-a@devbox-01',
     readOnly: true,
-    linuxUser: 'soniya',
+    linuxUser: 'worker-a',
     linuxHost: 'devbox-01',
     activeSession: { startedAt: new Date(Date.now() - 12 * 60_000).toISOString(), host: 'devbox-01' },
   });
   const verifyAcc = makeAccount({
     id: 'agy-3',
-    name: 'piyushk@devbox-01',
+    name: 'worker-b@devbox-01',
     readOnly: true,
-    linuxUser: 'piyushk',
+    linuxUser: 'worker-b',
     linuxHost: 'devbox-01',
     lastStatus: 'needs_verification',
     lastError: 'Please verify your account in the Antigravity app.',
@@ -574,9 +574,9 @@ function runUiTests() {
   });
   const quarantinedAcc = makeAccount({
     id: 'agy-5',
-    name: 'rohit@devbox-01',
+    name: 'worker-d@devbox-01',
     readOnly: true,
-    linuxUser: 'rohit',
+    linuxUser: 'worker-d',
     linuxHost: 'devbox-01',
     lastStatus: 'quarantined',
     latestSnapshot: {
@@ -591,9 +591,9 @@ function runUiTests() {
   });
   const reauthAcc = makeAccount({
     id: 'agy-6',
-    name: 'ananya@devbox-02',
+    name: 'worker-e@devbox-02',
     readOnly: true,
-    linuxUser: 'ananya',
+    linuxUser: 'worker-e',
     linuxHost: 'devbox-02',
     lastStatus: 'reauth_required',
     latestSnapshot: {
@@ -658,8 +658,8 @@ function runUiTests() {
       openAccount: () => {},
     })
   );
-  assert.ok(inUseHtml.includes('soniya@devbox-01'));
-  assert.ok(!inUseHtml.includes('naveen@devbox-01'));
+  assert.ok(inUseHtml.includes('worker-a@devbox-01'));
+  assert.ok(!inUseHtml.includes('worker-c@devbox-01'));
 
   // 4. AccountPanel on locked local_linux account WITHOUT checkOnceCapable hides check-once button, keeps steps
   for (const locked of [verifyAcc, quarantinedAcc, reauthAcc]) {

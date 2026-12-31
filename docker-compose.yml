@@ -9,8 +9,8 @@
 # mixed with --profile: both would start, and both modes bind host 80/443 and ./data.
 
 x-app-base: &app-base
-  image: ghcr.io/piyushkumarjiit/fqd:latest
-  # Uses the published image; to run local changes instead: docker build -t ghcr.io/piyushkumarjiit/fqd:latest .
+  image: ghcr.io/caldvik/fqd:latest
+  # Uses the published image; to run local changes instead: docker build -t ghcr.io/caldvik/fqd:latest .
   # The container runs as UID 1000; ./data must be writable by it:
   #   mkdir -p data && sudo chown 1000:1000 data
   volumes:
