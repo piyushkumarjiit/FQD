@@ -4,7 +4,7 @@
 
 **FQD server MUST be upgraded before installing the updated reporter, recovery driver, or pool callout.**
 
-1. **Upgrade & verify FQD server (`192.168.2.184`) first:**
+1. **Upgrade & verify FQD server (`192.0.2.10`) first:**
    - Pull merged `origin/main` (record the commit SHA), run `npm run build`, and restart the `fqd` service (`account_incidents` table and indexes auto-create via `CREATE TABLE IF NOT EXISTS`).
    - Verify unknown-status guard (`POST /api/local/quota` with `status: "bogus"` returns `400`) and `needs_verification` round-trip using a dummy `linuxUser`, then delete the dummy account (`DELETE /api/accounts/<id>`).
 
@@ -25,7 +25,7 @@
 4. **Deploy pool callout & lock integration:**
    - External tools should read `FQD_AGY_STATE_DIR` from `/etc/fqd/agy-lock.conf` and wait on `live-query.lock` (see `docs/local-linux-setup.md`).
 
-5. **Install & enable systemd recovery timer on `192.168.2.162`:**
+5. **Install & enable systemd recovery timer on `203.0.113.10`:**
    ```bash
    sudo install -m 0644 <checkout>/deploy/fqd-agy-recovery.service /etc/systemd/system/
    sudo install -m 0644 <checkout>/deploy/fqd-agy-recovery.timer /etc/systemd/system/
