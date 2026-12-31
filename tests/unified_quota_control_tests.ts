@@ -12,13 +12,13 @@ import { makeBucket } from '../src/services/providers/common';
 
 async function run() {
   // 1. IP canonicalization & BlockList matching
-  assert.equal(canonicalizeIp('::ffff:192.168.2.162'), '192.168.2.162');
+  assert.equal(canonicalizeIp('::ffff:203.0.113.10'), '203.0.113.10');
   assert.equal(canonicalizeIp('fe80::1%eth0'), 'fe80::1');
-  assert.equal(validateAllowlistEntry('::ffff:192.168.2.162'), '192.168.2.162');
-  assert.equal(validateAllowlistEntry('192.168.2.0/24'), '192.168.2.0/24');
+  assert.equal(validateAllowlistEntry('::ffff:203.0.113.10'), '203.0.113.10');
+  assert.equal(validateAllowlistEntry('203.0.113.0/24'), '203.0.113.0/24');
   assert.equal(validateAllowlistEntry('not-an-ip'), null);
-  assert.equal(isIpInAllowlist('::ffff:192.168.2.162', ['192.168.2.0/24']), true);
-  assert.equal(isIpInAllowlist('192.168.3.10', ['192.168.2.0/24']), false);
+  assert.equal(isIpInAllowlist('::ffff:203.0.113.10', ['203.0.113.0/24']), true);
+  assert.equal(isIpInAllowlist('198.51.100.10', ['203.0.113.0/24']), false);
 
   const dir = mkdtempSync(join(tmpdir(), 'fqd-unified-test-'));
   process.env.APP_SECRET = 'a'.repeat(32);
@@ -68,14 +68,14 @@ async function run() {
 
     // 3. Seed one CPA/native-like account and one local_linux account
     await tracker.ingestLocalSnapshot({
-      linuxUser: 'agentic',
-      linuxHost: 'dev-162',
+      linuxUser: 'fqd-worker',
+      linuxHost: 'dev-host-01',
       providerType: 'claude',
       email: 'local@example.com',
       plan: 'Max',
       activeAt: new Date().toISOString(),
       snapshot: {
-        accountId: 'local:dev-162:agentic:claude',
+        accountId: 'local:dev-host-01:fqd-worker:claude',
         providerType: 'claude',
         planName: 'Max',
         status: 'ok',
@@ -115,12 +115,12 @@ async function run() {
     assert.equal(recJson.recommended.id, 'cpa-claude-1');
     assert.equal(recJson.candidatesCount, 1, 'local_linux excluded unless source/host/user matches');
 
-    const recLocal = await fetch(`${base}/api/quota/recommend?provider=claude&linuxHost=dev-162&limit=5`, {
+    const recLocal = await fetch(`${base}/api/quota/recommend?provider=claude&linuxHost=dev-host-01&limit=5`, {
       headers: { Authorization: `Bearer ${apiToken}` },
     });
     const recLocalJson = (await recLocal.json()) as any;
     assert.equal(recLocalJson.candidatesCount, 1);
-    assert.equal(recLocalJson.recommended.id, 'local:dev-162:agentic:claude');
+    assert.equal(recLocalJson.recommended.id, 'local:dev-host-01:fqd-worker:claude');
 
     // 5. Node token lifecycle + auth isolation
     const tokCreate = await fetch(`${base}/api/nodes/tokens`, {
@@ -146,11 +146,11 @@ async function run() {
     assert.equal(repErr.status, 200);
     assert.equal(store.listActiveManualHolds().length, 0, 'report-error must NOT create cpa_manual_holds');
 
-    const recAfterErr = await fetch(`${base}/api/quota/recommend?provider=claude&linuxHost=dev-162`, {
+    const recAfterErr = await fetch(`${base}/api/quota/recommend?provider=claude&linuxHost=dev-host-01`, {
       headers: { Authorization: `Bearer ${nodeToken}` },
     });
     const recAfterErrJson = (await recAfterErr.json()) as any;
-    assert.equal(recAfterErrJson.recommended.id, 'local:dev-162:agentic:claude');
+    assert.equal(recAfterErrJson.recommended.id, 'local:dev-host-01:fqd-worker:claude');
 
     // Revoke node token -> 401
     const revResp = await fetch(`${base}/api/nodes/tokens/${tokRec.id}`, {
@@ -190,7 +190,7 @@ async function run() {
     assert.equal(csrfPost.status, 403, 'Cross-origin non-JSON POST must be blocked');
 
     // 8. Timed hold on local_linux via /api/accounts/:id/hold reflects in /api/local/usage
-    const holdLocal = await fetch(`${base}/api/accounts/${encodeURIComponent('local:dev-162:agentic:claude')}/hold`, {
+    const holdLocal = await fetch(`${base}/api/accounts/${encodeURIComponent('local:dev-host-01:fqd-worker:claude')}/hold`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
       body: JSON.stringify({ hold: 'airgap', ttlSeconds: 300, reason: 'Testing local hold' }),
@@ -200,7 +200,7 @@ async function run() {
     const usagePush = await fetch(`${base}/api/local/usage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
-      body: JSON.stringify({ linuxUser: 'agentic', linuxHost: 'dev-162', provider: 'claude', events: [] }),
+      body: JSON.stringify({ linuxUser: 'fqd-worker', linuxHost: 'dev-host-01', provider: 'claude', events: [] }),
     });
     assert.equal(usagePush.status, 200);
     const usagePushJson = (await usagePush.json()) as any;

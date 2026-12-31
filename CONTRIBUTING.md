@@ -13,7 +13,7 @@ Thanks for helping. Bug reports, provider fixes and documentation improvements a
 Requires Node.js 22 or 24.
 
 ```bash
-git clone https://github.com/piyushkumarjiit/FQD.git
+git clone https://github.com/caldvik/FQD.git
 cd FQD
 npm ci
 npm run build

@@ -1,5 +1,5 @@
 # LAN / LXC without a public domain: certificates come from Caddy's own internal CA.
-# SITE_ADDRESS may be a LAN IP or a local name (e.g. 192.168.1.20, fqd.example.test, localhost).
+# SITE_ADDRESS may be a LAN IP or a local name (e.g. 192.0.2.10, fqd.example.test, localhost).
 # Clients never send SNI for IP-literal URLs (RFC 6066), so tell Caddy which
 # certificate to serve when no SNI arrives; otherwise an IP SITE_ADDRESS fails
 # the TLS handshake with "tlsv1 alert internal error".

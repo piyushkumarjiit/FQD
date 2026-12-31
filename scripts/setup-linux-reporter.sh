@@ -33,7 +33,7 @@ usage() {
 Usage: sudo bash scripts/setup-linux-reporter.sh --fqd-url URL --token TOKEN [options]
 
 Required:
-  --fqd-url URL        Base FQD URL (e.g. https://192.168.2.184)
+  --fqd-url URL        Base FQD URL (e.g. https://192.0.2.10)
   --token TOKEN        LOCAL_INGEST_TOKEN configured on the FQD server
 
 Options:
@@ -193,7 +193,7 @@ elif [[ "$TEST_MODE" != "1" ]]; then
   fi
 fi
 
-# Record pool user list in FQD config (replaces /etc/firstmate/gpro-pool.conf)
+# Record pool user list in FQD config
 if [[ -n "$USERS" || "${#TARGET_USERS[@]}" -gt 0 || ! -e "${ETC_DIR}/agy-users.conf" ]]; then
   if [[ "$TEST_MODE" != "1" ]]; then
     install -m 0644 -o root -g root /dev/null "${ETC_DIR}/agy-users.conf"

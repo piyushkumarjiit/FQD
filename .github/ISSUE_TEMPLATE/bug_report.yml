@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: FQD version or commit
-      placeholder: ghcr.io/piyushkumarjiit/fqd:latest (image digest) or commit SHA
+      placeholder: ghcr.io/caldvik/fqd:latest (image digest) or commit SHA
     validations:
       required: true
   - type: dropdown

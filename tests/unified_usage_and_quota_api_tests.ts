@@ -31,7 +31,7 @@ function runTests() {
   assert.ok(priced !== null && Math.abs(priced - 2.25) < 0.001, `Expected ~$2.25, got ${priced}`);
 
   const unpriced = computeEstimatedCostUsd(
-    { model: 'gemini-4-neon-medium', inputTokens: 500_000, outputTokens: 50_000, cacheReadTokens: 0 },
+    { model: 'gemini-2.5-flash-lite', inputTokens: 500_000, outputTokens: 50_000, cacheReadTokens: 0 },
     rateMap
   );
   assert.equal(unpriced, null, 'Unpriced model should return null instead of 0');
@@ -50,20 +50,20 @@ function runTests() {
     const nextReset = now + 5 * 3600_000;
 
     const acc: ServerAccount = {
-      id: 'local:192.168.2.162:soniya:antigravity',
-      name: 'soniya@192.168.2.162',
+      id: 'local:203.0.113.10:worker-a:antigravity',
+      name: 'worker-a@203.0.113.10',
       providerType: 'antigravity',
       plan: 'pro',
-      email: 'soniyagemini0@gmail.com',
+      email: 'worker-a@example.com',
       orderIndex: 0,
       isActive: true,
       readOnly: true,
-      linuxUser: 'soniya',
-      linuxHost: '192.168.2.162',
+      linuxUser: 'worker-a',
+      linuxHost: '203.0.113.10',
       lastStatus: 'ok',
       createdAt: new Date(now - 86_400_000).toISOString(),
       latestSnapshot: {
-        accountId: 'local:192.168.2.162:soniya:antigravity',
+        accountId: 'local:203.0.113.10:worker-a:antigravity',
         providerType: 'antigravity',
         planName: 'pro',
         status: 'ok',
@@ -78,10 +78,10 @@ function runTests() {
         requestId: 'req-1',
         ts: prevReset - 300_000,
         accountId: acc.id,
-        linuxUser: 'soniya',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'worker-a',
+        linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        model: 'gemini-4-hydrogen-medium',
+        model: 'gemini-2.5-pro',
         inputTokens: 100_000,
         outputTokens: 20_000,
         cacheReadTokens: 0,
@@ -110,12 +110,12 @@ function runTests() {
     // 3. Agent Quota API: account + model, email + model, recommendQuotaAccount
     const acc2: ServerAccount = {
       ...acc,
-      id: 'local:192.168.2.162:deepak:antigravity',
-      name: 'deepak@192.168.2.162',
-      email: 'deepakgemini0@gmail.com',
-      linuxUser: 'deepak',
+      id: 'local:203.0.113.10:worker-b:antigravity',
+      name: 'worker-b@203.0.113.10',
+      email: 'worker-b@example.com',
+      linuxUser: 'worker-b',
       latestSnapshot: {
-        accountId: 'local:192.168.2.162:deepak:antigravity',
+        accountId: 'local:203.0.113.10:worker-b:antigravity',
         providerType: 'antigravity',
         planName: 'pro',
         status: 'ok',
@@ -129,16 +129,16 @@ function runTests() {
     store.upsertAccount(acc2);
 
     const view = buildQuotaView([acc, acc2], undefined, now);
-    const byEmailModel = filterQuotaView(view, { email: 'deepakgemini0@gmail.com', model: 'gemini-2.5-pro' }, now);
+    const byEmailModel = filterQuotaView(view, { email: 'worker-b@example.com', model: 'gemini-2.5-pro' }, now);
     assert.equal(byEmailModel.accounts.length, 1);
     assert.equal(byEmailModel.accounts[0].modelRemainingPct, 95);
     assert.equal(byEmailModel.accounts[0].modelWindows?.[0].id, 'gemini_5h');
 
-    const byAcc3p = filterQuotaView(view, { account: 'deepak@192.168.2.162', model: 'claude-sonnet-4' }, now);
+    const byAcc3p = filterQuotaView(view, { account: 'worker-b@203.0.113.10', model: 'claude-sonnet-4' }, now);
     assert.equal(byAcc3p.accounts.length, 1);
     assert.equal(byAcc3p.accounts[0].modelRemainingPct, 10);
 
-    const recGemini = recommendQuotaAccount(view, { model: 'gemini-2.5-pro', minRemainingPct: 92 }, now);
+    const recGemini = recommendQuotaAccount(view, { model: 'gemini-2.5-pro', minRemainingPct: 92, source: 'local_linux' }, now);
     assert.equal(recGemini.recommended?.id, acc2.id);
 
     const recClaude = recommendQuotaAccount(view, { model: 'claude-sonnet-4', minRemainingPct: 50 }, now);
@@ -147,11 +147,11 @@ function runTests() {
     // 4. Historical Codex/Gemini uncached input normalization & dailySeries
     const codexAcc: ServerAccount = {
       ...acc,
-      id: 'local:192.168.2.162:piyush:chatgpt',
-      name: 'piyush@192.168.2.162 (codex)',
+      id: 'local:203.0.113.10:worker-c:chatgpt',
+      name: 'worker-c@203.0.113.10 (codex)',
       providerType: 'chatgpt',
-      linuxUser: 'piyush',
-      linuxHost: '192.168.2.162',
+      linuxUser: 'worker-c',
+      linuxHost: '203.0.113.10',
     };
     store.upsertAccount(codexAcc);
     store.recordLocalUsage([
@@ -159,8 +159,8 @@ function runTests() {
         requestId: 'codex-hist-1',
         ts: now - 3600_000,
         accountId: codexAcc.id,
-        linuxUser: 'piyush',
-        linuxHost: '192.168.2.162',
+        linuxUser: 'worker-c',
+        linuxHost: '203.0.113.10',
         provider: 'chatgpt',
         model: 'gpt-5-codex',
         inputTokens: 1000, // historical OpenAI/Codex raw input includes 800 cacheRead

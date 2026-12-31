@@ -193,8 +193,8 @@ export function App() {
 
         <footer className="app-footer">
           <span>FQD · Fleet Quota Display</span>
-          <a href="https://github.com/piyushkumarjiit/FQD" target="_blank" rel="noreferrer">GitHub</a>
-          <a href="https://github.com/piyushkumarjiit/FQD#readme" target="_blank" rel="noreferrer">Documentation</a>
+          <a href="https://github.com/caldvik/FQD" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://github.com/caldvik/FQD#readme" target="_blank" rel="noreferrer">Documentation</a>
           <span>MIT License</span>
         </footer>
       </div>

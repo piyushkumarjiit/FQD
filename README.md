@@ -7,7 +7,7 @@
 **Self-hosted quota monitoring and routing control for pools of AI subscription accounts behind CLIProxy and LiteLLM.**
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
-<img src="https://img.shields.io/badge/Docker-ghcr.io%2Fpiyushkumarjiit%2Ffqd-2496ed?logo=docker&logoColor=white" alt="Docker image" />
+<img src="https://img.shields.io/badge/Docker-ghcr.io%2Fcaldvik%2Ffqd-2496ed?logo=docker&logoColor=white" alt="Docker image" />
 <img src="https://img.shields.io/badge/Gateways-CLIProxy%20·%20LiteLLM-38bdf8" alt="Supported gateways" />
 
 <br/><br/>
@@ -53,7 +53,7 @@ docker run -d --name fqd -p 1455:1455 \
   -e ADMIN_PASSWORD="$(openssl rand -hex 32)" \
   -e APP_SECRET="$(openssl rand -hex 32)" \
   -v fqd-data:/app/data \
-  ghcr.io/piyushkumarjiit/fqd:latest
+  ghcr.io/caldvik/fqd:latest
 ```
 
 Open `http://localhost:1455` and sign in with `ADMIN_PASSWORD`. FQD refuses to start with weak or placeholder secrets.
@@ -63,7 +63,7 @@ Keep `APP_SECRET` safe: it encrypts the stored account credentials, and changing
 ### Docker Compose (with HTTPS)
 
 ```bash
-git clone https://github.com/piyushkumarjiit/FQD.git
+git clone https://github.com/caldvik/FQD.git
 cd FQD
 cp .env.example .env            # set ADMIN_PASSWORD, APP_SECRET, SITE_ADDRESS
 mkdir -p data && sudo chown -R 1000:1000 data
@@ -114,7 +114,7 @@ To set up the event-driven Linux reporter on a single- or multi-user Linux host 
 
 ```bash
 sudo bash scripts/setup-linux-reporter.sh \
-  --fqd-url https://192.168.2.184 \
+  --fqd-url https://192.0.2.10 \
   --token "$LOCAL_INGEST_TOKEN" \
   --ca-cert /path/to/caddy-root.crt \
   --users user1,user2
@@ -297,7 +297,7 @@ Agents can query FQD directly instead of polling upstream providers (100% passiv
 ```bash
 # Check per-provider remaining quota (excluding non-pool users, filtered to a model)
 curl -H "Authorization: Bearer $API_TOKEN" \
-  "http://localhost:1455/api/quota/providers?provider=antigravity&model=gemini-4-neon-medium&excludeLinuxUser=agentic"
+  "http://localhost:1455/api/quota/providers?provider=antigravity&model=gemini-2.5-pro&excludeLinuxUser=svc-runner"
 
 # Check a specific account + model (maps model to its exact window, e.g. gemini_5h/gemini_weekly)
 curl -H "Authorization: Bearer $API_TOKEN" \
@@ -422,4 +422,4 @@ FQD is a substantially refactored derivative of [AI Limits Tracker](https://gith
 
 ## License
 
-[MIT](LICENSE) © 2026 [Piyush Kumar](https://github.com/piyushkumarjiit). Portions © 2026 Rauan.
+[MIT](LICENSE) © 2026 Caldvik LLC. Portions © 2026 Rauan.

@@ -739,25 +739,25 @@ async function runTests() {
     const futureIso = new Date(now + 3600_000).toISOString();
     const pastIso = new Date(now - 600_000).toISOString();
 
-    // 1. Local AGY pool account (piyushk): gemini healthy 80%, 3p exhausted 0%
+    // 1. Local AGY pool account (worker-a): gemini healthy 80%, 3p exhausted 0%
     store.upsertAccount({
-      id: 'local:h1:piyushk:antigravity',
-      name: 'piyushk@h1 (agy)',
+      id: 'local:h1:worker-a:antigravity',
+      name: 'worker-a@h1 (agy)',
       providerType: 'antigravity',
       orderIndex: 0,
       isActive: true,
       readOnly: true,
-      linuxUser: 'piyushk',
+      linuxUser: 'worker-a',
       linuxHost: 'h1',
       createdAt: now - 10_000,
       lastStatus: 'ok',
       lastSuccessAt: new Date(now - 60_000).toISOString(),
       latestSnapshot: {
-        accountId: 'local:h1:piyushk:antigravity',
+        accountId: 'local:h1:worker-a:antigravity',
         providerType: 'antigravity',
         status: 'ok',
         fetchedAt: new Date(now - 60_000).toISOString(),
-        availableModels: [{ id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon' }],
+        availableModels: [{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }],
         buckets: [
           {
             id: 'gemini_5h',
@@ -787,21 +787,21 @@ async function runTests() {
       },
     });
 
-    // 2. Local AGY non-pool account (agentic) — 8 days old, should be excluded via excludeLinuxUser=agentic
+    // 2. Local AGY non-pool account (svc-runner) — 8 days old, should be excluded via excludeLinuxUser=svc-runner
     store.upsertAccount({
-      id: 'local:h1:agentic:antigravity',
-      name: 'agentic@h1 (agy)',
+      id: 'local:h1:svc-runner:antigravity',
+      name: 'svc-runner@h1 (agy)',
       providerType: 'antigravity',
       orderIndex: 1,
       isActive: true,
       readOnly: true,
-      linuxUser: 'agentic',
+      linuxUser: 'svc-runner',
       linuxHost: 'h1',
       createdAt: now - 10_000,
       lastStatus: 'ok',
       lastSuccessAt: new Date(now - 8 * 86_400_000).toISOString(),
       latestSnapshot: {
-        accountId: 'local:h1:agentic:antigravity',
+        accountId: 'local:h1:svc-runner:antigravity',
         providerType: 'antigravity',
         status: 'ok',
         fetchedAt: new Date(now - 8 * 86_400_000).toISOString(),
@@ -903,24 +903,24 @@ async function runTests() {
       assertEquals(tosAcc?.nonOperationalReason, 'tos', 'TOS account classified as nonOperationalReason=tos');
       assertEquals(qAcc?.nonOperationalReason, 'quarantined', 'Generic quarantined account classified as nonOperationalReason=quarantined');
 
-      // ?excludeLinuxUser=agentic excludes agentic
-      const rExcl = await fetch(`${base}/api/quota/providers?provider=antigravity&excludeLinuxUser=agentic`, { headers: authHeaders });
+      // ?excludeLinuxUser=svc-runner excludes svc-runner
+      const rExcl = await fetch(`${base}/api/quota/providers?provider=antigravity&excludeLinuxUser=svc-runner`, { headers: authHeaders });
       const dExcl = (await rExcl.json()) as any;
-      assertEquals(dExcl.providers[0].accountsTotal, 1, 'excludeLinuxUser=agentic leaves 1 AGY account');
+      assertEquals(dExcl.providers[0].accountsTotal, 1, 'excludeLinuxUser=svc-runner leaves 1 AGY account');
       assertEquals(dExcl.providers[0].sources.local_linux, 1, 'local_linux count is 1');
       assert(dExcl.providers[0].buckets.some((b: any) => b.key === '3p_5h' && b.exhaustedCount === 1), '3p_5h exhausted bucket reflected in providers.buckets');
       assert(dExcl.providers[0].earliestResetAt !== null, 'Future earliestResetAt is populated');
 
-      // ?maxAgeSeconds=3600 marks 8-day-old agentic account as max_age_exceeded
-      const rAge = await fetch(`${base}/api/quota?provider=antigravity&linuxUser=agentic&maxAgeSeconds=3600`, { headers: authHeaders });
+      // ?maxAgeSeconds=3600 marks 8-day-old svc-runner account as max_age_exceeded
+      const rAge = await fetch(`${base}/api/quota?provider=antigravity&linuxUser=svc-runner&maxAgeSeconds=3600`, { headers: authHeaders });
       const dAge = (await rAge.json()) as any;
       assertEquals(dAge.accounts[0].operational, false, '8-day-old local account non-operational under maxAgeSeconds=3600');
       assertEquals(dAge.accounts[0].nonOperationalReason, 'max_age_exceeded', 'nonOperationalReason is max_age_exceeded');
 
-      // ?model=gemini-4-neon-medium keeps Neon-capable account even with 3p exhausted
-      const rModel = await fetch(`${base}/api/quota/providers?provider=antigravity&model=gemini-4-neon-medium&excludeLinuxUser=agentic`, { headers: authHeaders });
+      // ?model=gemini-2.5-pro keeps Gemini-capable account even with 3p exhausted
+      const rModel = await fetch(`${base}/api/quota/providers?provider=antigravity&model=gemini-2.5-pro&excludeLinuxUser=svc-runner`, { headers: authHeaders });
       const dModel = (await rModel.json()) as any;
-      assertEquals(dModel.providers[0].accountsTotal, 1, '?model=gemini-4-neon-medium retains Neon-capable account');
+      assertEquals(dModel.providers[0].accountsTotal, 1, '?model=gemini-2.5-pro retains Gemini-capable account');
 
       // ?minRemainingPct=50 rejected with 400 on /api/quota/providers
       const rMin = await fetch(`${base}/api/quota/providers?minRemainingPct=50`, { headers: authHeaders });
