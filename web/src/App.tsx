@@ -251,9 +251,9 @@ const Login: React.FC<{ onDone: () => void }> = ({ onDone }) => {
     <div className="login-box">
       <div className="card">
         <h2>Fleet Quota Display</h2>
-        <p className="muted small" style={{ margin: 0 }}>Enter master key or master password</p>
+        <p className="muted small" style={{ margin: 0 }}>Enter your FQD admin password</p>
         <form onSubmit={submit}>
-          <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Master password" aria-label="Master password" autoFocus />
+          <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Admin password" aria-label="Admin password" autoFocus />
           {err && <div className="banner danger" style={{ margin: 0 }}>{err}</div>}
           <button type="submit" className="btn primary" disabled={busy || !pass}>
             {busy ? 'Signing in…' : 'Sign in'}

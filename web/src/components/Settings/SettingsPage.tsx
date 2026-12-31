@@ -269,6 +269,8 @@ export const SettingsPage: React.FC<{
     try {
       await api.setInterval(min);
       await reload();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not change polling interval.');
     } finally {
       setBusy(false);
     }
@@ -994,6 +996,8 @@ export const SettingsPage: React.FC<{
                     await api.updateSettings({ cpaActiveOnlyPolling: e.target.checked });
                     await reload();
                     notify(`Skip idle CLIProxy accounts ${e.target.checked ? 'enabled' : 'disabled'}.`);
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : 'Could not update setting.');
                   } finally {
                     setBusy(false);
                   }
@@ -1071,7 +1075,7 @@ export const SettingsPage: React.FC<{
                 rows={2}
                 className="inp"
                 style={{ width: '100%', fontFamily: 'ui-monospace, Consolas, monospace' }}
-                placeholder="One IP or CIDR per line (e.g. 192.168.2.162)"
+                placeholder="One IP or CIDR per line (e.g. 192.0.2.10)"
                 value={allowText}
                 onChange={(e) => setAllowText(e.target.value)}
               />
@@ -1113,7 +1117,7 @@ export const SettingsPage: React.FC<{
               <input
                 className="inp"
                 style={{ flex: 1 }}
-                placeholder="Machine label (e.g. dev-162)"
+                placeholder="Machine label (e.g. dev-host-01)"
                 value={newTokenLabel}
                 onChange={(e) => setNewTokenLabel(e.target.value)}
               />
@@ -1130,6 +1134,8 @@ export const SettingsPage: React.FC<{
                     const list = await api.nodeTokens();
                     setNodeTokens(list.tokens);
                     notify(`Created token for ${res.record.label}`);
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : 'Could not create token.');
                   } finally {
                     setBusy(false);
                   }
@@ -1162,6 +1168,8 @@ export const SettingsPage: React.FC<{
                         const list = await api.nodeTokens();
                         setNodeTokens(list.tokens);
                         notify(`Revoked token ${t.label}`);
+                      } catch (err) {
+                        notify(err instanceof Error ? err.message : 'Could not revoke token.');
                       } finally {
                         setBusy(false);
                       }

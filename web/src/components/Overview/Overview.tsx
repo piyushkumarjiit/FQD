@@ -214,11 +214,10 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
     .sort((a, b) => (bindingOf(a)?.remaining ?? 100) - (bindingOf(b)?.remaining ?? 100));
 
   const operationalCount = accounts.filter((a) => status(a) === 'healthy').length;
-  const claudeCount = accounts.filter((a) => a.providerType === 'claude').length;
   const tosCount = tosAccounts.length;
   const famCounts = pooledGroups.map(([n, g]) => `${g.accounts.length} ${n}`).join(' · ');
   const accountsSub = accounts.length
-    ? `${operationalCount} operational · ${claudeCount ? `${claudeCount} Claude · ` : ''}${tosCount ? `${tosCount} TOS` : famCounts}`
+    ? `${operationalCount} operational · ${tosCount ? `${tosCount} TOS` : famCounts}`
     : 'No accounts yet';
 
   const tile = (lbl: string, val: React.ReactNode, sub: string, link: string, color?: string) => (
