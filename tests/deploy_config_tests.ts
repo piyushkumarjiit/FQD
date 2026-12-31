@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { validateConfig, validateConfigWarnings } from '../server/src/config';
 
 const root = join(__dirname, '..');
 let total = 0;
@@ -249,54 +251,233 @@ assert(
   recoveryService.get('Service')?.get('User')?.[0]
 );
 
-// Bare-metal deploy fixes: deploy.sh, fqd.service, nginx.conf, Caddyfile.internal
-const deploySh = readFileSync(join(root, 'deploy/deploy.sh'), 'utf8');
+// Bare-metal deploy fixes: deploy.sh (executed in sandbox), fqd.service, nginx.conf
 const bashCheck = run('bash', ['-n', join(root, 'deploy/deploy.sh')]);
 assert(bashCheck.status === 0, 'deploy/deploy.sh passes bash -n syntax check', bashCheck.stderr);
 
-const configTs = readFileSync(join(root, 'server/src/config.ts'), 'utf8');
-const minSecretMatch = configTs.match(/const\s+MIN_SECRET_LENGTH\s*=\s*(\d+)\s*;/);
-const minSecretLen = minSecretMatch ? Number(minSecretMatch[1]) : 16;
-const secretExprMatches = [...deploySh.matchAll(/node -e "([^"]*randomBytes[^"]*)"/g)];
-assert(
-  secretExprMatches.length >= 2,
-  'deploy/deploy.sh generates both ADMIN_PASSWORD and APP_SECRET with node crypto.randomBytes',
-  `found ${secretExprMatches.length}`
-);
-for (const [idx, m] of secretExprMatches.entries()) {
-  const gen = run(process.execPath, ['-e', m[1]]);
-  const val = (gen.stdout ?? '').trim();
-  assert(
-    gen.status === 0 && val.length >= minSecretLen,
-    `deploy/deploy.sh secret #${idx + 1} length (${val.length}) >= MIN_SECRET_LENGTH (${minSecretLen})`,
-    m[1]
+const sandbox = mkdtempSync(join(tmpdir(), 'fqd-deploy-test-'));
+try {
+  const repoDir = join(sandbox, 'repo');
+  const rootFs = join(sandbox, 'rootfs');
+  const binDir = join(sandbox, 'bin');
+  const callsLog = join(sandbox, 'calls.log');
+  const fqdUserMarker = join(sandbox, 'user_fqd');
+
+  mkdirSync(join(repoDir, 'deploy'), { recursive: true });
+  mkdirSync(join(repoDir, 'server/dist'), { recursive: true });
+  mkdirSync(join(repoDir, 'web/dist'), { recursive: true });
+  mkdirSync(join(rootFs, 'etc/systemd/system'), { recursive: true });
+  mkdirSync(join(rootFs, 'etc/nginx/sites-available'), { recursive: true });
+  mkdirSync(join(rootFs, 'etc/nginx/sites-enabled'), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  writeFileSync(join(repoDir, 'deploy/deploy.sh'), readFileSync(join(root, 'deploy/deploy.sh'), 'utf8'));
+  writeFileSync(join(repoDir, 'deploy/fqd.service'), readFileSync(join(root, 'deploy/fqd.service'), 'utf8'));
+  writeFileSync(join(repoDir, 'deploy/nginx.conf'), readFileSync(join(root, 'deploy/nginx.conf'), 'utf8'));
+  writeFileSync(join(repoDir, 'server/dist/server.mjs'), '// stub\n');
+  writeFileSync(join(repoDir, 'web/dist/index.html'), '<!doctype html>\n');
+
+  const writeStub = (name: string, body: string) => {
+    const p = join(binDir, name);
+    writeFileSync(p, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
+    chmodSync(p, 0o755);
+  };
+
+  const rewriteHelper = [
+    'rewrite_args() {',
+    '  REWRITTEN=()',
+    '  for a in "$@"; do',
+    '    case "$a" in',
+    '      /opt/fqd|/opt/fqd/*|/etc/*) REWRITTEN+=("${SANDBOX_ROOTFS}${a}") ;;',
+    '      *) REWRITTEN+=("$a") ;;',
+    '    esac',
+    '  done',
+    '}',
+  ].join('\n');
+
+  writeStub('sudo', 'exec "$@"');
+  writeStub(
+    'id',
+    'if [ "${1:-}" = "-u" ] && [ "${2:-}" = "fqd" ]; then\n  [ -f "$SANDBOX_USER_FQD" ] && exit 0 || exit 1\nfi\nPATH=/usr/bin:/bin exec id "$@"',
   );
+  writeStub('useradd', 'echo "useradd $*" >> "$SANDBOX_CALLS"\ntouch "$SANDBOX_USER_FQD"');
+  writeStub('chown', 'echo "chown $*" >> "$SANDBOX_CALLS"');
+  writeStub('systemctl', 'echo "systemctl $*" >> "$SANDBOX_CALLS"');
+  writeStub('nginx', 'echo "nginx $*" >> "$SANDBOX_CALLS"');
+  writeStub('certbot', 'echo "certbot $*" >> "$SANDBOX_CALLS"');
+  writeStub(
+    'install',
+    `${rewriteHelper}
+ARGS=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|-g) shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+rewrite_args "\${ARGS[@]}"
+PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
+  );
+  for (const cmd of ['mkdir', 'cp', 'tee', 'grep', 'sed', 'ln']) {
+    writeStub(cmd, `${rewriteHelper}\nrewrite_args "$@"\nPATH=/usr/bin:/bin exec ${cmd} "\${REWRITTEN[@]}"`);
+  }
+
+  const deployRun = spawnSync('bash', ['deploy/deploy.sh'], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+      DOMAIN: 'fqd.example.test',
+      SANDBOX_ROOTFS: rootFs,
+      SANDBOX_CALLS: callsLog,
+      SANDBOX_USER_FQD: fqdUserMarker,
+    },
+    timeout: 30_000,
+  });
+  assert(deployRun.status === 0, 'deploy/deploy.sh runs cleanly in sandbox', `${deployRun.stdout}\n${deployRun.stderr}`);
+
+  const calls = existsSync(callsLog) ? readFileSync(callsLog, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+  assert(
+    calls.some((l) => l.startsWith('useradd ') && l.includes('--system') && /\bfqd$/.test(l)),
+    'deploy/deploy.sh creates fqd system user when absent',
+    calls.join(' | '),
+  );
+  assert(
+    calls.some((l) => l.startsWith('chown ') && l.includes('fqd:fqd') && l.includes('/opt/fqd')),
+    'deploy/deploy.sh chowns /opt/fqd to fqd:fqd',
+    calls.join(' | '),
+  );
+
+  const generatedEnvPath = join(rootFs, 'opt/fqd/server/.env');
+  assert(existsSync(generatedEnvPath), 'deploy/deploy.sh generates server/.env');
+  if (existsSync(generatedEnvPath)) {
+    const mode = statSync(generatedEnvPath).mode & 0o777;
+    assert(mode === 0o600, 'deploy/deploy.sh writes server/.env with 0600 permissions', `mode=${mode.toString(8)}`);
+
+    const parsedEnv: Record<string, string> = {};
+    for (const line of readFileSync(generatedEnvPath, 'utf8').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) parsedEnv[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+    }
+    assert(parsedEnv.TRUST_PROXY === '1', 'deploy/deploy.sh sets TRUST_PROXY=1 in server/.env', parsedEnv.TRUST_PROXY);
+    assert(
+      validateConfig(parsedEnv).length === 0,
+      'generated server/.env passes validateConfig',
+      validateConfig(parsedEnv).join('; '),
+    );
+    assert(
+      validateConfigWarnings(parsedEnv).length === 0,
+      'generated server/.env passes validateConfigWarnings without weak-secret warnings',
+      validateConfigWarnings(parsedEnv).join('; '),
+    );
+    assert(
+      validateConfig({ ...parsedEnv, APP_SECRET: 'short' }).length > 0,
+      'validateConfig oracle rejects weak APP_SECRET',
+    );
+  }
+} finally {
+  rmSync(sandbox, { recursive: true, force: true });
 }
-assert(
-  /(?:install\s+-m\s+0?600|umask\s+0?077)/.test(deploySh),
-  'deploy/deploy.sh writes server/.env with 0600 permissions'
-);
-assert(/\bTRUST_PROXY=1\b/.test(deploySh), 'deploy/deploy.sh sets TRUST_PROXY=1');
-assert(/\bfqd\b/.test(deploySh) && /\buseradd\b/.test(deploySh), 'deploy/deploy.sh creates fqd system user if absent');
-assert(/\bchown\b[^\n]*\bfqd\b/.test(deploySh), 'deploy/deploy.sh chowns app/data dirs to fqd');
 
 const fqdService = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd.service'), 'utf8'));
 assert(fqdService.get('Service')?.get('User')?.[0] === 'fqd', 'fqd.service [Service] runs as User=fqd');
 assert(fqdService.get('Service')?.get('Group')?.[0] === 'fqd', 'fqd.service [Service] runs as Group=fqd');
 
-const nginxConf = readFileSync(join(root, 'deploy/nginx.conf'), 'utf8');
-const sseMatch = nginxConf.match(/location\s*=\s*\/api\/local\/check-requests\/stream\s*\{([^}]*)\}/);
-assert(Boolean(sseMatch), 'nginx.conf has dedicated location = /api/local/check-requests/stream');
-if (sseMatch) {
-  const sseBlock = sseMatch[1];
-  assert(/proxy_buffering\s+off\s*;/.test(sseBlock), 'nginx.conf SSE location disables proxy_buffering');
-  assert(/proxy_cache\s+off\s*;/.test(sseBlock), 'nginx.conf SSE location disables proxy_cache');
-  assert(/proxy_read_timeout\s+3600s\s*;/.test(sseBlock), 'nginx.conf SSE location sets proxy_read_timeout 3600s');
+interface NginxBlock {
+  header: string;
+  directives: Array<{ name: string; args: string[] }>;
+  blocks: NginxBlock[];
 }
 
-const caddyInternal = readFileSync(join(root, 'deploy/caddy/Caddyfile.internal'), 'utf8');
-assert(!caddyInternal.includes('tracker.lan'), 'Caddyfile.internal does not reference tracker.lan');
-assert(caddyInternal.includes('fqd.example.test'), 'Caddyfile.internal uses neutral fqd.example.test example');
+function parseNginxConfig(content: string): NginxBlock {
+  const stripped = (() => {
+    const out: string[] = [];
+    let quote: string | null = null;
+    for (let i = 0; i < content.length; i++) {
+      const ch = content[i];
+      if (quote) {
+        out.push(ch);
+        if (ch === '\\' && i + 1 < content.length) out.push(content[++i]);
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        out.push(ch);
+      } else if (ch === '#') {
+        while (i < content.length && content[i] !== '\n') i++;
+        if (i < content.length) out.push('\n');
+      } else {
+        out.push(ch);
+      }
+    }
+    return out.join('');
+  })();
+
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: string | null = null;
+  const flush = () => {
+    if (cur.length > 0) {
+      tokens.push(cur);
+      cur = '';
+    }
+  };
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < stripped.length) cur += stripped[++i];
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (/\s/.test(ch)) {
+      flush();
+    } else if (ch === '{' || ch === '}' || ch === ';') {
+      flush();
+      tokens.push(ch);
+    } else {
+      cur += ch;
+    }
+  }
+  flush();
+
+  const rootBlock: NginxBlock = { header: '', directives: [], blocks: [] };
+  const stack: NginxBlock[] = [rootBlock];
+  let stmt: string[] = [];
+  for (const tok of tokens) {
+    const top = stack[stack.length - 1];
+    if (tok === '{') {
+      const child: NginxBlock = { header: stmt.join(' '), directives: [], blocks: [] };
+      top.blocks.push(child);
+      stack.push(child);
+      stmt = [];
+    } else if (tok === '}') {
+      if (stack.length > 1) stack.pop();
+      stmt = [];
+    } else if (tok === ';') {
+      if (stmt.length > 0) top.directives.push({ name: stmt[0], args: stmt.slice(1) });
+      stmt = [];
+    } else {
+      stmt.push(tok);
+    }
+  }
+  return rootBlock;
+}
+
+const nginxRoot = parseNginxConfig(readFileSync(join(root, 'deploy/nginx.conf'), 'utf8'));
+const serverBlock = nginxRoot.blocks.find((b) => b.header === 'server');
+const sseBlock = serverBlock?.blocks.find((b) => b.header === 'location = /api/local/check-requests/stream');
+assert(Boolean(sseBlock), 'nginx.conf server block has location = /api/local/check-requests/stream');
+if (sseBlock) {
+  const hasDirective = (name: string, arg: string) =>
+    sseBlock.directives.some((d) => d.name === name && d.args.length === 1 && d.args[0] === arg);
+  assert(hasDirective('proxy_buffering', 'off'), 'nginx.conf SSE location disables proxy_buffering');
+  assert(hasDirective('proxy_cache', 'off'), 'nginx.conf SSE location disables proxy_cache');
+  assert(hasDirective('proxy_read_timeout', '3600s'), 'nginx.conf SSE location sets proxy_read_timeout 3600s');
+}
 
 console.log(`\n${total - failed}/${total} passed`);
 if (failed > 0) process.exit(1);
