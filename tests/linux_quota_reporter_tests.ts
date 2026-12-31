@@ -597,7 +597,7 @@ async function run() {
     }
 
     const permIneligibleTui = [
-      'Gemini Hydrogen · medium⚠ Eligibility Check',
+      'Gemini 2.5 Pro · medium⚠ Eligibility Check',
       '  ⎿  Eligibility check failed: This account is not eligible for Antigravity.',
     ].join('\n');
     const permRes = classifyAgyExitTail(permIneligibleTui, { interactive: true });
@@ -612,10 +612,10 @@ async function run() {
     // A healthy interactive session whose worker later prints a real refusal log (after agy's
     // prompt footer is redrawn for the first turn) must not be flagged either.
     const healthySession = [
-      '? for shortcuts\t\t  Gemini Hydrogen (Medium)',
+      '? for shortcuts\t\t  Gemini 2.5 Pro (Medium)',
       '/home/worker/repo',
       '',
-      '? for shortcutsGemini Hydrogen · medium',
+      '? for shortcutsGemini 2.5 Pro · medium',
       sanitizeTui(readFileSync(join(process.cwd(), 'tests/fixtures/agy-tui/GLDMES.log'), 'utf8')),
     ].join('\n');
     assert.equal(classifyAgyExitTail(healthySession, { interactive: true }).status, 'error');

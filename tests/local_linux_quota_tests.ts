@@ -381,10 +381,10 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'neon-user',
+        linuxUser: 'pro-user',
         linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'neon@example.com',
+        email: 'pro-user@example.com',
         status: 'ok',
         buckets: [
           { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 80, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
@@ -399,10 +399,10 @@ async function run() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localIngestToken}` },
       body: JSON.stringify({
-        linuxUser: 'hydro-user',
+        linuxUser: 'flash-user',
         linuxHost: '203.0.113.10',
         provider: 'antigravity',
-        email: 'hydro@example.com',
+        email: 'flash-user@example.com',
         status: 'ok',
         buckets: [
           { id: 'gemini_weekly', label: 'gemini weekly', family: 'gemini', windowType: 'weekly_7d', remainingPct: 90, resetsAt: new Date(nowMs + 48 * 3600000).toISOString() },
@@ -417,9 +417,9 @@ async function run() {
     assert.equal(modelFilterResp.status, 200);
     const modelFilterBody = (await modelFilterResp.json()) as any;
     assert.equal(modelFilterBody.candidates.length, 1);
-    assert.equal(modelFilterBody.candidates[0].linuxUser, 'neon-user');
-    const neonWin5h = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'gemini_5h');
-    assert.equal(neonWin5h.reason, 'quota info unavailable');
+    assert.equal(modelFilterBody.candidates[0].linuxUser, 'pro-user');
+    const proWin5h = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'gemini_5h');
+    assert.equal(proWin5h.reason, 'quota info unavailable');
     const veoWin = modelFilterBody.candidates[0].windows.find((w: any) => w.id === 'other_veo_models_weekly');
     assert.ok(veoWin, 'other_<slug>_weekly id must be preserved');
 
