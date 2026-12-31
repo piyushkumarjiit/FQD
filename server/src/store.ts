@@ -1,11 +1,11 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { StatPoint } from '../../src/services/stats';
+import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
 import { CpaWatermarkStore } from './cpaWatermarkStore';
 import type { ManualHoldType } from './cpaWatermarkTypes';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import type { AccountCredentials, AccountEntity, AlertKind, AlertLogEntry, UsageSnapshot } from '../../src/models/types';
-import type { StatPoint } from '../../src/services/stats';
 import type { CpaLink } from '../../src/services/cpa/reconcile';
 import type { LinkRoutingState } from '../../src/services/cpa/types';
 import {
@@ -14,11 +14,8 @@ import {
   validateRoutingConfig,
 } from '../../src/services/cpa/routingPlanner';
 import { validateAllowlistEntry } from './auth';
-
-export interface ServerAccount extends AccountEntity {
-  latestSnapshot?: UsageSnapshot;
-}
-
+/** Server-side account record including its most recent usage snapshot. */
+export type ServerAccount = AccountEntity & { latestSnapshot?: UsageSnapshot };
 export interface CpaManualHoldRecord {
   accountId: string;
   holdType: ManualHoldType;
@@ -62,38 +59,46 @@ function restrict(path: string, mode: number): void {
   }
 }
 
-/** Credentials are encrypted at rest with AES-256-GCM; the key comes from APP_SECRET. */
-class Vault {
-  private key: Buffer;
+/** AES-256-GCM credential vault keyed from APP_SECRET. */
+class CredentialVault {
+  private readonly primaryKey: Buffer;
   /** Pre-scrypt key (plain SHA-256); kept only to read records written by older versions. */
-  private legacyKey: Buffer;
-  constructor(secret: string) {
-    this.key = scryptSync(secret, 'ai-limits-vault-v2', 32);
+  private readonly legacyKey: Buffer;
+
+  public constructor(secret: string) {
+    this.primaryKey = scryptSync(secret, 'ai-limits-vault-v2', 32);
     this.legacyKey = createHash('sha256').update(`ai-limits-vault:${secret}`).digest();
-  }
-  encrypt(value: unknown): string {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
-    const data = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
-    return 'v2.' + [iv, cipher.getAuthTag(), data].map((b) => b.toString('base64')).join('.');
-  }
-  decrypt<T>(payload: string | null): T | null {
-    if (!payload) return null;
-    try {
-      const isV2 = payload.startsWith('v2.');
-      const [iv, tag, data] = (isV2 ? payload.slice(3) : payload).split('.').map((s) => Buffer.from(s, 'base64'));
-      const decipher = createDecipheriv('aes-256-gcm', isV2 ? this.key : this.legacyKey, iv, { authTagLength: 16 });
-      decipher.setAuthTag(tag);
-      return JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8'));
-    } catch {
-      return null;
-    }
-  }
-  isLegacy(payload: string | null): boolean {
+  } // end constructor
+
+  public encrypt(value: unknown): string {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.primaryKey, nonce);
+    const plaintext = Buffer.from(JSON.stringify(value), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v2.${[nonce, tag, ciphertext].map((part) => part.toString('base64')).join('.')}`;
+  } // end encrypt
+
+  public decrypt<T>(payload: string | null): T | null {
+    if (!payload) { return null; }
+    const isV2 = payload.startsWith('v2.');
+    const encoded = isV2 ? payload.slice(3) : payload;
+    const parts = encoded.split('.').map((s) => Buffer.from(s, 'base64'));
+    if (parts.length !== 3) { return null; }
+    const [iv, tag, data] = parts;
+    const key = isV2 ? this.primaryKey : this.legacyKey;
+    try { // decrypt AES-256-GCM payload
+      const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+      decipher.setAuthTag(tag); // Verify GCM auth tag before parsing JSON
+      const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      return JSON.parse(plain) as T;
+    } catch { return null; }
+  } // end decrypt
+
+  public isLegacy(payload: string | null): boolean {
     return Boolean(payload) && !payload!.startsWith('v2.');
   }
-}
-
+} // End of CredentialVault
 export interface CpaUsageRow {
   requestId: string;
   ts: number;
@@ -166,15 +171,15 @@ export interface UsageWindowHistoryRow {
   exhaustedAt: number | null;
 }
 
-export class Store {
-  private db: DatabaseSync;
-  private vault: Vault;
+/** SQLite persistence layer for accounts, encrypted credentials, history, alerts, and settings. */
+export class Store { // SQLite + encrypted vault
+  private readonly db: SqliteDatabase;
+  private readonly vault: CredentialVault;
   /**
    * Persistent store for CPA watermark engine state and audit history.
    */
   public readonly watermarkStore: CpaWatermarkStore;
-
-  constructor(baseDir: string, fileName: string, secret: string) {
+  public constructor(baseDir: string, fileName: string, secret: string) {
     const base = resolve(baseDir);
     const path = resolve(base, fileName);
     // Confine the database file to the data directory (no traversal, no null bytes)
@@ -185,42 +190,34 @@ export class Store {
     // directory too.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     restrict(dir, 0o700);
-    this.db = new DatabaseSync(path);
-    this.vault = new Vault(secret);
+    this.db = new SqliteDatabase(path);
+    this.vault = new CredentialVault(secret);
     this.watermarkStore = new CpaWatermarkStore(this.db);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS accounts (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        provider_type TEXT NOT NULL,
-        plan TEXT NOT NULL DEFAULT '',
-        email TEXT,
-        order_index INTEGER NOT NULL DEFAULT 0,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        last_sync_at TEXT,
-        last_status TEXT NOT NULL DEFAULT 'idle',
-        last_error TEXT,
-        created_at TEXT NOT NULL,
-        credentials TEXT,
-        latest_snapshot TEXT
-      );
-      CREATE TABLE IF NOT EXISTS history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        account_id TEXT NOT NULL,
-        t INTEGER NOT NULL,
-        session REAL,
-        weekly REAL
-      );
-      CREATE INDEX IF NOT EXISTS idx_history ON history(account_id, t);
-      CREATE TABLE IF NOT EXISTS alerts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        account_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
+    this.db.exec('PRAGMA journal_mode = WAL');
+    const coreTables = [
+      `CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, provider_type TEXT NOT NULL,
+        plan TEXT NOT NULL DEFAULT '', email TEXT, order_index INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1, last_sync_at TEXT, last_status TEXT NOT NULL DEFAULT 'idle',
+        last_error TEXT, created_at TEXT NOT NULL, credentials TEXT, latest_snapshot TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL,
+        t INTEGER NOT NULL, session REAL, weekly REAL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_history ON history(account_id, t)`,
+      `CREATE TABLE IF NOT EXISTS alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL,
+        kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS alert_state (
+        account_id TEXT PRIMARY KEY,
+        armed20 INTEGER NOT NULL DEFAULT 1, armed10 INTEGER NOT NULL DEFAULT 1, armed0 INTEGER NOT NULL DEFAULT 1
+      )`,
+      `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+    ];
+    for (const ddl of coreTables) this.db.exec(ddl);
+    const extendedSchema = `
       CREATE TABLE IF NOT EXISTS account_incidents (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         account_id TEXT NOT NULL,
@@ -234,13 +231,6 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_account_incidents_acct ON account_incidents(account_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_account_incidents_open ON account_incidents(account_id, cleared_at);
-      CREATE TABLE IF NOT EXISTS alert_state (
-        account_id TEXT PRIMARY KEY,
-        armed20 INTEGER NOT NULL DEFAULT 1,
-        armed10 INTEGER NOT NULL DEFAULT 1,
-        armed0 INTEGER NOT NULL DEFAULT 1
-      );
-      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cpa_links (
         account_id TEXT PRIMARY KEY,
         identity_key TEXT NOT NULL UNIQUE,
@@ -347,7 +337,8 @@ export class Store {
         outcome TEXT,
         prior_status TEXT
       );
-    `);
+    `;
+    this.db.exec(extendedSchema);
     // SQLite creates these with the process umask; the WAL/SHM siblings appear
     // once the journal is enabled. Tighten whichever exist now.
     for (const file of [path, `${path}-wal`, `${path}-shm`]) {
@@ -505,89 +496,88 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  } // end transaction
+
+  /** Map a SQLite accounts row into a ServerAccount model. */
+  private rowToAccount(row: Record<string, any>): ServerAccount {
+    const acct: ServerAccount = {
+      id: String(row.id),
+      name: String(row.name),
+      providerType: row.provider_type,
+      plan: row.plan ?? '',
+      email: row.email || undefined,
+      orderIndex: Number(row.order_index),
+      isActive: Boolean(row.is_active),
+      readOnly: Boolean(row.read_only) || undefined,
+      linuxUser: row.linux_user || undefined,
+      linuxHost: row.linux_host || undefined,
+      lastActiveAt: row.last_active_at || undefined,
+      lastSyncAt: row.last_sync_at || undefined,
+      lastStatus: row.last_status,
+      lastError: row.last_error || undefined,
+      createdAt: String(row.created_at),
+      latestSnapshot: row.latest_snapshot ? (JSON.parse(row.latest_snapshot) as UsageSnapshot) : undefined,
+    } satisfies ServerAccount;
+    return acct;
   }
 
-  private rowToAccount(r: any): ServerAccount {
-    return {
-      id: r.id,
-      name: r.name,
-      providerType: r.provider_type,
-      plan: r.plan,
-      email: r.email || undefined,
-      orderIndex: r.order_index,
-      isActive: Boolean(r.is_active),
-      readOnly: Boolean(r.read_only) || undefined,
-      linuxUser: r.linux_user || undefined,
-      linuxHost: r.linux_host || undefined,
-      lastActiveAt: r.last_active_at || undefined,
-      lastSyncAt: r.last_sync_at || undefined,
-      lastStatus: r.last_status,
-      lastError: r.last_error || undefined,
-      createdAt: r.created_at,
-      latestSnapshot: r.latest_snapshot ? JSON.parse(r.latest_snapshot) : undefined,
-    };
+  public listAccounts(): Array<ServerAccount> {
+    const stmt = this.db.prepare('SELECT * FROM accounts ORDER BY order_index ASC, created_at ASC');
+    return (stmt.all() as Array<Record<string, any>>).map((row) => this.rowToAccount(row));
   }
 
-  listAccounts(): ServerAccount[] {
-    return this.db
-      .prepare('SELECT * FROM accounts ORDER BY order_index ASC, created_at ASC')
-      .all()
-      .map((r) => this.rowToAccount(r));
+  public getAccount(id: string): ServerAccount | null {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as Record<string, any> | undefined;
+    return row ? this.rowToAccount(row) : null;
   }
 
-  getAccount(id: string): ServerAccount | null {
-    const r = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
-    return r ? this.rowToAccount(r) : null;
-  }
-
-  upsertAccount(a: ServerAccount): void {
-    const prev = a.latestSnapshot ? this.getAccount(a.id) : null;
-    this.db
-      .prepare(
-        `INSERT INTO accounts (id, name, provider_type, plan, email, order_index, is_active, read_only, linux_user, linux_host, last_active_at, last_sync_at, last_status, last_error, created_at, latest_snapshot)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name=excluded.name, provider_type=excluded.provider_type, plan=excluded.plan,
-           email=excluded.email, order_index=excluded.order_index, is_active=excluded.is_active,
-           read_only=excluded.read_only, linux_user=excluded.linux_user, linux_host=excluded.linux_host,
-           last_active_at=excluded.last_active_at, last_sync_at=excluded.last_sync_at,
-           last_status=excluded.last_status, last_error=excluded.last_error,
-           latest_snapshot=excluded.latest_snapshot`
-      )
-      .run(
-        a.id,
-        a.name,
-        a.providerType,
-        a.plan || '',
-        a.email ?? null,
-        a.orderIndex,
-        a.isActive ? 1 : 0,
-        a.readOnly ? 1 : 0,
-        a.linuxUser ?? null,
-        a.linuxHost ?? null,
-        a.lastActiveAt ?? null,
-        a.lastSyncAt ?? null,
-        a.lastStatus ?? 'idle',
-        a.lastError ?? null,
-        a.createdAt,
-        a.latestSnapshot ? JSON.stringify(a.latestSnapshot) : null
-      );
-    if (a.latestSnapshot) {
-      this.recordWindowSnapshot(a, prev?.latestSnapshot);
+  public upsertAccount(account: ServerAccount): void {
+    const prev = account.latestSnapshot ? this.getAccount(account.id) : null;
+    const sql = [
+      'INSERT INTO accounts (id, name, provider_type, plan, email, order_index, is_active, read_only, linux_user, linux_host, last_active_at, last_sync_at, last_status, last_error, created_at, latest_snapshot)',
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'ON CONFLICT(id) DO UPDATE SET',
+      'name=excluded.name, provider_type=excluded.provider_type, plan=excluded.plan,',
+      'email=excluded.email, order_index=excluded.order_index, is_active=excluded.is_active,',
+      'read_only=excluded.read_only, linux_user=excluded.linux_user, linux_host=excluded.linux_host,',
+      'last_active_at=excluded.last_active_at, last_sync_at=excluded.last_sync_at,',
+      'last_status=excluded.last_status, last_error=excluded.last_error,',
+      'latest_snapshot=excluded.latest_snapshot',
+    ].join(' ');
+    this.db.prepare(sql).run(
+      account.id,
+      account.name,
+      account.providerType,
+      account.plan || '',
+      account.email ?? null,
+      account.orderIndex,
+      account.isActive ? 1 : 0,
+      account.readOnly ? 1 : 0,
+      account.linuxUser ?? null,
+      account.linuxHost ?? null,
+      account.lastActiveAt ?? null,
+      account.lastSyncAt ?? null,
+      account.lastStatus ?? 'idle',
+      account.lastError ?? null,
+      account.createdAt,
+      account.latestSnapshot ? JSON.stringify(account.latestSnapshot) : null
+    );
+    if (account.latestSnapshot) {
+      this.recordWindowSnapshot(account, prev?.latestSnapshot);
     }
-  }
-
-  deleteAccount(id: string): void {
-    this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
-    this.db.prepare('DELETE FROM history WHERE account_id = ?').run(id);
-    this.db.prepare('DELETE FROM alerts WHERE account_id = ?').run(id);
-    this.db.prepare('DELETE FROM alert_state WHERE account_id = ?').run(id);
+  } // end upsertAccount
+  public deleteAccount(id: string): void {
+    for (const table of ['accounts', 'history', 'alerts', 'alert_state']) {
+      const col = table === 'accounts' ? 'id' : 'account_id';
+      this.db.prepare(`DELETE FROM ${table} WHERE ${col} = ?`).run(id);
+    }
     this.db.prepare('DELETE FROM cpa_links WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM cpa_manual_holds WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM local_usage WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM usage_window_history WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM account_incidents WHERE account_id = ?').run(id);
     this.db.prepare('DELETE FROM recovery_check_requests WHERE account_id = ?').run(id);
-  }
+  } // end deleteAccount
 
   getRecoveryCheckRequest(accountId: string): RecoveryCheckRequestRecord | null {
     const r = this.db
@@ -948,87 +938,90 @@ export class Store {
 
   deleteCpaLink(accountId: string): void {
     this.db.prepare('DELETE FROM cpa_links WHERE account_id = ?').run(accountId);
-  }
-
-  getCredentials(id: string): AccountCredentials | null {
-    const r = this.db.prepare('SELECT credentials FROM accounts WHERE id = ?').get(id) as any;
-    const creds = this.vault.decrypt<AccountCredentials>(r?.credentials ?? null);
+  } // end deleteCpaLink
+  public getCredentials(id: string): AccountCredentials | null {
+    const row = this.db.prepare('SELECT credentials FROM accounts WHERE id = ?').get(id) as { credentials?: string } | undefined;
+    const raw = row?.credentials ?? null;
+    const creds = this.vault.decrypt<AccountCredentials>(raw);
     // Transparent migration: re-encrypt records written with the legacy key
-    if (creds && this.vault.isLegacy(r.credentials)) this.setCredentials(id, creds);
+    if (creds && this.vault.isLegacy(raw)) this.setCredentials(id, creds);
     return creds;
-  }
-
-  setCredentials(id: string, creds: AccountCredentials): void {
-    this.db.prepare('UPDATE accounts SET credentials = ? WHERE id = ?').run(this.vault.encrypt(creds), id);
-  }
-
-  /** Stores a point only when the numbers changed or 30 min passed — keeps a year of history small. */
-  addHistory(accountId: string, t: number, session: number | null, weekly: number | null): void {
-    const last = this.db
-      .prepare('SELECT t, session, weekly FROM history WHERE account_id = ? ORDER BY t DESC LIMIT 1')
-      .get(accountId) as any;
-    if (last && last.session === session && last.weekly === weekly && t - last.t < 30 * 60 * 1000) return;
-    this.db.prepare('INSERT INTO history (account_id, t, session, weekly) VALUES (?, ?, ?, ?)').run(accountId, t, session, weekly);
-  }
-
-  history(sinceMs: number, accountId?: string): StatPoint[] {
-    const rows = accountId
-      ? this.db.prepare('SELECT account_id, t, session, weekly FROM history WHERE t >= ? AND account_id = ? ORDER BY t').all(sinceMs, accountId)
-      : this.db.prepare('SELECT account_id, t, session, weekly FROM history WHERE t >= ? ORDER BY t').all(sinceMs);
-    return (rows as any[]).map((r) => ({ accountId: r.account_id, t: r.t, session: r.session, weekly: r.weekly }));
-  }
-
-  pruneHistory(beforeMs: number): void {
-    this.db.prepare('DELETE FROM history WHERE t < ?').run(beforeMs);
-  }
-
-  logAlert(accountId: string, kind: AlertKind, title: string, body: string): void {
-    this.db
-      .prepare('INSERT INTO alerts (account_id, kind, title, body, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(accountId, kind, title, body, new Date().toISOString());
-  }
-
-  alerts(limit = 100): AlertLogEntry[] {
-    return (this.db.prepare('SELECT * FROM alerts ORDER BY id DESC LIMIT ?').all(limit) as any[]).map((r) => ({
-      id: r.id,
-      accountId: r.account_id,
-      kind: r.kind,
-      title: r.title,
-      body: r.body,
-      createdAt: r.created_at,
-    }));
-  }
-
-  clearAlerts(): void {
-    this.db.prepare('DELETE FROM alerts').run();
-  }
-
-  alertState(accountId: string): { armed20: boolean; armed10: boolean; armed0: boolean } {
-    const r = this.db.prepare('SELECT * FROM alert_state WHERE account_id = ?').get(accountId) as any;
-    return r
-      ? { armed20: !!r.armed20, armed10: !!r.armed10, armed0: !!r.armed0 }
-      : { armed20: true, armed10: true, armed0: true };
-  }
-
-  setAlertState(accountId: string, s: { armed20: boolean; armed10: boolean; armed0: boolean }): void {
-    this.db
-      .prepare(
-        `INSERT INTO alert_state (account_id, armed20, armed10, armed0) VALUES (?, ?, ?, ?)
-         ON CONFLICT(account_id) DO UPDATE SET armed20=excluded.armed20, armed10=excluded.armed10, armed0=excluded.armed0`
-      )
-      .run(accountId, s.armed20 ? 1 : 0, s.armed10 ? 1 : 0, s.armed0 ? 1 : 0);
-  }
-
-  getSetting(key: string): string | null {
-    const r = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as any;
-    return r?.value ?? null;
-  }
-
-  setSetting(key: string, value: string): void {
-    this.db
-      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value);
-  }
+  } // end getCredentials
+  public setCredentials(id: string, creds: AccountCredentials): void {
+    const encrypted = this.vault.encrypt(creds);
+    this.db.prepare('UPDATE accounts SET credentials = ? WHERE id = ?').run(encrypted, id);
+  } // end setCredentials
+  /** Record a history sample unless values are unchanged within the 30-minute dedupe window. */
+  public addHistory(accountId: string, t: number, session: number | null, weekly: number | null): void {
+    const prevSql = 'SELECT t, session, weekly FROM history WHERE account_id = ? ORDER BY t DESC LIMIT 1';
+    const prev = this.db.prepare(prevSql).get(accountId) as { t: number; session: number | null; weekly: number | null } | undefined;
+    const dedupeWindowMs = 30 * 60 * 1000;
+    if (prev && prev.session === session && prev.weekly === weekly && t - prev.t < dedupeWindowMs) {
+      return;
+    }
+    const insertSql = 'INSERT INTO history (account_id, t, session, weekly) VALUES (?, ?, ?, ?)';
+    this.db.prepare(insertSql).run(accountId, t, session, weekly);
+  } // end addHistory
+  public history(sinceMs: number, accountId?: string): Array<StatPoint> {
+    const sql = accountId
+      ? 'SELECT account_id, t, session, weekly FROM history WHERE t >= ? AND account_id = ? ORDER BY t'
+      : 'SELECT account_id, t, session, weekly FROM history WHERE t >= ? ORDER BY t';
+    const rows = (accountId ? this.db.prepare(sql).all(sinceMs, accountId) : this.db.prepare(sql).all(sinceMs)) as Array<{
+      account_id: string;
+      t: number;
+      session: number | null;
+      weekly: number | null;
+    }>;
+    return rows.map((row) => ({ accountId: row.account_id, t: row.t, session: row.session, weekly: row.weekly }));
+  } // end history
+  public pruneHistory(beforeMs: number): void { this.db.prepare('DELETE FROM history WHERE t < ?').run(beforeMs); }
+  public logAlert(accountId: string, kind: AlertKind, title: string, body: string): void {
+    const timestamp = new Date().toISOString();
+    this.db.prepare('INSERT INTO alerts (account_id, kind, title, body, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      accountId,
+      kind,
+      title,
+      body,
+      timestamp
+    );
+  } // end logAlert
+  public alerts(limit = 100): Array<AlertLogEntry> {
+    const rows = this.db.prepare('SELECT * FROM alerts ORDER BY id DESC LIMIT ?').all(limit) as Array<Record<string, any>>;
+    const entries: Array<AlertLogEntry> = [];
+    for (const row of rows) {
+      entries.push({
+        id: Number(row.id),
+        accountId: String(row.account_id),
+        kind: row.kind as AlertKind,
+        title: String(row.title),
+        body: String(row.body),
+        createdAt: String(row.created_at),
+      });
+    }
+    return entries;
+  } // end alerts
+  public clearAlerts(): void { this.db.prepare('DELETE FROM alerts').run(); }
+  public alertState(accountId: string): { armed20: boolean; armed10: boolean; armed0: boolean } {
+    const row = this.db.prepare('SELECT * FROM alert_state WHERE account_id = ?').get(accountId) as
+      | { armed20: number; armed10: number; armed0: number }
+      | undefined;
+    if (!row) return { armed20: true, armed10: true, armed0: true };
+    return { armed20: Boolean(row.armed20), armed10: Boolean(row.armed10), armed0: Boolean(row.armed0) };
+  } // end alertState
+  public setAlertState(accountId: string, state: { armed20: boolean; armed10: boolean; armed0: boolean }): void {
+    const sql =
+      'INSERT INTO alert_state (account_id, armed20, armed10, armed0) VALUES (?, ?, ?, ?) ' +
+      'ON CONFLICT(account_id) DO UPDATE SET armed20=excluded.armed20, armed10=excluded.armed10, armed0=excluded.armed0';
+    this.db.prepare(sql).run(accountId, state.armed20 ? 1 : 0, state.armed10 ? 1 : 0, state.armed0 ? 1 : 0);
+  } // end setAlertState
+  public getSetting(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value?: string } | undefined;
+    return row?.value ?? null;
+  } // end getSetting
+  public setSetting(key: string, value: string): void {
+    const sql = 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value';
+    this.db.prepare(sql).run(key, value);
+  } // end settings
 
   getRoutingModeOverride(): 'off' | 'shadow' | 'enforce' | null {
     const raw = this.getSetting('cpa_routing_mode_override');
@@ -1893,4 +1886,4 @@ export class Store {
   close(): void {
     this.db.close();
   }
-}
+} // End of Store
