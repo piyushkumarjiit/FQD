@@ -263,12 +263,17 @@ try {
   const callsLog = join(sandbox, 'calls.log');
   const fqdUserMarker = join(sandbox, 'user_fqd');
 
+  const appDir = join(rootFs, 'opt/fqd');
+  const systemdDir = join(rootFs, 'etc/systemd/system');
+  const nginxAvailableDir = join(rootFs, 'etc/nginx/sites-available');
+  const nginxEnabledDir = join(rootFs, 'etc/nginx/sites-enabled');
+
   mkdirSync(join(repoDir, 'deploy'), { recursive: true });
   mkdirSync(join(repoDir, 'server/dist'), { recursive: true });
   mkdirSync(join(repoDir, 'web/dist'), { recursive: true });
-  mkdirSync(join(rootFs, 'etc/systemd/system'), { recursive: true });
-  mkdirSync(join(rootFs, 'etc/nginx/sites-available'), { recursive: true });
-  mkdirSync(join(rootFs, 'etc/nginx/sites-enabled'), { recursive: true });
+  mkdirSync(systemdDir, { recursive: true });
+  mkdirSync(nginxAvailableDir, { recursive: true });
+  mkdirSync(nginxEnabledDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
 
   writeFileSync(join(repoDir, 'deploy/deploy.sh'), readFileSync(join(root, 'deploy/deploy.sh'), 'utf8'));
@@ -283,18 +288,6 @@ try {
     chmodSync(p, 0o755);
   };
 
-  const rewriteHelper = [
-    'rewrite_args() {',
-    '  REWRITTEN=()',
-    '  for a in "$@"; do',
-    '    case "$a" in',
-    '      /opt/fqd|/opt/fqd/*|/etc/*) REWRITTEN+=("${SANDBOX_ROOTFS}${a}") ;;',
-    '      *) REWRITTEN+=("$a") ;;',
-    '    esac',
-    '  done',
-    '}',
-  ].join('\n');
-
   writeStub('sudo', 'exec "$@"');
   writeStub(
     'id',
@@ -307,22 +300,15 @@ try {
   writeStub('certbot', 'echo "certbot $*" >> "$SANDBOX_CALLS"');
   writeStub(
     'install',
-    `${rewriteHelper}
-ARGS=()
+    `ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o|-g) shift 2 ;;
     *) ARGS+=("$1"); shift ;;
   esac
 done
-rewrite_args "\${ARGS[@]}"
-PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
+PATH=/usr/bin:/bin exec install "\${ARGS[@]}"`,
   );
-  for (const cmd of ['mkdir', 'cp', 'tee', 'grep', 'sed', 'ln', '[', 'test']) {
-    writeStub(cmd, `${rewriteHelper}\nrewrite_args "$@"\nPATH=/usr/bin:/bin exec ${cmd} "\${REWRITTEN[@]}"`);
-  }
-  const bashEnv = join(sandbox, 'bash_env.sh');
-  writeFileSync(bashEnv, 'enable -n [ test\n');
 
   const deployRun = spawnSync('bash', ['deploy/deploy.sh'], {
     cwd: repoDir,
@@ -330,9 +316,11 @@ PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
     env: {
       ...process.env,
       PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
-      BASH_ENV: bashEnv,
+      APP_DIR: appDir,
+      SYSTEMD_DIR: systemdDir,
+      NGINX_SITES_AVAILABLE: nginxAvailableDir,
+      NGINX_SITES_ENABLED: nginxEnabledDir,
       DOMAIN: 'fqd.example.test',
-      SANDBOX_ROOTFS: rootFs,
       SANDBOX_CALLS: callsLog,
       SANDBOX_USER_FQD: fqdUserMarker,
     },
@@ -347,12 +335,12 @@ PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
     calls.join(' | '),
   );
   assert(
-    calls.some((l) => l.startsWith('chown ') && l.includes('fqd:fqd') && l.includes('/opt/fqd')),
-    'deploy/deploy.sh chowns /opt/fqd to fqd:fqd',
+    calls.some((l) => l.startsWith('chown ') && l.includes('fqd:fqd') && l.includes(appDir)),
+    'deploy/deploy.sh chowns APP_DIR to fqd:fqd',
     calls.join(' | '),
   );
 
-  const generatedEnvPath = join(rootFs, 'opt/fqd/server/.env');
+  const generatedEnvPath = join(appDir, 'server/.env');
   assert(existsSync(generatedEnvPath), 'deploy/deploy.sh generates server/.env');
   if (existsSync(generatedEnvPath)) {
     const mode = statSync(generatedEnvPath).mode & 0o777;

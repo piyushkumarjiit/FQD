@@ -3,7 +3,10 @@
 # Run from the repo root after `npm run build`:  bash deploy/deploy.sh
 set -euo pipefail
 
-APP_DIR=/opt/fqd
+APP_DIR="${APP_DIR:-/opt/fqd}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+NGINX_SITES_AVAILABLE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+NGINX_SITES_ENABLED="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
 DOMAIN="${DOMAIN:?set DOMAIN=your-domain}"
 
 if ! id -u fqd >/dev/null 2>&1; then
@@ -36,15 +39,15 @@ ENV
 fi
 
 echo "==> systemd service"
-sudo cp deploy/fqd.service /etc/systemd/system/fqd.service
+sudo cp deploy/fqd.service "$SYSTEMD_DIR/fqd.service"
 sudo systemctl daemon-reload
 sudo systemctl enable --now fqd
 sudo systemctl restart fqd
 
-if [ ! -f /etc/nginx/sites-enabled/fqd ]; then
+if [ ! -f "$NGINX_SITES_ENABLED/fqd" ]; then
   echo "==> nginx vhost for $DOMAIN"
-  sudo sed "s/limits.example.com/$DOMAIN/" deploy/nginx.conf | sudo tee /etc/nginx/sites-available/fqd >/dev/null
-  sudo ln -sf /etc/nginx/sites-available/fqd /etc/nginx/sites-enabled/fqd
+  sudo sed "s/limits.example.com/$DOMAIN/" deploy/nginx.conf | sudo tee "$NGINX_SITES_AVAILABLE/fqd" >/dev/null
+  sudo ln -sf "$NGINX_SITES_AVAILABLE/fqd" "$NGINX_SITES_ENABLED/fqd"
   sudo nginx -t && sudo systemctl reload nginx
   echo "==> TLS via certbot"
   sudo certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m admin@"$DOMAIN" --redirect || true
