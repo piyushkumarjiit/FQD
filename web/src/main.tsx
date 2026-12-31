@@ -1,10 +1,14 @@
-import React from 'react';
-import { createRoot } from 'react-dom/client';
-import App from './App';
-import './styles.css';
-
-createRoot(document.getElementById('root')!).render(<App />);
-
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
-}
+import './styles.css'; // global styles
+import { createRoot } from 'react-dom/client'; // react root
+import { App } from './App';
+// Mount root application
+const mountNode = document.getElementById('root');
+if (mountNode) {
+    createRoot(mountNode).render(<App />);
+} // end mount
+// Register offline shell worker over HTTPS
+if (window.location.protocol === 'https:' && 'serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    });
+} // end sw registration

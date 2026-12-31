@@ -1,4 +1,4 @@
-* text=auto eol=lf
-*.png binary
-*.jpg binary
-*.ico binary
+* text=auto
+*.ico -text -diff
+*.jpg -text -diff
+*.png -text -diff

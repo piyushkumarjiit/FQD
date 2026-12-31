@@ -1,53 +1,51 @@
-{
-  "compilerOptions": {
-    "strict": true,
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "jsx": "react-jsx",
-    "lib": [
-      "ES2022",
-      "DOM"
+{ "compilerOptions": {
+        "noEmit": true,
+        "strict": true,
+        "skipLibCheck": true,
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "Bundler",
+        "jsx": "react-jsx",
+        "lib": [
+            "ES2022",
+            "DOM"
+        ],
+        "types": [
+            "node"
+        ],
+        "esModuleInterop": true,
+        "resolveJsonModule": true
+    },
+    "include": [
+        "src/**/*.ts",
+        "tests/**/*.ts"
     ],
-    "types": [
-      "node"
-    ],
-    "esModuleInterop": true,
-    "resolveJsonModule": true,
-    "skipLibCheck": true,
-    "noEmit": true
-  },
-  "include": [
-    "src/**/*.ts",
-    "tests/**/*.ts"
-  ],
-  "exclude": [
-    "node_modules",
-    "server",
-    "web",
-    "tests/remote.test.ts",
-    "tests/security_tests.ts",
-    "tests/security_hardening_tests.ts",
-    "tests/session_hardening_tests.ts",
-    "tests/final_hardening_tests.ts",
-    "tests/deploy_config_tests.ts",
-    "tests/antigravity_oauth_tests.ts",
-    "tests/antigravity_parser_tests.ts",
-    "tests/antigravity_provider_tests.ts",
-    "tests/capacity_tests.ts",
-    "tests/family_rn_tests.ts",
-    "tests/cpa_transport_tests.ts",
-    "tests/cpa_routing_planner_tests.ts",
-    "tests/cpa_provider_tests.ts",
-    "tests/cpa_sync_tests.ts",
-    "tests/cpa_routing_exec_tests.ts",
-    "tests/quota_endpoints_tests.ts",
-    "tests/cpa_architect_safety_tests.ts",
-    "tests/cpaWatermarkEngine.test.ts",
-    "tests/cpaWatermarkPolicy.test.ts",
-    "tests/cpaWatermarkService.test.ts",
-    "tests/cpaWatermarkTypes.test.ts",
-    "tests/cpaBackendTripwires.test.ts",
-    "tests/cpaUiOverhaul.test.ts"
-  ]
-}
+    "exclude": [
+        "node_modules",
+        "server",
+        "web",
+        "tests/remote.test.ts",
+        "tests/security_tests.ts",
+        "tests/security_hardening_tests.ts",
+        "tests/session_hardening_tests.ts",
+        "tests/final_hardening_tests.ts",
+        "tests/deploy_config_tests.ts",
+        "tests/antigravity_oauth_tests.ts",
+        "tests/antigravity_parser_tests.ts",
+        "tests/antigravity_provider_tests.ts",
+        "tests/capacity_tests.ts",
+        "tests/family_rn_tests.ts",
+        "tests/cpa_transport_tests.ts",
+        "tests/cpa_routing_planner_tests.ts",
+        "tests/cpa_provider_tests.ts",
+        "tests/cpa_sync_tests.ts",
+        "tests/cpa_routing_exec_tests.ts",
+        "tests/quota_endpoints_tests.ts",
+        "tests/cpa_architect_safety_tests.ts",
+        "tests/cpaWatermarkEngine.test.ts",
+        "tests/cpaWatermarkPolicy.test.ts",
+        "tests/cpaWatermarkService.test.ts",
+        "tests/cpaWatermarkTypes.test.ts",
+        "tests/cpaBackendTripwires.test.ts",
+        "tests/cpaUiOverhaul.test.ts"
+    ] }

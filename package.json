@@ -1,45 +1,43 @@
-{
-  "name": "fqd",
-  "version": "1.0.0",
-  "scripts": {
-    "test": "tsx tests/run_tests.ts && tsx tests/provider_colors_test.ts && tsx tests/telemetry_test.ts && tsx tests/security_tests.ts && tsx tests/security_hardening_tests.ts && tsx tests/session_hardening_tests.ts && tsx tests/final_hardening_tests.ts && tsx tests/deploy_config_tests.ts && tsx tests/antigravity_oauth_tests.ts && tsx tests/antigravity_parser_tests.ts && tsx tests/antigravity_provider_tests.ts && tsx tests/capacity_tests.ts && tsx tests/family_rn_tests.ts && tsx tests/cpa_transport_tests.ts && tsx tests/cpa_routing_planner_tests.ts && tsx tests/cpa_provider_tests.ts && tsx tests/cpa_sync_tests.ts && tsx tests/litellm_usage_tests.ts && tsx tests/quota_endpoints_tests.ts && tsx tests/cpa_architect_safety_tests.ts && tsx tests/cpaWatermarkEngine.test.ts && tsx tests/cpaWatermarkPolicy.test.ts && tsx tests/cpaWatermarkService.test.ts && tsx tests/cpaWatermarkTypes.test.ts && tsx tests/cpaBackendTripwires.test.ts && tsx tests/cpaUiOverhaul.test.ts && tsx tests/cpaUsageCollector.test.ts && tsx tests/policy_levels_and_rename_tests.ts && tsx tests/store_transaction_tests.ts && tsx tests/reset_recovery_tests.ts && tsx tests/reason_of_tests.ts && tsx tests/local_linux_quota_tests.ts && tsx tests/linux_quota_reporter_tests.ts && tsx tests/unified_quota_control_tests.ts && tsx tests/cpa_policy_api_tests.ts && tsx tests/fqd_product_additions_tests.ts && tsx tests/unified_usage_and_quota_api_tests.ts",
-    "test:security": "tsx tests/security_tests.ts && tsx tests/security_hardening_tests.ts && tsx tests/session_hardening_tests.ts && tsx tests/final_hardening_tests.ts && tsx tests/deploy_config_tests.ts",
-    "typecheck": "tsc --noEmit",
-    "typecheck:all": "tsc --noEmit && tsc -p server --noEmit && tsc -p web --noEmit",
-    "build": "node scripts/build.mjs",
-    "build:client": "node scripts/build.mjs web",
-    "build:server": "node scripts/build.mjs server",
-    "build:web": "node scripts/build.mjs web",
-    "server": "node server/dist/server.mjs",
-    "server:dev": "node --watch server/dist/server.mjs",
-    "test:ui:vrt": "node scripts/verify-ui.mjs"
-  },
-  "dependencies": {
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "yaml": "^2.9.1"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@types/pixelmatch": "^5.2.6",
-    "@types/pngjs": "^6.0.5",
-    "@types/react": "~19.3.0",
-    "@types/react-dom": "~19.3.0",
-    "esbuild": "^0.28.2",
-    "pixelmatch": "^8.0.0",
-    "playwright": "^1.64.1",
-    "pngjs": "^7.0.0",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
-  },
-  "overrides": {
-    "decode-uri-component": "^0.5.1",
-    "zod": "^4.6.7",
-    "node-forge": "^1.4.1",
-    "uuid": "^11.1.1"
-  },
-  "author": "Caldvik LLC (https://github.com/caldvik/FQD)",
-  "license": "MIT",
-  "private": true,
-  "description": "FQD (Fleet Quota Display) — Unified observability deck for AI subscription fleets, proxy pools, and API keys."
-}
+{ "private": true,
+    "name": "fqd",
+    "version": "1.0.0",
+    "description": "FQD (Fleet Quota Display) — Unified observability deck for AI subscription fleets, proxy pools, and API keys.",
+    "license": "MIT",
+    "author": "Caldvik LLC (https://github.com/caldvik/FQD)",
+    "scripts": {
+        "build": "node scripts/build.mjs",
+        "build:client": "node scripts/build.mjs web",
+        "build:server": "node scripts/build.mjs server",
+        "build:web": "node scripts/build.mjs web",
+        "server": "node server/dist/server.mjs",
+        "server:dev": "node --watch server/dist/server.mjs",
+        "typecheck": "tsc --noEmit",
+        "typecheck:all": "tsc --noEmit && tsc -p server --noEmit && tsc -p web --noEmit",
+        "test": "tsx tests/run_tests.ts && tsx tests/provider_colors_test.ts && tsx tests/telemetry_test.ts && tsx tests/security_tests.ts && tsx tests/security_hardening_tests.ts && tsx tests/session_hardening_tests.ts && tsx tests/final_hardening_tests.ts && tsx tests/deploy_config_tests.ts && tsx tests/antigravity_oauth_tests.ts && tsx tests/antigravity_parser_tests.ts && tsx tests/antigravity_provider_tests.ts && tsx tests/capacity_tests.ts && tsx tests/family_rn_tests.ts && tsx tests/cpa_transport_tests.ts && tsx tests/cpa_routing_planner_tests.ts && tsx tests/cpa_provider_tests.ts && tsx tests/cpa_sync_tests.ts && tsx tests/litellm_usage_tests.ts && tsx tests/quota_endpoints_tests.ts && tsx tests/cpa_architect_safety_tests.ts && tsx tests/cpaWatermarkEngine.test.ts && tsx tests/cpaWatermarkPolicy.test.ts && tsx tests/cpaWatermarkService.test.ts && tsx tests/cpaWatermarkTypes.test.ts && tsx tests/cpaBackendTripwires.test.ts && tsx tests/cpaUiOverhaul.test.ts && tsx tests/cpaUsageCollector.test.ts && tsx tests/policy_levels_and_rename_tests.ts && tsx tests/store_transaction_tests.ts && tsx tests/reset_recovery_tests.ts && tsx tests/reason_of_tests.ts && tsx tests/local_linux_quota_tests.ts && tsx tests/linux_quota_reporter_tests.ts && tsx tests/unified_quota_control_tests.ts && tsx tests/cpa_policy_api_tests.ts && tsx tests/fqd_product_additions_tests.ts && tsx tests/unified_usage_and_quota_api_tests.ts",
+        "test:security": "tsx tests/security_tests.ts && tsx tests/security_hardening_tests.ts && tsx tests/session_hardening_tests.ts && tsx tests/final_hardening_tests.ts && tsx tests/deploy_config_tests.ts",
+        "test:ui:vrt": "node scripts/verify-ui.mjs"
+    },
+    "dependencies": {
+        "react": "19.3.1",
+        "react-dom": "19.3.1",
+        "yaml": "^2.9.1"
+    },
+    "devDependencies": {
+        "@types/node": "^26.6.6",
+        "@types/pixelmatch": "^5.2.6",
+        "@types/pngjs": "^6.0.5",
+        "@types/react": "~19.3.0",
+        "@types/react-dom": "~19.3.0",
+        "esbuild": "^0.28.2",
+        "pixelmatch": "^8.0.0",
+        "playwright": "^1.64.1",
+        "pngjs": "^7.0.0",
+        "tsx": "^4.23.15",
+        "typescript": "^7.0.2"
+    },
+    "overrides": {
+        "decode-uri-component": "^0.5.1",
+        "zod": "^4.6.7",
+        "node-forge": "^1.4.1",
+        "uuid": "^11.1.1"
+    } }

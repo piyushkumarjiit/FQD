@@ -21,7 +21,7 @@ const TABS: Array<[string, string]> = [
 ];
 
 interface StateResponse {
-  accounts: Account[];
+  accounts: Account[]; // Loaded fleet accounts
   intervalMin: number;
   pollingMode?: 'auto' | 'manual';
   cpaActiveOnlyPolling?: boolean;
@@ -42,50 +42,55 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-
+  const [toast, setToast] = useState<string | null>(null); // Ephemeral status message
   const notify = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((t) => (t === msg ? null : t)), 2400);
   }, []);
-
-  const load = useCallback(async () => {
-    try {
-      const res = await api.state();
-      setState(res);
-      setAuthed(true);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) setAuthed(false);
-      else console.error(e);
-      return;
-    }
-    const [ov, tel] = await Promise.allSettled([api.cpaOverview(), api.telemetry()]);
-    if (ov.status === 'fulfilled') setOverview(ov.value);
-    if (tel.status === 'fulfilled') setTelemetry(tel.value);
+  const load = useCallback(async () => { // Fetch initial state, overview, and telemetry
+      let res: StateResponse;
+      try {
+          res = await api.state();
+      } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+              setAuthed(false);
+              return;
+          }
+          console.error(err);
+          return;
+      }
+      setState(res); setAuthed(true);
+      const [ov, tel] = await Promise.allSettled([api.cpaOverview(), api.telemetry()]);
+      if (ov.status === 'fulfilled') setOverview(ov.value);
+      if (tel.status === 'fulfilled') setTelemetry(tel.value);
   }, []);
-
-  useEffect(() => {
-    load();
-    const onUnauthorized = () => setAuthed(false);
-    window.addEventListener('alt:unauthorized', onUnauthorized);
-    return () => window.removeEventListener('alt:unauthorized', onUnauthorized);
-  }, [load]);
-
-  // The panel only reloads when asked; the server keeps polling providers on its own interval.
+  useEffect(() => { // Load on mount and listen for 401 events
+      void load();
+      const onUnauthorized = () => setAuthed(false);
+      window.addEventListener('alt:unauthorized', onUnauthorized);
+      return () => {
+          window.removeEventListener('alt:unauthorized', onUnauthorized);
+      };
+  }, [load]); // end mount effect
+  // Reloads the dashboard on user request; background provider polling is server-driven.
   const refresh = async () => {
-    setSyncing(true);
-    try {
-      await api.refreshAll();
-      await load();
-      setRefreshKey((k) => k + 1);
-      notify('Refreshed');
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Refresh failed');
-    } finally {
-      setSyncing(false);
-    }
-  };
-
+      setSyncing(true);
+      let succeeded = false;
+      try {
+          await api.refreshAll();
+          await load();
+          succeeded = true;
+      } catch (err) {
+          notify(err instanceof Error ? err.message : 'Refresh failed');
+      } finally {
+          setSyncing(false);
+      }
+      if (succeeded) {
+          setRefreshKey((k) => k + 1);
+          notify('Refreshed');
+      }
+  }; // end refresh
+  // Clear client session state on sign-out
   const signOut = async () => {
     try {
       await api.logout();
@@ -97,11 +102,19 @@ export function App() {
 
   // Close the account panel whenever the page changes.
   useEffect(() => setOpenId(null), [route.path]);
-
-  if (authed === null) return <div className="splash"><div className="spinner" /></div>;
-  if (!authed) return <Login onDone={load} />;
-  if (!state) return null;
-
+  if (authed === null) {
+    return (
+      <div className="splash">
+        <div className="spinner" />
+      </div>
+    );
+  }
+  if (!authed) {
+    return <Login onDone={load} />;
+  }
+  if (!state) {
+    return null;
+  }
   const data: PanelData = {
     accounts: state.accounts,
     overview,
@@ -143,25 +156,22 @@ export function App() {
     </a>
   );
 
-  let page: React.ReactNode;
-  switch (route.path) {
-    case 'accounts':
-      page = <AccountsPage data={data} route={route} openAccount={openAccount} />;
-      break;
-    case 'usage':
-      page = <UsagePage data={data} route={route} openAccount={openAccount} refreshKey={refreshKey} />;
-      break;
-    case 'settings':
-      page = <SettingsPage data={data} route={route} reload={load} refresh={refresh} syncing={syncing} notify={notify} />;
-      break;
-    case 'add':
-      page = <AddAccount accounts={data.accounts} reload={load} reconnectId={route.param} />;
-      break;
-    default:
-      page = <Overview data={data} openAccount={openAccount} refreshKey={refreshKey} />;
-  }
-
-  return (
+  const renderPage = (): React.ReactNode => {
+    switch (route.path) {
+      case 'accounts':
+        return <AccountsPage data={data} route={route} openAccount={openAccount} />;
+      case 'usage':
+        return <UsagePage data={data} route={route} openAccount={openAccount} refreshKey={refreshKey} />;
+      case 'settings':
+        return <SettingsPage data={data} route={route} reload={load} refresh={refresh} syncing={syncing} notify={notify} />;
+      case 'add':
+        return <AddAccount accounts={data.accounts} reload={load} reconnectId={route.param} />;
+      default:
+        return <Overview data={data} openAccount={openAccount} refreshKey={refreshKey} />;
+    }
+  };
+  const page = renderPage();
+  return ( // App shell
     <>
       <div className="wrap">
         <InsecureBanner />
@@ -187,7 +197,7 @@ export function App() {
             </a>
             <button className="btn danger" onClick={signOut}>Sign out</button>
           </div>
-        </nav>
+        </nav>{/* Bottom navigation */}
 
         <main>{page}</main>
 
@@ -207,14 +217,14 @@ export function App() {
             {count(k)}
           </button>
         ))}
-      </nav>
-
+      </nav>{/* Bottom navigation */}
+      {/* Slide-over panel and toast */}
       {opened && <AccountPanel data={data} account={opened} onClose={() => setOpenId(null)} reload={load} notify={notify} />}
       {toast && <div className="toast" role="status">{toast}</div>}
     </>
-  );
-}
-
+  ); // end App render
+};
+// Password gate rendered while unauthenticated
 const InsecureBanner: React.FC = () => {
   const [dismissed, setDismissed] = useState(false);
   if (dismissed || !isInsecurePage()) return null;
@@ -227,41 +237,41 @@ const InsecureBanner: React.FC = () => {
     </div>
   );
 };
-
-const Login: React.FC<{ onDone: () => void }> = ({ onDone }) => {
+function Login({ onDone }: { onDone: () => void }) {
   const [pass, setPass] = useState('');
   const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErr(null);
-    try {
-      await api.login(pass);
-      onDone();
-    } catch (e: any) {
-      setErr(e.message || 'Invalid password');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="login-box">
-      <div className="card">
-        <h2>Fleet Quota Display</h2>
-        <p className="muted small" style={{ margin: 0 }}>Enter your FQD admin password</p>
-        <form onSubmit={submit}>
-          <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Admin password" aria-label="Admin password" autoFocus />
-          {err && <div className="banner danger" style={{ margin: 0 }}>{err}</div>}
-          <button type="submit" className="btn primary" disabled={busy || !pass}>
-            {busy ? 'Signing in…' : 'Sign in'}
-          </button>
-        </form>
+  const [busy, setBusy] = useState(false); // Submitting state
+  const submit = async (event: React.FormEvent) => {
+      event.preventDefault();
+      setBusy(true);
+      setErr(null);
+      let loggedIn = false;
+      try {
+          await api.login(pass);
+          loggedIn = true;
+      } catch (error) {
+          setErr(error instanceof Error && error.message ? error.message : 'Invalid password');
+      } finally {
+          setBusy(false);
+      }
+      if (loggedIn) {
+          onDone();
+      }
+  }; // end submit
+  return ( // Login form
+      <div className="login-box">
+          <div className="card">
+              <h2>Fleet Quota Display</h2>
+              <p className="muted small" style={{ margin: 0 }}>Enter your FQD admin password</p>
+              <form onSubmit={submit}>
+                  <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Admin password" aria-label="Admin password" autoFocus />
+                  {err && <div className="banner danger" style={{ margin: 0 }}>{err}</div>}
+                  <button type="submit" className="btn primary" disabled={busy || !pass}>
+                      {busy ? 'Signing in…' : 'Sign in'}
+                  </button>
+              </form>
+          </div>
       </div>
-    </div>
-  );
-};
-
+  ); // end Login render
+}
 export default App;
