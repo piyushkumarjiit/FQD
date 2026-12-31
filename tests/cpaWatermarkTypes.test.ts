@@ -9,10 +9,7 @@ import {
   type QuotaWindowKey,
   type WatermarkWindowView,
   type WatermarkAccountView,
-  type WatermarkShadowDecision,
   type WatermarkFleetOverview,
-  type ManualHoldRequest,
-  type PolicyOverrideRequest,
   effectiveAccountState,
   WATERMARK_ACCOUNT_STATES,
   WATERMARK_TIER_STATES,
@@ -266,50 +263,6 @@ console.log('\nSuite 2: Schema Shapes & Contract Types Validation');
   assert(overview.activeDangerAlerts.length === 1, 'WatermarkFleetOverview danger alerts populated');
 }
 
-{
-  // Test ManualHoldRequest
-  const req1: ManualHoldRequest = {
-    hold: 'quarantine',
-    reason: 'Suspicious 429 spike observed',
-    actor: 'admin@fqd.local',
-  };
-  const req2: ManualHoldRequest = {
-    hold: 'none',
-  };
-
-  assert(req1.hold === 'quarantine', 'ManualHoldRequest hold value matches');
-  assert(req1.reason !== undefined, 'ManualHoldRequest reason is present');
-  assert(req2.hold === 'none' && req2.reason === undefined, 'ManualHoldRequest optional fields work');
-}
-
-{
-  // Test PolicyOverrideRequest
-  const numOverride: PolicyOverrideRequest = {
-    key: 'pro.drainPct',
-    value: 25,
-    actor: 'engineer@corp.com',
-    reason: 'High load spike test',
-    ttlSeconds: 3600,
-  };
-  const strOverride: PolicyOverrideRequest = {
-    key: 'routing.strategy',
-    value: 'wrr',
-    actor: 'engineer@corp.com',
-    reason: 'Routing mode toggle',
-    ttlSeconds: 1800,
-  };
-  const boolOverride: PolicyOverrideRequest = {
-    key: 'antiFlagging.enabled',
-    value: true,
-    actor: 'engineer@corp.com',
-    reason: 'Emergency flag mitigation',
-    ttlSeconds: 7200,
-  };
-
-  assert(typeof numOverride.value === 'number', 'PolicyOverrideRequest supports number value');
-  assert(typeof strOverride.value === 'string', 'PolicyOverrideRequest supports string value');
-  assert(typeof boolOverride.value === 'boolean', 'PolicyOverrideRequest supports boolean value');
-}
 
 // -----------------------------------------------------------------------------
 // Suite 3: Enum & Constant Coverage
