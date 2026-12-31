@@ -1,174 +1,253 @@
-import { AccountCredentials, ProviderType, RECIPE_PROVIDERS } from '../models/types';
+import type { AccountCredentials, ProviderType } from '../models/types';
+import { RECIPE_PROVIDERS } from '../models/types';
 
-export function extractDelimitedHeaders(curlText: string, headerName: string): string | null {
-  const normalized = headerName.toLowerCase();
-  const headerRegex = /(?:-H|--header)\s+['"]([^'"]+)['"]/gi;
-  let match: RegExpExecArray | null;
+export type ManualParseResult =
+  | { ok: true; credentials: AccountCredentials }
+  | { ok: false; error: string };
 
-  while ((match = headerRegex.exec(curlText)) !== null) {
-    const rawHeader = match[1];
-    const colonIdx = rawHeader.indexOf(':');
-    if (colonIdx > -1) {
-      const key = rawHeader.substring(0, colonIdx).trim().toLowerCase();
-      if (key === normalized) {
-        return rawHeader.substring(colonIdx + 1).trim();
-      }
+const RECIPE_PROVIDER_SET = new Set<string>(RECIPE_PROVIDERS);
+
+const URL_EXTRACTION_RULES: ReadonlyArray<RegExp> = [
+  /--url\s+(?:'([^']*)'|"([^"]*)")/i,
+  /curl(?:\.exe)?\s+(?:'(https?:\/\/[^']*)'|"(https?:\/\/[^"]*)")/i,
+  /(?:'(https?:\/\/[^']*)'|"(https?:\/\/[^"]*)")/i,
+  /(https?:\/\/[^\s'"]+)/i,
+];
+
+function extractBearerToken(headerValue: string | null): string | undefined {
+  if (!headerValue) return undefined;
+  const bearerMatch = /^bearer\s+(.+)$/i.exec(headerValue.trim());
+  return bearerMatch ? bearerMatch[1].trim() : undefined;
+}
+
+function isCurlCommand(text: string): boolean {
+  return /^curl(\.exe)?\s/i.test(text) || /\s-H\s/.test(text);
+}
+
+/** Extracts the value of the first matching `-H` or `--header` flag from a cURL string. */
+export const extractDelimitedHeaders = (curlText: string, headerName: string): string | null => {
+  const expectedName = headerName.toLowerCase();
+  const headerPattern = /(?:-H|--header)\s+(?:'([^']*)'|"([^"]*)")/gi;
+  for (const match of curlText.matchAll(headerPattern)) {
+    const rawEntry = match[1] ?? match[2] ?? '';
+    const colonOffset = rawEntry.indexOf(':');
+    if (colonOffset < 0) continue;
+    const candidateName = rawEntry.slice(0, colonOffset).trim().toLowerCase();
+    if (candidateName === expectedName) {
+      return rawEntry.slice(colonOffset + 1).trim();
     }
   }
   return null;
-}
+};
 
-export function extractUrl(curlText: string): string | null {
-  // 1. Explicit --url flag
-  const urlFlagMatch = /--url\s+['"]([^'"]+)['"]/i.exec(curlText);
-  if (urlFlagMatch) return urlFlagMatch[1];
-
-  // 2. Quoted URL after curl
-  const curlQuotedMatch = /curl(?:\.exe)?\s+['"](https?:\/\/[^'"]+)['"]/i.exec(curlText);
-  if (curlQuotedMatch) return curlQuotedMatch[1];
-
-  // 3. Any quoted URL
-  const anyQuotedMatch = /['"](https?:\/\/[^'"]+)['"]/i.exec(curlText);
-  if (anyQuotedMatch) return anyQuotedMatch[1];
-
-  // 4. Any unquoted URL
-  const unquotedMatch = /(https?:\/\/[^\s'"]+)/i.exec(curlText);
-  if (unquotedMatch) return unquotedMatch[1];
-
-  return null;
-}
-
-export function extractCookies(curlText: string): string | null {
-  const fromHeader = extractDelimitedHeaders(curlText, 'cookie');
-  if (fromHeader) return fromHeader;
-
-  const cookieFlagMatch = /(?:-b|--cookie)\s+['"]([^'"]+)['"]/i.exec(curlText);
-  if (cookieFlagMatch) return cookieFlagMatch[1];
-
-  return null;
-}
-
-/** Chrome's "Copy as cURL (cmd)" escapes quotes with ^ — normalise to the bash form. */
-export function normalizeCurl(text: string): string {
-  return text
-    .replace(/\^\r?\n/g, ' ')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/\^"/g, '"')
-    .replace(/\^\^/g, '^')
-    .replace(/\^%/g, '%')
-    .replace(/\^&/g, '&');
-}
-
-export function parseCurlForProvider(
-  rawCurlText: string,
-  providerType: ProviderType
-): AccountCredentials {
-  const curlText = normalizeCurl(rawCurlText);
-  const url = extractUrl(curlText);
-  const cookies = extractCookies(curlText) || undefined;
-  const authHeader = extractDelimitedHeaders(curlText, 'authorization');
-
-  let accessToken: string | undefined;
-  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-    accessToken = authHeader.substring(7).trim();
+/** Extracts the target HTTP(S) URL from a cURL command by flag and quoting precedence. */
+export const extractUrl = (curlText: string): string | null => {
+  for (const rule of URL_EXTRACTION_RULES) {
+    const hit = rule.exec(curlText);
+    if (hit) {
+      return hit[1] ?? hit[2] ?? null;
+    }
   }
+  return null;
+};
 
-  const credentials: AccountCredentials = {
-    cookies,
-    accessToken,
+/** Extracts a Cookie header or `-b` / `--cookie` flag value from a cURL command. */
+export const extractCookies = (curlText: string): string | null => {
+  const headerValue = extractDelimitedHeaders(curlText, 'cookie');
+  if (headerValue) return headerValue;
+
+  const flagHit = /(?:-b|--cookie)\s+(?:'([^']*)'|"([^"]*)")/i.exec(curlText);
+  return flagHit ? (flagHit[1] ?? flagHit[2] ?? null) : null;
+};
+
+/** Normalizes Windows cmd (`^`) and POSIX (`\`) line continuations and cmd caret escapes. */
+export const normalizeCurl = (text: string): string =>
+  text
+    .replace(/[\^\\]\r?\n/g, ' ')
+    .replace(/\^(["^%&])/g, '$1');
+
+/** Parses a raw cURL command into provider-specific `AccountCredentials`. */
+export const parseCurlForProvider = (rawCurlText: string, providerType: ProviderType): AccountCredentials => {
+  const normalized = normalizeCurl(rawCurlText);
+  const targetUrl = extractUrl(normalized);
+  const cookieHeader = extractCookies(normalized) || undefined;
+  const bearerToken = extractBearerToken(extractDelimitedHeaders(normalized, 'authorization'));
+
+  const result: AccountCredentials = {
+    cookies: cookieHeader,
+    accessToken: bearerToken,
   };
 
-  if (providerType === 'claude') {
-    if (url) {
-      credentials.orgUrl = url;
-      const orgMatch = /organizations\/([^/]+)/.exec(url);
-      if (orgMatch) {
-        credentials.orgId = orgMatch[1];
+  switch (providerType) {
+    case 'claude': {
+      if (targetUrl) {
+        result.orgUrl = targetUrl;
+        const orgHit = /organizations\/([^/]+)/.exec(targetUrl);
+        if (orgHit) result.orgId = orgHit[1];
       }
-    }
-    // Also extract sessionKey if passed directly in cookies
-    if (cookies) {
-      const sessionKeyMatch = /sessionKey=([^;]+)/.exec(cookies);
-      if (sessionKeyMatch) {
-        credentials.sessionKey = sessionKeyMatch[1].trim();
+      if (cookieHeader) {
+        const keyHit = /sessionKey=([^;]+)/.exec(cookieHeader);
+        if (keyHit) result.sessionKey = keyHit[1].trim();
       }
+      break;
     }
-  } else if (providerType === 'chatgpt') {
-    const acctHeader = extractDelimitedHeaders(curlText, 'chatgpt-account-id');
-    if (acctHeader) {
-      credentials.orgId = acctHeader;
-    }
-    if (url) {
-      const acctMatch = /account_id=([^&'"]+)/.exec(url);
-      if (acctMatch) {
-        credentials.orgId = acctMatch[1];
+    case 'chatgpt': {
+      const accountHeader = extractDelimitedHeaders(normalized, 'chatgpt-account-id');
+      if (accountHeader) result.orgId = accountHeader;
+      if (targetUrl) {
+        const accountParam = /account_id=([^&'"]+)/.exec(targetUrl);
+        if (accountParam) result.orgId = accountParam[1];
       }
+      break;
     }
-  } else if (providerType === 'gemini') {
-    const blMatch = /bl=([^&'"]+)/.exec(curlText);
-    if (blMatch) credentials.bl = decodeURIComponent(blMatch[1]);
+    case 'gemini': {
+      const blParam = /bl=([^&'"]+)/.exec(normalized);
+      if (blParam) result.bl = decodeURIComponent(blParam[1]);
 
-    const sidMatch = /f\.sid=([^&'"]+)/.exec(curlText);
-    if (sidMatch) credentials.sid = decodeURIComponent(sidMatch[1]);
+      const sidParam = /f\.sid=([^&'"]+)/.exec(normalized);
+      if (sidParam) result.sid = decodeURIComponent(sidParam[1]);
 
-    const atMatch = /(?:[?&]at=|at=)([^&'"\s]+)/.exec(curlText);
-    if (atMatch) credentials.atToken = decodeURIComponent(atMatch[1]);
+      const atParam = /(?:[?&]at=|at=)([^&'"\s]+)/.exec(normalized);
+      if (atParam) result.atToken = decodeURIComponent(atParam[1]);
+      break;
+    }
+    default:
+      break;
   }
 
-  return credentials;
+  return result;
+};
+
+function parseClaudeManual(text: string): ManualParseResult {
+  if (isCurlCommand(text)) {
+    const parsed = parseCurlForProvider(text, 'claude');
+    if (!parsed.sessionKey) {
+      return { ok: false, error: 'No sessionKey cookie in cURL' };
+    }
+    return { ok: true, credentials: { ...parsed, authType: 'cookie' } };
+  }
+  const cookieMatch = /sessionKey=([^;\s]+)/.exec(text);
+  const sessionKey = cookieMatch ? cookieMatch[1] : /^sk-ant-[\w-]+$/.test(text) ? text : null;
+  if (!sessionKey) {
+    return { ok: false, error: 'Expected a sessionKey (sk-ant-sid…) or cURL' };
+  }
+  return { ok: true, credentials: { authType: 'cookie', sessionKey } };
 }
 
-export type ManualParseResult = { ok: true; credentials: AccountCredentials } | { ok: false; error: string };
+function parseChatgptManual(text: string): ManualParseResult {
+  if (isCurlCommand(text)) {
+    const parsed = parseCurlForProvider(text, 'chatgpt');
+    if (!parsed.accessToken && !parsed.cookies) {
+      return { ok: false, error: 'No Authorization or cookie in cURL' };
+    }
+    if (parsed.cookies?.includes('next-auth.session-token')) {
+      const { accessToken: _dropped, ...cookieOnly } = parsed;
+      return { ok: true, credentials: { ...cookieOnly, authType: 'cookie' } };
+    }
+    return {
+      ok: true,
+      credentials: { ...parsed, authType: parsed.accessToken ? 'token' : 'cookie' },
+    };
+  }
+  const stripped = text.replace(/^bearer\s+/i, '');
+  if (/^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(stripped)) {
+    return { ok: true, credentials: { authType: 'token', accessToken: stripped } };
+  }
+  if (text.includes('=')) {
+    return { ok: true, credentials: { authType: 'cookie', cookies: text } };
+  }
+  return { ok: false, error: 'Expected an access token (eyJ…), cookie, or cURL' };
+}
 
-/**
- * Accepts whatever the user pasted for manual connection — a cURL command,
- * a raw cookie string, a Claude sessionKey or a ChatGPT access token.
- */
-const RECIPE_SET = new Set(RECIPE_PROVIDERS as string[]);
+function parseGeminiManual(text: string): ManualParseResult {
+  if (isCurlCommand(text)) {
+    const parsed = parseCurlForProvider(text, 'gemini');
+    if (!parsed.cookies?.includes('PSID')) {
+      return { ok: false, error: 'No __Secure-1PSID cookie in cURL' };
+    }
+    return { ok: true, credentials: { ...parsed, authType: 'cookie' } };
+  }
+  if (text.includes('PSID')) {
+    return { ok: true, credentials: { authType: 'cookie', cookies: text } };
+  }
+  return { ok: false, error: 'Expected Google cookies (__Secure-1PSID…) or cURL' };
+}
 
-export function parseManualInput(input: string, providerType: ProviderType): ManualParseResult {
+function parseCustomManual(text: string): ManualParseResult {
+  if (!isCurlCommand(text)) {
+    return { ok: false, error: 'Paste the cURL of the request that returns your limits' };
+  }
+  const targetUrl = extractUrl(text);
+  if (!targetUrl) {
+    return { ok: false, error: 'No URL found in cURL' };
+  }
+  const cookieHeader = extractCookies(text) || undefined;
+  const bearerToken = extractBearerToken(extractDelimitedHeaders(text, 'authorization'));
+  if (!cookieHeader && !bearerToken) {
+    return { ok: false, error: 'No cookie or Authorization in cURL' };
+  }
+
+  const isPost = /-X\s+POST|--data|--data-raw|-d\s/i.test(text);
+  const bodyHit = /(?:--data-raw|--data|-d)\s+(?:'([^']*)'|"([^"]*)")/.exec(text);
+  const requestBody = bodyHit ? (bodyHit[1] ?? bodyHit[2]) : undefined;
+
+  return {
+    ok: true,
+    credentials: {
+      authType: bearerToken ? 'token' : 'cookie',
+      cookies: cookieHeader,
+      accessToken: bearerToken,
+      recipe: {
+        title: 'Custom',
+        usageUrl: targetUrl,
+        method: isPost ? 'POST' : 'GET',
+        body: requestBody,
+        auth: bearerToken ? 'bearer' : 'cookie',
+        windows: [],
+        needsVerification: true,
+      },
+    },
+  };
+}
+
+function parseRecipeManual(text: string): ManualParseResult {
+  let cookieHeader: string | undefined;
+  let bearerToken: string | undefined;
+
+  if (isCurlCommand(text)) {
+    cookieHeader = extractCookies(text) || undefined;
+    bearerToken = extractBearerToken(extractDelimitedHeaders(text, 'authorization'));
+  } else if (/^(bearer\s+)?(eyJ|gho_|ghu_|github_pat_)[\w.\-]+$/i.test(text)) {
+    bearerToken = text.replace(/^bearer\s+/i, '');
+  } else if (text.includes('=')) {
+    cookieHeader = text;
+  }
+
+  if (!cookieHeader && !bearerToken) {
+    return {
+      ok: false,
+      error: 'Paste the cURL for this service (Network → Copy as cURL), a cookie, or a token',
+    };
+  }
+
+  return {
+    ok: true,
+    credentials: {
+      authType: bearerToken ? 'token' : 'cookie',
+      cookies: cookieHeader,
+      accessToken: bearerToken,
+    },
+  };
+}
+
+/** Parses pasted manual connection input (cURL, raw cookie, sessionKey, token, or Antigravity JSON/token). */
+export const parseManualInput = (input: string, providerType: ProviderType): ManualParseResult => {
   const text = input.trim();
   if (!text) return { ok: false, error: 'Field is empty' };
-  const isCurl = /^curl(\.exe)?\s/i.test(text) || /\s-H\s/.test(text);
 
-  // --- Native providers (bespoke adapters) ---
-  if (providerType === 'claude') {
-    if (isCurl) {
-      const parsed = parseCurlForProvider(text, providerType);
-      if (!parsed.sessionKey) return { ok: false, error: 'No sessionKey cookie in cURL' };
-      return { ok: true, credentials: { ...parsed, authType: 'cookie' } };
-    }
-    const fromCookie = /sessionKey=([^;\s]+)/.exec(text);
-    const key = fromCookie ? fromCookie[1] : /^sk-ant-[\w-]+$/.test(text) ? text : null;
-    if (!key) return { ok: false, error: 'Expected a sessionKey (sk-ant-sid…) or cURL' };
-    return { ok: true, credentials: { authType: 'cookie', sessionKey: key } };
-  }
-
-  if (providerType === 'chatgpt') {
-    if (isCurl) {
-      const parsed = parseCurlForProvider(text, providerType);
-      if (!parsed.accessToken && !parsed.cookies) return { ok: false, error: 'No Authorization or cookie in cURL' };
-      if (parsed.cookies?.includes('next-auth.session-token')) {
-        const { accessToken, ...rest } = parsed;
-        return { ok: true, credentials: { ...rest, authType: 'cookie' } };
-      }
-      return { ok: true, credentials: { ...parsed, authType: parsed.accessToken ? 'token' : 'cookie' } };
-    }
-    const bearer = text.replace(/^bearer\s+/i, '');
-    if (/^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(bearer)) return { ok: true, credentials: { authType: 'token', accessToken: bearer } };
-    if (text.includes('=')) return { ok: true, credentials: { authType: 'cookie', cookies: text } };
-    return { ok: false, error: 'Expected an access token (eyJ…), cookie, or cURL' };
-  }
-
-  if (providerType === 'gemini') {
-    if (isCurl) {
-      const parsed = parseCurlForProvider(text, providerType);
-      if (!parsed.cookies?.includes('PSID')) return { ok: false, error: 'No __Secure-1PSID cookie in cURL' };
-      return { ok: true, credentials: { ...parsed, authType: 'cookie' } };
-    }
-    if (text.includes('PSID')) return { ok: true, credentials: { authType: 'cookie', cookies: text } };
-    return { ok: false, error: 'Expected Google cookies (__Secure-1PSID…) or cURL' };
-  }
+  if (providerType === 'claude') return parseClaudeManual(text);
+  if (providerType === 'chatgpt') return parseChatgptManual(text);
+  if (providerType === 'gemini') return parseGeminiManual(text);
 
   if (providerType === 'antigravity') {
     if (text.length > 16384) {
@@ -221,52 +300,8 @@ export function parseManualInput(input: string, providerType: ProviderType): Man
     };
   }
 
-  // --- Custom: build a recipe straight from the pasted cURL ---
-  if (providerType === 'custom') {
-    if (!isCurl) return { ok: false, error: 'Paste the cURL of the request that returns your limits' };
-    const url = extractUrl(text);
-    if (!url) return { ok: false, error: 'No URL found in cURL' };
-    const cookies = extractCookies(text) || undefined;
-    const auth = extractDelimitedHeaders(text, 'authorization');
-    const bearer = auth && /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '') : undefined;
-    const isPost = /-X\s+POST|--data|--data-raw|-d\s/i.test(text);
-    const bodyMatch = /(?:--data-raw|--data|-d)\s+'([^']*)'/.exec(text) || /(?:--data-raw|--data|-d)\s+"([^"]*)"/.exec(text);
-    if (!cookies && !bearer) return { ok: false, error: 'No cookie or Authorization in cURL' };
-    return {
-      ok: true,
-      credentials: {
-        authType: bearer ? 'token' : 'cookie',
-        cookies,
-        accessToken: bearer,
-        recipe: {
-          title: 'Custom',
-          usageUrl: url,
-          method: isPost ? 'POST' : 'GET',
-          body: bodyMatch ? bodyMatch[1] : undefined,
-          auth: bearer ? 'bearer' : 'cookie',
-          windows: [], // auto-detected from the response at sync time
-          needsVerification: true,
-        },
-      },
-    };
-  }
-
-  // --- Recipe-driven services (Cursor, Copilot, Perplexity, Grok, …) ---
-  if (RECIPE_SET.has(providerType)) {
-    let cookies: string | undefined;
-    let bearer: string | undefined;
-    if (isCurl) {
-      cookies = extractCookies(text) || undefined;
-      const auth = extractDelimitedHeaders(text, 'authorization');
-      bearer = auth && /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '') : undefined;
-    } else if (/^(bearer\s+)?(eyJ|gho_|ghu_|github_pat_)[\w.\-]+$/i.test(text)) {
-      bearer = text.replace(/^bearer\s+/i, '');
-    } else if (text.includes('=')) {
-      cookies = text;
-    }
-    if (!cookies && !bearer) return { ok: false, error: 'Paste the cURL for this service (Network → Copy as cURL), a cookie, or a token' };
-    return { ok: true, credentials: { authType: bearer ? 'token' : 'cookie', cookies, accessToken: bearer } };
-  }
+  if (providerType === 'custom') return parseCustomManual(text);
+  if (RECIPE_PROVIDER_SET.has(providerType)) return parseRecipeManual(text);
 
   return { ok: false, error: 'Unknown service' };
-}
+};
