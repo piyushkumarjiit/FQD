@@ -472,7 +472,7 @@ export class Tracker { // account polling & OAuth
       name: account.name,
       providerType: account.providerType,
       plan: nextPlan,
-      email: result.snapshot.email ?? account.email,
+      email: result.snapshot.email || account.email,
       orderIndex: account.orderIndex,
       isActive: account.isActive,
       readOnly: account.readOnly,
