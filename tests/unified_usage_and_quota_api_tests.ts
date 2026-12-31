@@ -141,7 +141,7 @@ function runTests() {
     const recGemini = recommendQuotaAccount(view, { model: 'gemini-2.5-pro', minRemainingPct: 92, source: 'local_linux' }, now);
     assert.equal(recGemini.recommended?.id, acc2.id);
 
-    const recClaude = recommendQuotaAccount(view, { model: 'claude-sonnet-4', minRemainingPct: 50 }, now);
+    const recClaude = recommendQuotaAccount(view, { model: 'claude-sonnet-4', minRemainingPct: 50, source: 'local_linux' }, now);
     assert.equal(recClaude.recommended, null);
 
     // 4. Historical Codex/Gemini uncached input normalization & dailySeries
