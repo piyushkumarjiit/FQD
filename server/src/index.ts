@@ -9,9 +9,9 @@ import {
   validateConfigWarnings,
   validateFatalConfig,
 } from './config';
+import { Store as SqliteStore } from './store';
 import { installServerNetworking } from './net';
-import { Store } from './store';
-import { Tracker } from './tracker';
+import { Tracker as QuotaTracker } from './tracker';
 import { CpaTransport } from '../../src/services/cpa/CpaTransport';
 import { CpaUsageProvider } from '../../src/services/cpa/CpaUsageProvider';
 import { CpaSyncEngine } from './cpaSync';
@@ -23,7 +23,7 @@ import { CpaPolicyLoader, classifyAccount, canonicalProvider, resolveProviderTie
 import { resolveCpaConfig } from './config';
 import { QuotaCache, type AdvisoryCooldown } from './quotaCache';
 import { renderMetrics } from './metrics';
-
+// End of server module imports
 // Server-only SSRF guard: resolve hostnames and cap outbound response bodies.
 installServerNetworking();
 
@@ -67,10 +67,11 @@ if (errors.length) {
   for (const error of errors) console.warn(`[config] warning: ${error}`);
 }
 
-const PORT = Number(process.env.PORT) || 8795;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
-const APP_SECRET = process.env.APP_SECRET || '';
-const API_TOKEN = process.env.API_TOKEN || '';
+const envStr = (name: string): string => process.env[name] ?? '';
+const PORT = Number.parseInt(envStr('PORT'), 10) || 8795;
+const ADMIN_PASSWORD = envStr('ADMIN_PASSWORD');
+const APP_SECRET = envStr('APP_SECRET');
+const API_TOKEN = envStr('API_TOKEN');
 const METRICS_TOKEN = process.env.METRICS_TOKEN || '';
 const LOCAL_INGEST_TOKEN = process.env.FQD_LOCAL_INGEST_TOKEN || process.env.LOCAL_INGEST_TOKEN || '';
 const SESSION_DAYS = resolveSessionDays(process.env, DEFAULT_SESSION_DAYS);
@@ -80,7 +81,7 @@ const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS || '')
   .split(',')
   .map((h) => h.trim().toLowerCase())
   .filter(Boolean);
-
+// Validate configured Host allowlist entries at startup.
 for (const host of ALLOWED_HOSTS) {
   if (!hostnameOf(host)) {
     console.error(`Refusing to start: ALLOWED_HOSTS entry ${JSON.stringify(host)} is not a valid hostname.`);
@@ -88,9 +89,8 @@ for (const host of ALLOWED_HOSTS) {
   }
 }
 
-const store = new Store(DATA_DIR, 'tracker.db', APP_SECRET);
-const tracker = new Tracker(store);
-
+const store = new SqliteStore(DATA_DIR, 'tracker.db', APP_SECRET);
+const tracker = new QuotaTracker(store);
 const cpaConfig = resolveCpaConfig(process.env);
 let cpaSync: CpaSyncEngine | undefined;
 let cpaUsage: CpaUsageCollector | undefined;
@@ -260,7 +260,7 @@ const server = createApp(
     gatewayUrls: { cliproxy: cpaConfig?.baseUrl, litellm: process.env.LITELLM_URL },
   }
 );
-
+// Apply strict HTTP socket and header timeouts below.
 // Explicit resource bounds: slow/malicious clients cannot hold sockets or headers forever.
 server.headersTimeout = 15000;
 server.requestTimeout = 30000;
@@ -300,10 +300,13 @@ function shutdown(signal: string): void {
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
-server.listen(PORT, process.env.HOST || '127.0.0.1', () => {
+const listenHost = process.env.HOST || '127.0.0.1';
+function onServerListening(): void {
   console.log(`FQD server on :${PORT} (data: ${DATA_DIR}, web: ${WEB_DIR})`);
-  tracker.start();
-  if (cpaSync) cpaSync.start();
-  if (resetRecoveryWatcher) resetRecoveryWatcher.start();
-  if (cpaUsage) cpaUsage.start();
-});
+  const startables: Array<{ start(): void }> = [tracker];
+  if (cpaSync) startables.push(cpaSync);
+  if (resetRecoveryWatcher) startables.push(resetRecoveryWatcher);
+  if (cpaUsage) startables.push(cpaUsage);
+  for (const svc of startables) svc.start();
+}
+server.listen(PORT, listenHost, onServerListening);

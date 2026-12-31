@@ -1,13 +1,7 @@
-{
-  "name": "fqd-server",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "description": "Self-hosted server + web panel for FQD (Fleet Quota Display). Node 22+ / 24+, zero runtime dependencies.",
-  "engines": {
-    "node": ">=22.5.0"
-  },
-  "scripts": {
-    "start": "node dist/server.mjs"
-  }
-}
+{ "name": "fqd-server",
+    "version": "1.0.0",
+    "description": "Self-hosted server + web panel for FQD (Fleet Quota Display). Node 22+ / 24+, zero runtime dependencies.",
+    "private": true,
+    "type": "module",
+    "scripts": { "start": "node dist/server.mjs" },
+    "engines": { "node": ">=22.5.0" } }
