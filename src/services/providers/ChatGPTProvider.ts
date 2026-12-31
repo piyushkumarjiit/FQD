@@ -1,232 +1,137 @@
 import type { AccountCredentials, QuotaBucket, UsageSnapshot } from '../../models/types';
 import { CODEX_USER_AGENT } from '../cpa/clientIdentity';
-import { isolatedFetch, readJsonSafe } from '../http';
-import {
-  CHATGPT_OAUTH,
-  chatgptPlanTitle,
-  identityFromTokens,
-  refreshChatGPTToken,
-} from '../oauth/chatgptOAuth';
-import { failureSnapshot, makeBucket, needsRefresh } from './common';
+import * as http from '../http';
+import * as chatgptAuth from '../oauth/chatgptOAuth';
+import * as common from './common';
 import type { ProviderFetchResult, UsageProvider } from './UsageProvider';
-
-const CODEX_HEADERS = {
-  'User-Agent': CODEX_USER_AGENT,
-  Accept: 'application/json',
-  originator: 'codex_cli_rs',
-} as const;
-
-function formatWindowLabel(seconds: number | undefined, fallback: string): string {
-  if (!seconds) {
-    return fallback;
-  }
+const CHATGPT_SESSION_URL = 'https://chatgpt.com/api/auth/session';
+const baseCodexHeaders = (): Record<string, string> =>
+  Object.assign({ Accept: 'application/json' }, { 'User-Agent': CODEX_USER_AGENT, originator: 'codex_cli_rs' });
+const formatCodexWindowTitle = (seconds: number | undefined, fallback: string): string => {
+  if (!seconds) return fallback;
   if (seconds <= 6 * 3600) return `Codex · ${Math.round(seconds / 3600)}h`;
-  if (seconds >= 6 * 86400) return 'Codex · Weekly';
-  return `Codex · ${Math.round(seconds / 86400)}d`;
-}
-
-function resolveResetIso(win: any): string | null {
-  const rawReset = win.reset_at ?? win.resets_at;
-  if (typeof rawReset === 'number') {
-    return new Date(rawReset * 1000).toISOString();
-  }
-  if (typeof rawReset === 'string') {
-    return rawReset;
-  }
-  if (typeof win.reset_after_seconds === 'number') {
-    return new Date(Date.now() + win.reset_after_seconds * 1000).toISOString();
-  }
-  return null;
-}
-
-function toQuotaBucket(id: string, defaultLabel: string, win: any): QuotaBucket | null {
-  if (!win) {
-    return null;
-  }
-  const rawPercent = win.used_percent ?? win.usedPercent;
-  const utilization = typeof rawPercent === 'number' ? rawPercent : null;
+  return seconds >= 6 * 86400 ? 'Codex · Weekly' : `Codex · ${Math.round(seconds / 86400)}d`;
+};
+const parseWindowReset = (win: any): string | null => {
+  const raw = win.reset_at ?? win.resets_at;
+  if (typeof raw === 'number') return new Date(raw * 1000).toISOString();
+  if (typeof raw === 'string') return raw;
+  return typeof win.reset_after_seconds === 'number'
+    ? new Date(Date.now() + win.reset_after_seconds * 1000).toISOString()
+    : null;
+};
+const buildCodexBucket = (id: string, fallbackTitle: string, win: any): QuotaBucket | null => {
+  if (!win) return null;
+  const pct = win.used_percent ?? win.usedPercent;
+  const utilization = typeof pct === 'number' ? pct : null;
   const windowSec = win.limit_window_seconds;
-  const windowType = windowSec && windowSec >= 6 * 86400 ? 'weekly_7d' : 'session_5h';
-  return makeBucket(id, formatWindowLabel(windowSec, defaultLabel), windowType, utilization, resolveResetIso(win));
-}
-
+  const kind = windowSec && windowSec >= 6 * 86400 ? 'weekly_7d' : 'session_5h';
+  return common.makeBucket(
+    id,
+    formatCodexWindowTitle(windowSec, fallbackTitle),
+    kind,
+    utilization,
+    parseWindowReset(win),
+  );
+};
 /** Parse ChatGPT/Codex usage payloads into normalized quota buckets, plan title, and credit balance. */
-export function parseChatGPTUsage(payload: any): { buckets: QuotaBucket[]; plan?: string; credits?: number } {
-  const buckets: QuotaBucket[] = [];
-  if (!payload) {
-    return { buckets };
-  }
-
-  const rl = payload.rate_limit ?? payload.rateLimits ?? {};
-  const primary = toQuotaBucket('primary', 'Codex · 5h', rl.primary_window || rl.primary);
-  const secondary = toQuotaBucket('secondary', 'Codex · Weekly', rl.secondary_window || rl.secondary);
-  if (primary) buckets.push(primary);
-  if (secondary) buckets.push(secondary);
-
+export const parseChatGPTUsage = (
+  payload: any,
+): { buckets: QuotaBucket[]; plan?: string; credits?: number } => {
+  const out: QuotaBucket[] = [];
+  if (!payload) return { buckets: out };
+  const limits = payload.rate_limit ?? payload.rateLimits ?? {};
+  for (const [id, title, win] of [
+    ['primary', 'Codex · 5h', limits.primary_window || limits.primary],
+    ['secondary', 'Codex · Weekly', limits.secondary_window || limits.secondary],
+  ] as const) { const b = buildCodexBucket(id, title, win); if (b) out.push(b); }
   const reviewWin = payload.code_review_rate_limit?.primary_window;
-  const reviewBucket = toQuotaBucket('code_review', 'Code Review', reviewWin);
-  if (reviewBucket) {
-    reviewBucket.label = 'Code Review';
-    buckets.push(reviewBucket);
-  }
-
-  let credits: number | undefined;
-  if (payload.credits && typeof payload.credits.balance !== 'undefined' && !payload.credits.unlimited) {
-    const numericBalance = Number(payload.credits.balance);
-    if (!Number.isNaN(numericBalance)) {
-      credits = numericBalance;
-    }
-  }
-
-  return {
-    buckets,
-    plan: chatgptPlanTitle(payload.plan_type),
-    credits,
-  };
-}
-
-export class ChatGPTProvider implements UsageProvider {
-  readonly id = 'chatgpt';
-  readonly type = 'chatgpt' as const;
-  readonly name = 'ChatGPT';
-
-  validateCredentials(credentials: AccountCredentials): boolean {
-    return Boolean(credentials.accessToken || credentials.cookies);
-  }
-
-  async fetchUsage(accountId: string, credentials: AccountCredentials): Promise<ProviderFetchResult> {
-    if (!this.validateCredentials(credentials)) {
-      return {
-        snapshot: failureSnapshot(accountId, 'chatgpt', 'not_configured', 'Account not connected'),
-      };
-    }
-
-    let creds = credentials;
-    let mutated = false;
-    const getUpdatedCredentials = (): AccountCredentials | undefined => {
-      if (!mutated) return undefined;
-      if (credentials.authType !== 'oauth' && !credentials.accessToken) {
-        const { accessToken: _ephemeral, ...rest } = creds;
-        return rest;
-      }
-      return creds;
-    };
-
-    try {
-      if (creds.authType === 'oauth' && needsRefresh(creds.expiresAt)) {
-        try {
-          creds = await refreshChatGPTToken(creds);
-          mutated = true;
-        } catch {
-          return {
-            snapshot: failureSnapshot(accountId, 'chatgpt', 'reauth_required', 'ChatGPT session expired — sign in again'),
-          };
-        }
-      }
-
-      if (!creds.accessToken && creds.cookies) {
-        const sessionResp = await isolatedFetch('https://chatgpt.com/api/auth/session', {
-          headers: { ...CODEX_HEADERS, Cookie: creds.cookies },
-        });
-        const sessionJson = sessionResp.ok ? await readJsonSafe(sessionResp) : null;
-        if (!sessionJson?.accessToken) {
-          return {
-            snapshot: failureSnapshot(
-              accountId,
-              'chatgpt',
-              'reauth_required',
-              'ChatGPT cookies are outdated — reconnect the account'
-            ),
-          };
-        }
-        creds = { ...creds, accessToken: sessionJson.accessToken };
-      }
-
-      if (!creds.orgId || !creds.email) {
-        const identity = identityFromTokens(creds.idToken, creds.accessToken);
-        if ((identity.accountId && !creds.orgId) || (identity.email && !creds.email)) {
-          creds = {
-            ...creds,
-            orgId: creds.orgId || identity.accountId,
-            email: creds.email || identity.email,
-          };
-          mutated = true;
-        }
-      }
-
-      const requestUsage = (token: string) => {
-        const headers: Record<string, string> = { ...CODEX_HEADERS, Authorization: `Bearer ${token}` };
-        if (creds.orgId) {
-          headers['ChatGPT-Account-Id'] = creds.orgId;
-        }
-        return isolatedFetch(CHATGPT_OAUTH.usageUrl, { headers });
-      };
-
-      let response = await requestUsage(creds.accessToken!);
-      if (response.status === 401 && creds.authType === 'oauth' && creds.refreshToken) {
-        let refreshed = false;
-        try {
-          creds = await refreshChatGPTToken(creds);
-          mutated = true;
-          refreshed = true;
-        } catch {
-          // Handled by the 401/403 branch below
-        }
-        if (refreshed) {
-          response = await requestUsage(creds.accessToken!);
-        }
-      }
-
-      const updatedCredentials = getUpdatedCredentials();
-
-      if (response.status === 401 || response.status === 403) {
-        return {
-          snapshot: failureSnapshot(accountId, 'chatgpt', 'reauth_required', 'ChatGPT session expired — sign in again'),
-          updatedCredentials,
-        };
-      }
-      if (response.status === 429) {
-        return {
-          snapshot: failureSnapshot(accountId, 'chatgpt', 'rate_limited', 'Too many requests — will retry later'),
-          updatedCredentials,
-        };
-      }
-      if (!response.ok) {
-        return {
-          snapshot: failureSnapshot(accountId, 'chatgpt', 'error', `ChatGPT returned HTTP ${response.status}`),
-          updatedCredentials,
-        };
-      }
-
-      const payload = await readJsonSafe(response);
+  const reviewBucket = buildCodexBucket('code_review', 'Code Review', reviewWin);
+  if (reviewBucket) out.push(Object.assign({}, reviewBucket, { label: 'Code Review' }));
+  let parsedCredits: number | undefined;
+  if (payload.credits && payload.credits.balance !== undefined && !payload.credits.unlimited) { const num = Number(payload.credits.balance); if (!Number.isNaN(num)) parsedCredits = num; }
+  return { buckets: out, plan: chatgptAuth.chatgptPlanTitle(payload.plan_type), credits: parsedCredits }; };
+const chatgptFailure = (
+  accountId: string,
+  status: 'error' | 'reauth_required' | 'rate_limited' | 'not_configured',
+  message: string,
+  updatedCredentials?: AccountCredentials,
+): ProviderFetchResult => ({
+  snapshot: common.failureSnapshot(accountId, 'chatgpt', status, message),
+  ...(updatedCredentials ? { updatedCredentials } : {}),
+});
+const chatgptHttpFailure = (
+  accountId: string,
+  status: number,
+  updatedCredentials?: AccountCredentials,
+): ProviderFetchResult => {
+  if (status === 401 || status === 403) { return chatgptFailure(accountId, 'reauth_required', 'ChatGPT session expired — sign in again', updatedCredentials); }
+  if (status === 429) { return chatgptFailure(accountId, 'rate_limited', 'Too many requests — will retry later', updatedCredentials); }
+  return chatgptFailure(accountId, 'error', `ChatGPT returned HTTP ${status}`, updatedCredentials);
+};
+const redactEphemeralToken = (
+  initial: AccountCredentials,
+  current: AccountCredentials,
+  dirty: boolean,
+): AccountCredentials | undefined => {
+  if (!dirty) return undefined;
+  if (initial.authType !== 'oauth' && !initial.accessToken) { const { accessToken: _ephemeral, ...rest } = current; return rest; }
+  return current;
+};
+async function tryRefreshChatGPT(creds: AccountCredentials): Promise<AccountCredentials | null> { try { return await chatgptAuth.refreshChatGPTToken(creds); } catch { return null; } }
+const requestCodexUsage = (token: string, orgId?: string): Promise<Response> => {
+  const headers: Record<string, string> = { ...baseCodexHeaders(), Authorization: `Bearer ${token}` };
+  if (orgId) headers['ChatGPT-Account-Id'] = orgId;
+  return http.isolatedFetch(chatgptAuth.CHATGPT_OAUTH.usageUrl, { headers });
+};
+export const ChatGPTProvider = class implements UsageProvider {
+  readonly type: 'chatgpt' = 'chatgpt'; readonly id: string = 'chatgpt'; readonly name: string = 'ChatGPT';
+  validateCredentials = (credentials: AccountCredentials): boolean =>
+    Boolean(credentials.accessToken || credentials.cookies);
+  fetchUsage = async (accountId: string, credentials: AccountCredentials): Promise<ProviderFetchResult> => {
+    if (!this.validateCredentials(credentials)) return chatgptFailure(accountId, 'not_configured', 'Account not connected');
+    let activeCreds = credentials; let dirty = false;
+    return (async (): Promise<ProviderFetchResult> => {
+      if (activeCreds.authType === 'oauth' && common.needsRefresh(activeCreds.expiresAt)) {
+        const next = await tryRefreshChatGPT(activeCreds);
+        if (!next) return chatgptFailure(accountId, 'reauth_required', 'ChatGPT session expired — sign in again');
+        activeCreds = next; dirty = true; }
+      if (!activeCreds.accessToken && activeCreds.cookies) {
+        const sessionReq: RequestInit = { headers: { ...baseCodexHeaders(), Cookie: activeCreds.cookies } };
+        const sessionResp = await http.isolatedFetch(CHATGPT_SESSION_URL, sessionReq);
+        const sessionData = sessionResp.ok ? await http.readJsonSafe(sessionResp) : null;
+        if (!sessionData?.accessToken) return chatgptFailure(accountId, 'reauth_required', 'ChatGPT cookies are outdated — reconnect the account');
+        activeCreds = { ...activeCreds, accessToken: sessionData.accessToken }; }
+      if (!activeCreds.orgId || !activeCreds.email) {
+        const identity = chatgptAuth.identityFromTokens(activeCreds.idToken, activeCreds.accessToken);
+        if ((identity.accountId && !activeCreds.orgId) || (identity.email && !activeCreds.email)) {
+          activeCreds = Object.assign({}, activeCreds, { orgId: activeCreds.orgId || identity.accountId, email: activeCreds.email || identity.email });
+          dirty = true; } }
+      let resp = await requestCodexUsage(activeCreds.accessToken!, activeCreds.orgId);
+      if (resp.status === 401 && activeCreds.authType === 'oauth' && activeCreds.refreshToken) {
+        const next = await tryRefreshChatGPT(activeCreds);
+        if (next) { activeCreds = next; dirty = true; resp = await requestCodexUsage(activeCreds.accessToken!, activeCreds.orgId); } }
+      const updatedCredentials = redactEphemeralToken(credentials, activeCreds, dirty);
+      if (!resp.ok) return chatgptHttpFailure(accountId, resp.status, updatedCredentials);
+      const payload = await http.readJsonSafe(resp);
       const parsed = parseChatGPTUsage(payload);
-      const identity = identityFromTokens(creds.idToken, creds.accessToken);
-      const plan = parsed.plan || identity.plan || '';
-
-      const snapshot: UsageSnapshot = {
-        accountId,
-        providerType: 'chatgpt',
-        planName: plan,
-        status: 'ok',
-        fetchedAt: new Date().toISOString(),
-        buckets: parsed.buckets,
-        email: creds.email,
-        credits:
-          typeof parsed.credits === 'number' ? { balance: parsed.credits, currency: 'credits' } : undefined,
-        subscription: plan ? { planTitle: plan, isActive: plan !== 'Free' } : undefined,
-      };
-
+      const identity = chatgptAuth.identityFromTokens(activeCreds.idToken, activeCreds.accessToken);
+      const resolvedPlan = parsed.plan || identity.plan || '';
+      const snapshot: UsageSnapshot = Object.assign(
+        { accountId, providerType: 'chatgpt' as const, planName: resolvedPlan },
+        { status: 'ok' as const, fetchedAt: new Date().toISOString(), buckets: parsed.buckets },
+        {
+          email: activeCreds.email,
+          credits:
+            typeof parsed.credits === 'number' ? { balance: parsed.credits, currency: 'credits' } : undefined,
+          subscription: resolvedPlan ? { planTitle: resolvedPlan, isActive: resolvedPlan !== 'Free' } : undefined,
+        },
+      );
       return { snapshot, updatedCredentials };
-    } catch (err: any) {
-      return {
-        snapshot: failureSnapshot(
-          accountId,
-          'chatgpt',
-          'error',
-          err?.name === 'AbortError' ? 'ChatGPT did not respond in time' : err?.message || 'Connection to ChatGPT failed'
-        ),
-        updatedCredentials: getUpdatedCredentials(),
-      };
-    }
-  }
-}
+    })().catch((err: any) => {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'ChatGPT did not respond in time'
+          : err?.message || 'Connection to ChatGPT failed';
+      return chatgptFailure(accountId, 'error', msg, redactEphemeralToken(credentials, activeCreds, dirty));
+    }); }; };
