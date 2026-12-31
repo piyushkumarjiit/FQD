@@ -684,6 +684,31 @@ async function run() {
     );
     assert.equal(clearedSnap.actionUrl, undefined);
 
+    // netDebounceSec for local_linux reporters is capped/fixed at 300s regardless of tracker polling interval
+    const rDebounceOk = await postLocal({
+      linuxUser: 'debounceuser',
+      linuxHost: 'workstation',
+      provider: 'gemini',
+      status: 'ok',
+      buckets: [
+        { id: 'gemini_5h', label: 'gemini 5h', windowType: 'session_5h', remainingPercent: 95, resetsAt: futureReset },
+      ],
+    });
+    assert.equal(rDebounceOk.status, 200);
+    const dDebounceOk = (await rDebounceOk.json()) as any;
+    assert.equal(dDebounceOk.netDebounceSec, 300, 'netDebounceSec must be 300s for configured local_linux accounts');
+
+    const rDebounceUnconfigured = await postLocal({
+      linuxUser: 'debounceuser',
+      linuxHost: 'workstation',
+      provider: 'gemini',
+      status: 'logged_out',
+      buckets: [],
+    });
+    assert.equal(rDebounceUnconfigured.status, 200);
+    const dDebounceUnconfigured = (await rDebounceUnconfigured.json()) as any;
+    assert.equal(dDebounceUnconfigured.netDebounceSec, 300, 'netDebounceSec must be 300s for unconfigured local_linux responses');
+
     console.log('✓ All local_linux_quota_tests passed!');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
