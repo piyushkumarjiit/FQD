@@ -46,7 +46,7 @@ Add or update tests for behaviour you change. Tests are plain `tsx` scripts in `
 
 ## Adding a provider
 
-Provider adapters live in `src/services/providers/` and implement `UsageProvider`. Simple services can be added as a recipe in `recipes.ts` instead. Each adapter must report only what the provider's usage endpoint returns, mark failures with an explicit error status, and come with parser tests using recorded (anonymised) responses.
+Provider adapters live in `src/services/providers/` and implement `UsageProvider`. Each adapter must report only what the provider's usage endpoint returns, mark failures with an explicit error status, and come with parser tests using recorded (anonymised) responses.
 
 ## Reporting security issues
 

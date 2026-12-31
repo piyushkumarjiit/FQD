@@ -18,7 +18,7 @@ FQD is a single Node.js (22 or 24) process that polls quota data, stores it in S
 
 | Path | Contents |
 | :--- | :--- |
-| `src/` | Code shared by the server and the web panel: provider adapters (`services/providers`), OAuth flows, capacity math, CLIProxy transport and routing planner (`services/cpa`), formatters. No Node-only APIs. |
+| `src/` | Code shared by the server and the web panel: provider adapters (`services/providers`), OAuth flows, capacity math, CLIProxy transport and routing planner (`services/cpa`). No Node-only APIs. |
 | `server/src/` | The server: HTTP app, auth, config validation, SQLite store, pollers, routing engines, metrics. Built to `server/dist/server.mjs`. |
 | `web/src/` | React panel with four pages (Overview, Accounts, Usage, Settings) and one account panel. `App.tsx` holds the shell and data loading, `route.ts` the hash routes (every drill-down filter lives in the URL), and `components/` one folder per page. Built to `web/dist`. |
 | `tests/` | Plain `tsx` test scripts; `npm test` runs them all. `tests/vrt` holds visual-regression baselines for `npm run test:ui:vrt`. |
