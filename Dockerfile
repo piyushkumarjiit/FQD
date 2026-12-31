@@ -20,7 +20,7 @@ RUN npm run build:web && npm run build:server && node --check server/dist/server
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runner
 LABEL org.opencontainers.image.title="FQD - Fleet Quota Display" \
       org.opencontainers.image.description="Unified observability deck for AI subscription fleets, proxy pools, and API keys" \
-      org.opencontainers.image.source="https://github.com/piyushkumarjiit/FQD" \
+      org.opencontainers.image.source="https://github.com/caldvik/FQD" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="docker.io/library/node:24-alpine"
 WORKDIR /app

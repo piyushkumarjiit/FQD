@@ -19,7 +19,7 @@ LOCAL_INGEST_TOKEN="$(openssl rand -hex 32)"
 1. Copy [`scripts/linux-quota-reporter.mjs`](../scripts/linux-quota-reporter.mjs) to a shared path (e.g. `/usr/local/bin/fqd-quota-reporter.mjs`) and make it executable (`chmod 755`).
 2. Store the ingest token in `/etc/fqd/reporter.token` (`chmod 0640`, group `fqd-reporters`, and add monitored Linux users to `fqd-reporters`), or export `LOCAL_INGEST_TOKEN` and `FQD_URL` in each user's shell environment:
    ```bash
-   export FQD_URL="https://fqd.internal:1455"   # or Tailscale/LAN URL; defaults to http://127.0.0.1:8795
+   export FQD_URL="https://fqd.example.test:1455"   # or Tailscale/LAN URL; defaults to http://127.0.0.1:8795
    export FQD_HOST_LABEL="dev-box-1"            # optional; defaults to os.hostname()
    ```
 3. Run the safe hook installer as each Linux user (add `--seed` for an optional one-shot initial push of non-expired local credentials, and `--with-claude` if you also want local Claude Code hooks):
@@ -67,7 +67,7 @@ Description=Push FQD auth_change event
 
 [Service]
 Type=oneshot
-Environment=FQD_URL=https://fqd.internal:1455
+Environment=FQD_URL=https://fqd.example.test:1455
 ExecStart=/bin/bash -c 'for p in antigravity claude codex gemini; do node /usr/local/bin/fqd-quota-reporter.mjs --provider $p --event auth_change; done'
 ```
 
@@ -78,7 +78,7 @@ If a user's Gemini CLI version does not fire `hooks.AfterAgent`, you can also wa
 Description=FQD Gemini CLI active-use quota watcher
 
 [Service]
-Environment=FQD_URL=https://fqd.internal:1455
+Environment=FQD_URL=https://fqd.example.test:1455
 ExecStart=/bin/bash -c 'inotifywait -m -r -e close_write "$HOME/.gemini/tmp" --include "session-.*\\.json$" | while read -r _; do node /usr/local/bin/fqd-quota-reporter.mjs --provider gemini; done'
 Restart=on-failure
 

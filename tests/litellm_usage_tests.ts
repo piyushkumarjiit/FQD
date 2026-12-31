@@ -48,8 +48,8 @@ check(fams.Other?.requests === 1 && !fams['Unknown-model'], 'unrecognized model 
 const rates = extractModelRates({
   data: [
     {
-      model_name: 'gemini-4-hydrogen',
-      litellm_params: { model: 'openai/gemini-4-hydrogen' },
+      model_name: 'gemini-2.5-pro',
+      litellm_params: { model: 'openai/gemini-2.5-pro' },
       model_info: { input_cost_per_token: 1.5e-6, output_cost_per_token: 7.5e-6, cache_read_input_token_cost: 7.5e-8 },
     },
   ],
@@ -60,7 +60,7 @@ const priced = estimateLocalRowCost(
     linuxUser: 'u',
     linuxHost: '1',
     provider: 'antigravity',
-    model: 'gemini-4-hydrogen-medium',
+    model: 'gemini-2.5-pro-medium',
     requests: 10,
     inputTokens: 1_000_000,
     outputTokens: 200_000,
