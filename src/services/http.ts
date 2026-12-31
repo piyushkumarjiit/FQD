@@ -260,83 +260,117 @@ function withoutCredentialHeaders(headers: HeadersInit | undefined): Record<stri
  */
 export type IsolatedFetchInit = RequestInit & { timeoutMs?: number };
 
-async function fetchWithRedirects(url: string, rest: RequestInit, method: string, signal: AbortSignal): Promise<Response> {
-  let current = assertSafeUrl(url);
-  let headers = rest.headers;
-  await assertHostResolvesSafe(current, signal);
-  for (let hop = 0; ; hop++) {
-    const resp = await fetch(current.toString(), {
-      ...rest,
-      headers,
-      credentials: 'omit',
-      redirect: 'manual',
-      signal,
-    });
-    if (!REDIRECT_STATUSES.has(resp.status)) {
-      if (hop > 0) {
-        try {
-          Object.defineProperty(resp, 'redirected', { value: true, configurable: true });
-        } catch {
-          // Informational only.
-        }
+async function drainBodySilently(resp: Response): Promise<void> {
+  try {
+    await resp.body?.cancel();
+  } catch {
+    // Stream may already be closed or locked.
+  }
+}
+
+function attachRedirectedFlag(resp: Response): void {
+  try {
+    Object.defineProperty(resp, 'redirected', { value: true, configurable: true });
+  } catch {
+    // Non-configurable Response objects can ignore this informational marker.
+  }
+}
+
+function resolveNextHop(resp: Response, currentUrl: URL, method: string, redirectsUsed: number): URL {
+  if (method !== 'GET' && method !== 'HEAD') {
+    throw new Error('Redirects are not followed for this request method');
+  }
+  if (redirectsUsed >= MAX_REDIRECTS) {
+    throw new Error('Too many redirects');
+  }
+  const locationHeader = resp.headers.get('location');
+  if (!locationHeader) {
+    throw new Error('Redirect without a Location header');
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(locationHeader, currentUrl);
+  } catch {
+    throw new Error('Invalid redirect URL');
+  }
+  return assertSafeUrl(resolved.toString());
+}
+
+export async function isolatedFetch(url: string, init: IsolatedFetchInit = {}): Promise<Response> {
+  const { timeoutMs = 15_000, ...requestInit } = init;
+  const method = (requestInit.method || 'GET').toUpperCase();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    let targetUrl = assertSafeUrl(url);
+    let activeHeaders = requestInit.headers;
+    let redirectsFollowed = 0;
+
+    while (true) {
+      await assertHostResolvesSafe(targetUrl, controller.signal);
+      const response = await fetch(targetUrl.toString(), {
+        ...requestInit,
+        headers: activeHeaders,
+        credentials: 'omit',
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        if (redirectsFollowed > 0) attachRedirectedFlag(response);
+        return response;
       }
-      return resp;
+
+      await drainBodySilently(response);
+      const nextUrl = resolveNextHop(response, targetUrl, method, redirectsFollowed);
+      if (nextUrl.origin !== targetUrl.origin) {
+        activeHeaders = withoutCredentialHeaders(activeHeaders);
+      }
+      targetUrl = nextUrl;
+      redirectsFollowed += 1;
     }
-    if (method !== 'GET' && method !== 'HEAD') {
-      try {
-        await resp.body?.cancel();
-      } catch {
-        // already closed
-      }
-      throw new Error('Redirects are not followed for this request method');
-    }
-    if (hop >= MAX_REDIRECTS) {
-      try {
-        await resp.body?.cancel();
-      } catch {
-        // already closed
-      }
-      throw new Error('Too many redirects'); }
-    const location = resp.headers.get('location');
-    try { await resp.body?.cancel(); } catch { /* already closed */ }
-    if (!location) throw new Error('Redirect without a Location header');
-    let next: URL;
-    try { next = new URL(location, current); } catch { throw new Error('Invalid redirect URL'); }
-    const nextSafe = assertSafeUrl(next.toString());
-    if (nextSafe.origin !== current.origin) headers = withoutCredentialHeaders(headers);
-    current = nextSafe;
-    await assertHostResolvesSafe(current, signal); } }
-export const isolatedFetch = async (url: string, init: IsolatedFetchInit = {}): Promise<Response> => {
-  const { timeoutMs = 15_000, ...rest } = init;
-  const method = (rest.method || 'GET').toUpperCase();
-  const abortController = new AbortController();
-  const timeoutHandle = setTimeout(() => abortController.abort(), timeoutMs);
-  return fetchWithRedirects(url, rest, method, abortController.signal).finally(() =>
-    clearTimeout(timeoutHandle)
-  );
-};
-// Parses a response body as JSON, returning null on empty or invalid JSON.
-export const readJsonSafe = async (resp: Response): Promise<any> =>
-  readTextSafe(resp).then(
-    (rawText) => {
-      if (!rawText) return null;
-      try { return JSON.parse(rawText); } catch { return null; }
-    },
-    (err) => {
-      if (err instanceof ResponseTooLargeError) throw err;
-      return null; }
-  );
-const decodeBase64UrlUtf8 = (segment: string): string => {
-  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
-  if (typeof Buffer !== 'undefined') return Buffer.from(padded, 'base64').toString('utf8');
-  const binary = atob(padded);
-  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-  return new TextDecoder().decode(bytes); };
-// Decodes the payload segment of a JWT, returning null on invalid input.
-export const decodeJwtPayload = (token: string | undefined | null): Record<string, any> | null => {
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function readJsonSafe(resp: Response): Promise<any> {
+  let payloadText: string;
+  try {
+    payloadText = await readTextSafe(resp);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) throw err;
+    return null;
+  }
+  if (!payloadText) return null;
+  try {
+    return JSON.parse(payloadText);
+  } catch {
+    return null;
+  }
+}
+
+function decodeBase64UrlSegment(segment: string): string {
+  const standardBase64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const paddingNeeded = (4 - (standardBase64.length % 4)) % 4;
+  const padded = standardBase64 + '='.repeat(paddingNeeded);
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(padded, 'base64').toString('utf8');
+  }
+  const rawBinary = atob(padded);
+  const octets = Uint8Array.from(rawBinary, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(octets);
+}
+
+export function decodeJwtPayload(token: string | undefined | null): Record<string, any> | null {
   if (!token || typeof token !== 'string') return null;
-  const segments = token.split('.');
-  if (segments.length < 2 || !segments[1]) return null;
-  try { const parsed = JSON.parse(decodeBase64UrlUtf8(segments[1])); return parsed && typeof parsed === 'object' ? parsed : null; } catch { return null; }
-};
+  const parts = token.split('.');
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const decoded = JSON.parse(decodeBase64UrlSegment(parts[1]));
+    return decoded !== null && typeof decoded === 'object' ? decoded : null;
+  } catch {
+    return null;
+  }
+}

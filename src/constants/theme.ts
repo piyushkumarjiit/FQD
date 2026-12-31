@@ -18,124 +18,106 @@ export const SeverityTokens = {
   exhausted: { stroke: '#dc2626', ink: '#dc2626', soft: '#fdecec' },
   unknown: { stroke: '#a1a1aa', ink: '#71717a', soft: '#eceae4' },
 } as const;
-// Semantic color palette and per-provider brand tokens.
-const themeColors = {
-  // WCAG compliant dual theme / light theme tokens
-  background: '#f8fafc', // slate-50
-  backgroundWarm: '#f1f5f9', // slate-100
-  card: '#ffffff', cardElevated: '#ffffff',
+const createProviderPalette = <
+  Primary extends string,
+  Accent extends string,
+  Surface extends string,
+  Border extends string,
+  Glow extends string,
+  Chart extends string,
+  ChartAlt extends string,
+>(
+  primary: Primary,
+  accent: Accent,
+  surface: Surface,
+  border: Border,
+  glow: Glow,
+  chart: Chart,
+  chartAlt: ChartAlt,
+) => ({ primary, accent, surface, border, glow, chart, chartAlt } as const);
+
+const UI_SURFACE_COLORS = {
+  background: '#f8fafc',
+  backgroundWarm: '#f1f5f9',
+  card: '#ffffff',
+  cardElevated: '#ffffff',
   cardHighlight: '#f1f5f9',
-  border: '#cbd5e1', // slate-300
+  border: '#cbd5e1',
   borderActive: '#0f172a',
   borderSubtle: '#e2e8f0',
   track: '#e2e8f0',
-
-  text: '#0f172a', // slate-900 (>= 4.5:1 contrast)
-  textMuted: '#475569', // slate-600 (>= 4.5:1 contrast against white)
-  textSubtle: '#64748b', // slate-500
+  text: '#0f172a',
+  textMuted: '#475569',
+  textSubtle: '#64748b',
   textDisabled: '#94a3b8',
-
-  ink: '#0f172a', inkText: '#ffffff',
-  normal: '#16a34a', normalSoft: '#e7f6ec',
-  warning: '#f59e0b', critical: '#f97316',
-  exhausted: '#ef4444', exhaustedSoft: '#fdecec',
-  unavailable: '#a1a1aa', ring: '#1f9d74', ringBlue: '#3b5bdb',
-  claude: { primary: '#d97757', accent: '#ea580c',
-    surface: 'rgba(217, 119, 87, 0.10)',
-    border: 'rgba(217, 119, 87, 0.25)',
-    glow: 'rgba(217, 119, 87, 0.2)',
-    chart: '#d97757',
-    chartAlt: '#e89073' },
-  chatgpt: { primary: '#10a37f', accent: '#10a37f',
-    surface: 'rgba(16, 163, 127, 0.08)',
-    border: 'rgba(16, 163, 127, 0.20)', glow: 'rgba(16, 163, 127, 0.2)',
-    chart: '#10a37f',
-    chartAlt: '#2ec59c' },
-  gemini: { primary: '#1a73e8', accent: '#3b82f6',
-    surface: 'rgba(26, 115, 232, 0.08)',
-    border: 'rgba(26, 115, 232, 0.2)',
-    glow: 'rgba(26, 115, 232, 0.2)',
-    chart: '#1a73e8',
-    chartAlt: '#4285f4' },
-  antigravity: {
-    primary: '#4285f4',
-    accent: '#8ab4f8',
-    surface: 'rgba(66, 133, 244, 0.08)',
-    border: 'rgba(66, 133, 244, 0.2)',
-    glow: 'rgba(66, 133, 244, 0.2)',
-    chart: '#4285f4',
-    chartAlt: '#8ab4f8',
-  },
-  deepseek: {
-    primary: '#0066ff',
-    accent: '#3385ff',
-    surface: 'rgba(0, 102, 255, 0.08)',
-    border: 'rgba(0, 102, 255, 0.2)',
-    glow: 'rgba(0, 102, 255, 0.2)',
-    chart: '#0066ff',
-    chartAlt: '#4d94ff',
-  },
-  qwen: {
-    primary: '#615ced',
-    accent: '#807cf2',
-    surface: 'rgba(97, 92, 237, 0.08)',
-    border: 'rgba(97, 92, 237, 0.2)',
-    glow: 'rgba(97, 92, 237, 0.2)',
-    chart: '#615ced',
-    chartAlt: '#8783f5',
-  },
-  mistral: {
-    primary: '#ff7000',
-    accent: '#ff8c33',
-    surface: 'rgba(255, 112, 0, 0.09)',
-    border: 'rgba(255, 112, 0, 0.22)',
-    glow: 'rgba(255, 112, 0, 0.2)',
-    chart: '#ff7000',
-    chartAlt: '#ff944d',
-  },
-  groq: {
-    primary: '#f55036',
-    accent: '#f7735e',
-    surface: 'rgba(245, 80, 54, 0.09)',
-    border: 'rgba(245, 80, 54, 0.22)',
-    glow: 'rgba(245, 80, 54, 0.2)',
-    chart: '#f55036',
-    chartAlt: '#fa806e',
-  },
-  cursor: { primary: '#000000',
-    accent: '#3f3f46',
-    surface: 'rgba(0, 0, 0, 0.06)',
-    border: 'rgba(0, 0, 0, 0.15)',
-    glow: 'rgba(0, 0, 0, 0.15)',
-    chart: '#27272a',
-    chartAlt: '#52525b' },
-  copilot: { primary: '#1f6feb', accent: '#388bfd', surface: 'rgba(31, 111, 235, 0.08)', border: 'rgba(31, 111, 235, 0.2)', glow: 'rgba(31, 111, 235, 0.2)', chart: '#1f6feb', chartAlt: '#79b8ff' },
-  perplexity: { primary: '#20808d', accent: '#22b8cf', surface: 'rgba(32, 128, 141, 0.09)', border: 'rgba(32, 128, 141, 0.22)', glow: 'rgba(34, 184, 207, 0.2)', chart: '#20808d', chartAlt: '#5bc0ce' },
-  grok: { primary: '#18181b', accent: '#52525b', surface: 'rgba(24, 24, 27, 0.06)', border: 'rgba(24, 24, 27, 0.15)', glow: 'rgba(24, 24, 27, 0.15)', chart: '#27272a', chartAlt: '#6b7280' },
-  poe: { primary: '#5d3fd3', accent: '#7c5cf0', surface: 'rgba(93, 63, 211, 0.09)', border: 'rgba(93, 63, 211, 0.22)', glow: 'rgba(93, 63, 211, 0.2)', chart: '#5d3fd3', chartAlt: '#a98bf5' },
-  custom: { primary: '#8b5cf6', accent: '#a78bfa', surface: 'rgba(139, 92, 246, 0.08)', border: 'rgba(139, 92, 246, 0.2)', glow: 'rgba(139, 92, 246, 0.2)', chart: '#8b5cf6', chartAlt: '#c4b5fd' },
+  ink: '#0f172a',
+  inkText: '#ffffff',
+  normal: '#16a34a',
+  normalSoft: '#e7f6ec',
+  warning: '#f59e0b',
+  critical: '#f97316',
+  exhausted: '#ef4444',
+  exhaustedSoft: '#fdecec',
+  unavailable: '#a1a1aa',
+  ring: '#1f9d74',
+  ringBlue: '#3b5bdb',
 } as const;
-export const Colors = themeColors;
-// Human-readable display names for each provider.
-const providerNames: Record<ProviderType, string> = {
-  claude: 'Claude', chatgpt: 'ChatGPT', gemini: 'Gemini',
-  antigravity: 'Antigravity',
-  deepseek: 'DeepSeek',
-  qwen: 'Qwen',
-  mistral: 'Mistral',
-  groq: 'Groq',
-  cursor: 'Cursor', copilot: 'GitHub Copilot', perplexity: 'Perplexity', grok: 'Grok', poe: 'Poe', custom: 'Other service' };
-export { providerNames as PROVIDER_NAMES };
-// Vendor or organization names associated with each provider.
-const providerCompanies: Record<ProviderType, string> = {
-  claude: 'Anthropic', chatgpt: 'OpenAI', gemini: 'Google',
-  antigravity: 'Google AI',
-  deepseek: 'DeepSeek',
-  qwen: 'Alibaba Qwen',
-  mistral: 'Mistral AI',
-  groq: 'Groq',
-  cursor: 'Anysphere', copilot: 'GitHub', perplexity: 'Perplexity', grok: 'xAI', poe: 'Quora', custom: 'Custom endpoint' };
-export { providerCompanies as PROVIDER_COMPANY };
+
+const PROVIDER_PALETTES = {
+  claude: createProviderPalette('#d97757', '#ea580c', 'rgba(217, 119, 87, 0.10)', 'rgba(217, 119, 87, 0.25)', 'rgba(217, 119, 87, 0.2)', '#d97757', '#e89073'),
+  chatgpt: createProviderPalette('#10a37f', '#10a37f', 'rgba(16, 163, 127, 0.08)', 'rgba(16, 163, 127, 0.20)', 'rgba(16, 163, 127, 0.2)', '#10a37f', '#2ec59c'),
+  gemini: createProviderPalette('#1a73e8', '#3b82f6', 'rgba(26, 115, 232, 0.08)', 'rgba(26, 115, 232, 0.2)', 'rgba(26, 115, 232, 0.2)', '#1a73e8', '#4285f4'),
+  antigravity: createProviderPalette('#4285f4', '#8ab4f8', 'rgba(66, 133, 244, 0.08)', 'rgba(66, 133, 244, 0.2)', 'rgba(66, 133, 244, 0.2)', '#4285f4', '#8ab4f8'),
+  deepseek: createProviderPalette('#0066ff', '#3385ff', 'rgba(0, 102, 255, 0.08)', 'rgba(0, 102, 255, 0.2)', 'rgba(0, 102, 255, 0.2)', '#0066ff', '#4d94ff'),
+  qwen: createProviderPalette('#615ced', '#807cf2', 'rgba(97, 92, 237, 0.08)', 'rgba(97, 92, 237, 0.2)', 'rgba(97, 92, 237, 0.2)', '#615ced', '#8783f5'),
+  mistral: createProviderPalette('#ff7000', '#ff8c33', 'rgba(255, 112, 0, 0.09)', 'rgba(255, 112, 0, 0.22)', 'rgba(255, 112, 0, 0.2)', '#ff7000', '#ff944d'),
+  groq: createProviderPalette('#f55036', '#f7735e', 'rgba(245, 80, 54, 0.09)', 'rgba(245, 80, 54, 0.22)', 'rgba(245, 80, 54, 0.2)', '#f55036', '#fa806e'),
+  cursor: createProviderPalette('#000000', '#3f3f46', 'rgba(0, 0, 0, 0.06)', 'rgba(0, 0, 0, 0.15)', 'rgba(0, 0, 0, 0.15)', '#27272a', '#52525b'),
+  copilot: createProviderPalette('#1f6feb', '#388bfd', 'rgba(31, 111, 235, 0.08)', 'rgba(31, 111, 235, 0.2)', 'rgba(31, 111, 235, 0.2)', '#1f6feb', '#79b8ff'),
+  perplexity: createProviderPalette('#20808d', '#22b8cf', 'rgba(32, 128, 141, 0.09)', 'rgba(32, 128, 141, 0.22)', 'rgba(34, 184, 207, 0.2)', '#20808d', '#5bc0ce'),
+  grok: createProviderPalette('#18181b', '#52525b', 'rgba(24, 24, 27, 0.06)', 'rgba(24, 24, 27, 0.15)', 'rgba(24, 24, 27, 0.15)', '#27272a', '#6b7280'),
+  poe: createProviderPalette('#5d3fd3', '#7c5cf0', 'rgba(93, 63, 211, 0.09)', 'rgba(93, 63, 211, 0.22)', 'rgba(93, 63, 211, 0.2)', '#5d3fd3', '#a98bf5'),
+  custom: createProviderPalette('#8b5cf6', '#a78bfa', 'rgba(139, 92, 246, 0.08)', 'rgba(139, 92, 246, 0.2)', 'rgba(139, 92, 246, 0.2)', '#8b5cf6', '#c4b5fd'),
+} as const;
+
+export const Colors = {
+  ...UI_SURFACE_COLORS,
+  ...PROVIDER_PALETTES,
+} as const;
+
+type ProviderIdentity = {
+  displayName: string;
+  vendor: string;
+};
+
+const PROVIDER_IDENTITIES: Record<ProviderType, ProviderIdentity> = {
+  claude: { displayName: 'Claude', vendor: 'Anthropic' },
+  chatgpt: { displayName: 'ChatGPT', vendor: 'OpenAI' },
+  gemini: { displayName: 'Gemini', vendor: 'Google' },
+  antigravity: { displayName: 'Antigravity', vendor: 'Google AI' },
+  deepseek: { displayName: 'DeepSeek', vendor: 'DeepSeek' },
+  qwen: { displayName: 'Qwen', vendor: 'Alibaba Qwen' },
+  mistral: { displayName: 'Mistral', vendor: 'Mistral AI' },
+  groq: { displayName: 'Groq', vendor: 'Groq' },
+  cursor: { displayName: 'Cursor', vendor: 'Anysphere' },
+  copilot: { displayName: 'GitHub Copilot', vendor: 'GitHub' },
+  perplexity: { displayName: 'Perplexity', vendor: 'Perplexity' },
+  grok: { displayName: 'Grok', vendor: 'xAI' },
+  poe: { displayName: 'Poe', vendor: 'Quora' },
+  custom: { displayName: 'Other service', vendor: 'Custom endpoint' },
+};
+
+function mapProviderIdentity(field: keyof ProviderIdentity): Record<ProviderType, string> {
+  const result = {} as Record<ProviderType, string>;
+  for (const key of Object.keys(PROVIDER_IDENTITIES) as ProviderType[]) {
+    result[key] = PROVIDER_IDENTITIES[key][field];
+  }
+  return result;
+}
+
+export const PROVIDER_NAMES: Record<ProviderType, string> = mapProviderIdentity('displayName');
+
+export const PROVIDER_COMPANY: Record<ProviderType, string> = mapProviderIdentity('vendor');
 export const LAB_BRAND_PALETTES: Record<ProviderType, { primary: string; name: string }> = {
   claude: { primary: '#d97757', name: 'Anthropic' },     // Official Terracotta/Coral
   chatgpt: { primary: '#10a37f', name: 'OpenAI' },       // Official Emerald/Teal
