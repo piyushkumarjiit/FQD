@@ -243,6 +243,60 @@ assert(
   ),
   'fqd-agy-recovery.service [Service] uses /usr/local/bin/node'
 );
+assert(
+  recoveryService.get('Service')?.get('User')?.[0] !== 'agentic',
+  'fqd-agy-recovery.service [Service] User is not hardcoded to agentic',
+  recoveryService.get('Service')?.get('User')?.[0]
+);
+
+// Bare-metal deploy fixes: deploy.sh, fqd.service, nginx.conf, Caddyfile.internal
+const deploySh = readFileSync(join(root, 'deploy/deploy.sh'), 'utf8');
+const bashCheck = run('bash', ['-n', join(root, 'deploy/deploy.sh')]);
+assert(bashCheck.status === 0, 'deploy/deploy.sh passes bash -n syntax check', bashCheck.stderr);
+
+const configTs = readFileSync(join(root, 'server/src/config.ts'), 'utf8');
+const minSecretMatch = configTs.match(/const\s+MIN_SECRET_LENGTH\s*=\s*(\d+)\s*;/);
+const minSecretLen = minSecretMatch ? Number(minSecretMatch[1]) : 16;
+const secretExprMatches = [...deploySh.matchAll(/node -e "([^"]*randomBytes[^"]*)"/g)];
+assert(
+  secretExprMatches.length >= 2,
+  'deploy/deploy.sh generates both ADMIN_PASSWORD and APP_SECRET with node crypto.randomBytes',
+  `found ${secretExprMatches.length}`
+);
+for (const [idx, m] of secretExprMatches.entries()) {
+  const gen = run(process.execPath, ['-e', m[1]]);
+  const val = (gen.stdout ?? '').trim();
+  assert(
+    gen.status === 0 && val.length >= minSecretLen,
+    `deploy/deploy.sh secret #${idx + 1} length (${val.length}) >= MIN_SECRET_LENGTH (${minSecretLen})`,
+    m[1]
+  );
+}
+assert(
+  /(?:install\s+-m\s+0?600|umask\s+0?077)/.test(deploySh),
+  'deploy/deploy.sh writes server/.env with 0600 permissions'
+);
+assert(/\bTRUST_PROXY=1\b/.test(deploySh), 'deploy/deploy.sh sets TRUST_PROXY=1');
+assert(/\bfqd\b/.test(deploySh) && /\buseradd\b/.test(deploySh), 'deploy/deploy.sh creates fqd system user if absent');
+assert(/\bchown\b[^\n]*\bfqd\b/.test(deploySh), 'deploy/deploy.sh chowns app/data dirs to fqd');
+
+const fqdService = parseSystemdUnit(readFileSync(join(root, 'deploy/fqd.service'), 'utf8'));
+assert(fqdService.get('Service')?.get('User')?.[0] === 'fqd', 'fqd.service [Service] runs as User=fqd');
+assert(fqdService.get('Service')?.get('Group')?.[0] === 'fqd', 'fqd.service [Service] runs as Group=fqd');
+
+const nginxConf = readFileSync(join(root, 'deploy/nginx.conf'), 'utf8');
+const sseMatch = nginxConf.match(/location\s*=\s*\/api\/local\/check-requests\/stream\s*\{([^}]*)\}/);
+assert(Boolean(sseMatch), 'nginx.conf has dedicated location = /api/local/check-requests/stream');
+if (sseMatch) {
+  const sseBlock = sseMatch[1];
+  assert(/proxy_buffering\s+off\s*;/.test(sseBlock), 'nginx.conf SSE location disables proxy_buffering');
+  assert(/proxy_cache\s+off\s*;/.test(sseBlock), 'nginx.conf SSE location disables proxy_cache');
+  assert(/proxy_read_timeout\s+3600s\s*;/.test(sseBlock), 'nginx.conf SSE location sets proxy_read_timeout 3600s');
+}
+
+const caddyInternal = readFileSync(join(root, 'deploy/caddy/Caddyfile.internal'), 'utf8');
+assert(!caddyInternal.includes('tracker.lan'), 'Caddyfile.internal does not reference tracker.lan');
+assert(caddyInternal.includes('fqd.example.test'), 'Caddyfile.internal uses neutral fqd.example.test example');
 
 console.log(`\n${total - failed}/${total} passed`);
 if (failed > 0) process.exit(1);

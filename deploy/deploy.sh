@@ -6,17 +6,26 @@ set -euo pipefail
 APP_DIR=/opt/fqd
 DOMAIN="${DOMAIN:?set DOMAIN=your-domain}"
 
+if ! id -u fqd >/dev/null 2>&1; then
+  echo "==> Creating fqd system user"
+  sudo useradd --system --no-create-home --shell /usr/sbin/nologin fqd
+fi
+
 echo "==> Installing files to $APP_DIR"
 sudo mkdir -p "$APP_DIR/server/dist" "$APP_DIR/web/dist" "$APP_DIR/data"
 sudo cp server/dist/server.mjs "$APP_DIR/server/dist/"
 sudo cp -r web/dist/. "$APP_DIR/web/dist/"
+sudo chown -R fqd:fqd "$APP_DIR"
 
 if [ ! -f "$APP_DIR/server/.env" ]; then
   echo "==> Creating server/.env (edit the password & secret!)"
+  ADMIN_PW=$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")
   SECRET=$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")
+  sudo install -m 0600 -o fqd -g fqd /dev/null "$APP_DIR/server/.env"
   sudo tee "$APP_DIR/server/.env" >/dev/null <<ENV
-ADMIN_PASSWORD=$(node -e "console.log(require('crypto').randomBytes(9).toString('base64url'))")
+ADMIN_PASSWORD=$ADMIN_PW
 APP_SECRET=$SECRET
+TRUST_PROXY=1
 PORT=8795
 POLL_INTERVAL_MIN=10
 DATA_DIR=$APP_DIR/data

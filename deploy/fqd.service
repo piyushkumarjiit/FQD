@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=fqd
+Group=fqd
 WorkingDirectory=/opt/fqd
 EnvironmentFile=/opt/fqd/server/.env
 ExecStart=/usr/bin/node /opt/fqd/server/dist/server.mjs
