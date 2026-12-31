@@ -1,13 +1,6 @@
-/**
- * Network helpers shared by all providers.
- *
- * Every request is sent with `credentials: 'omit'`. On Android, React Native's
- * networking stack shares one cookie jar with every WebView in the app; without
- * this flag a request for account #2 would silently carry the cookies of
- * whichever account last logged in through a WebView, and both accounts would
- * show identical numbers. With it, the only identity a request carries is the
- * token / cookie header we attach explicitly for that account.
- */
+// Shared HTTP utilities for provider requests.
+// Requests explicitly set `credentials: 'omit'` so no ambient cookie jar leaks
+// credentials across accounts.
 function isPrivateIPv4(host: string): boolean {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return false;
@@ -265,71 +258,77 @@ function withoutCredentialHeaders(headers: HeadersInit | undefined): Record<stri
  * manually, at most three hops, and every Location is re-checked against the
  * same guard before it is fetched. Only GET and HEAD are followed.
  */
-export async function isolatedFetch(
-  url: string,
-  init: RequestInit & { timeoutMs?: number } = {}
-): Promise<Response> {
-  const { timeoutMs = 15000, ...rest } = init;
-  const method = (rest.method || 'GET').toUpperCase();
+export type IsolatedFetchInit = RequestInit & { timeoutMs?: number };
+
+async function drainBodySilently(resp: Response): Promise<void> {
+  try {
+    await resp.body?.cancel();
+  } catch {
+    // Stream may already be closed or locked.
+  }
+}
+
+function attachRedirectedFlag(resp: Response): void {
+  try {
+    Object.defineProperty(resp, 'redirected', { value: true, configurable: true });
+  } catch {
+    // Non-configurable Response objects can ignore this informational marker.
+  }
+}
+
+function resolveNextHop(resp: Response, currentUrl: URL, method: string, redirectsUsed: number): URL {
+  if (method !== 'GET' && method !== 'HEAD') {
+    throw new Error('Redirects are not followed for this request method');
+  }
+  if (redirectsUsed >= MAX_REDIRECTS) {
+    throw new Error('Too many redirects');
+  }
+  const locationHeader = resp.headers.get('location');
+  if (!locationHeader) {
+    throw new Error('Redirect without a Location header');
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(locationHeader, currentUrl);
+  } catch {
+    throw new Error('Invalid redirect URL');
+  }
+  return assertSafeUrl(resolved.toString());
+}
+
+export async function isolatedFetch(url: string, init: IsolatedFetchInit = {}): Promise<Response> {
+  const { timeoutMs = 15_000, ...requestInit } = init;
+  const method = (requestInit.method || 'GET').toUpperCase();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
-    let current = assertSafeUrl(url);
-    let headers = rest.headers;
-    await assertHostResolvesSafe(current, controller.signal);
-    for (let hop = 0; ; hop++) {
-      const resp = await fetch(current.toString(), {
-        ...rest,
-        headers,
+    let targetUrl = assertSafeUrl(url);
+    let activeHeaders = requestInit.headers;
+    let redirectsFollowed = 0;
+
+    while (true) {
+      await assertHostResolvesSafe(targetUrl, controller.signal);
+      const response = await fetch(targetUrl.toString(), {
+        ...requestInit,
+        headers: activeHeaders,
         credentials: 'omit',
         redirect: 'manual',
         signal: controller.signal,
       });
-      if (!REDIRECT_STATUSES.has(resp.status)) {
-        // Callers use `response.redirected` to spot a login/consent page, which
-        // `redirect: 'manual'` no longer sets by itself.
-        if (hop > 0) {
-          try {
-            Object.defineProperty(resp, 'redirected', { value: true, configurable: true });
-          } catch {
-            // Informational only; never fail the request over it.
-          }
-        }
-        return resp;
+
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        if (redirectsFollowed > 0) attachRedirectedFlag(response);
+        return response;
       }
-      if (method !== 'GET' && method !== 'HEAD') {
-        try {
-          await resp.body?.cancel();
-        } catch {
-          // already closed
-        }
-        throw new Error('Redirects are not followed for this request method');
+
+      await drainBodySilently(response);
+      const nextUrl = resolveNextHop(response, targetUrl, method, redirectsFollowed);
+      if (nextUrl.origin !== targetUrl.origin) {
+        activeHeaders = withoutCredentialHeaders(activeHeaders);
       }
-      if (hop >= MAX_REDIRECTS) {
-        try {
-          await resp.body?.cancel();
-        } catch {
-          // already closed
-        }
-        throw new Error('Too many redirects');
-      }
-      const location = resp.headers.get('location');
-      try {
-        await resp.body?.cancel();
-      } catch {
-        // already closed
-      }
-      if (!location) throw new Error('Redirect without a Location header');
-      let next: URL;
-      try {
-        next = new URL(location, current);
-      } catch {
-        throw new Error('Invalid redirect URL');
-      }
-      const nextSafe = assertSafeUrl(next.toString());
-      if (nextSafe.origin !== current.origin) headers = withoutCredentialHeaders(headers);
-      current = nextSafe;
-      await assertHostResolvesSafe(current, controller.signal);
+      targetUrl = nextUrl;
+      redirectsFollowed += 1;
     }
   } finally {
     clearTimeout(timer);
@@ -337,88 +336,40 @@ export async function isolatedFetch(
 }
 
 export async function readJsonSafe(resp: Response): Promise<any> {
+  let payloadText: string;
   try {
-    const text = await readTextSafe(resp);
-    return text ? JSON.parse(text) : null;
-  } catch (e) {
-    // A body over the limit is a real failure, not unparsable JSON.
-    if (e instanceof ResponseTooLargeError) throw e;
+    payloadText = await readTextSafe(resp);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) throw err;
+    return null;
+  }
+  if (!payloadText) return null;
+  try {
+    return JSON.parse(payloadText);
+  } catch {
     return null;
   }
 }
 
-const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-export function bytesToBase64Url(bytes: Uint8Array): string {
-  let out = '';
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out +=
-      B64_ALPHABET[(n >> 18) & 63] +
-      B64_ALPHABET[(n >> 12) & 63] +
-      B64_ALPHABET[(n >> 6) & 63] +
-      B64_ALPHABET[n & 63];
+function decodeBase64UrlSegment(segment: string): string {
+  const standardBase64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const paddingNeeded = (4 - (standardBase64.length % 4)) % 4;
+  const padded = standardBase64 + '='.repeat(paddingNeeded);
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(padded, 'base64').toString('utf8');
   }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i] << 16;
-    out += B64_ALPHABET[(n >> 18) & 63] + B64_ALPHABET[(n >> 12) & 63];
-  } else if (rest === 2) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out +=
-      B64_ALPHABET[(n >> 18) & 63] + B64_ALPHABET[(n >> 12) & 63] + B64_ALPHABET[(n >> 6) & 63];
-  }
-  return out.replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-export function base64ToBase64Url(b64: string): string {
-  return b64.replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-function base64UrlDecodeToString(input: string): string {
-  const clean = input.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-  const bytes: number[] = [];
-  let buffer = 0;
-  let bits = 0;
-  for (const ch of clean) {
-    const v = B64_ALPHABET.indexOf(ch);
-    if (v < 0) continue;
-    buffer = (buffer << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      bytes.push((buffer >> bits) & 0xff);
-    }
-  }
-  // UTF-8 decode
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i];
-    if (b < 0x80) out += String.fromCharCode(b);
-    else if (b < 0xe0) out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[++i] & 0x3f));
-    else if (b < 0xf0)
-      out += String.fromCharCode(
-        ((b & 0x0f) << 12) | ((bytes[++i] & 0x3f) << 6) | (bytes[++i] & 0x3f)
-      );
-    else {
-      const cp =
-        ((b & 0x07) << 18) |
-        ((bytes[++i] & 0x3f) << 12) |
-        ((bytes[++i] & 0x3f) << 6) |
-        (bytes[++i] & 0x3f);
-      out += String.fromCodePoint(cp);
-    }
-  }
-  return out;
+  const rawBinary = atob(padded);
+  const octets = Uint8Array.from(rawBinary, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(octets);
 }
 
 export function decodeJwtPayload(token: string | undefined | null): Record<string, any> | null {
-  if (!token) return null;
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
-  if (parts.length < 2) return null;
+  if (parts.length < 2 || !parts[1]) return null;
   try {
-    return JSON.parse(base64UrlDecodeToString(parts[1]));
+    const decoded = JSON.parse(decodeBase64UrlSegment(parts[1]));
+    return decoded !== null && typeof decoded === 'object' ? decoded : null;
   } catch {
     return null;
   }
