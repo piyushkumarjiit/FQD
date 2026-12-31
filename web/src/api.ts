@@ -228,7 +228,6 @@ export const api = { // Panel API client
       cpaActiveWindowMin?: number;
       cpaUsageHealthy?: boolean;
       unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
-      telegram: boolean;
       localIngest?: boolean;
       usageWindowRetentionDays?: number;
       gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
@@ -414,7 +413,6 @@ export const api = { // Panel API client
       method: 'POST',
       body: json(accountId ? { accountId } : {}),
     }),
-  telegramTest: () => call<{ ok: true }>('/api/telegram/test', { method: 'POST' }),
   cpaOverview: () => call<WatermarkFleetOverview>('/api/cpa/overview'),
   cpaHold: (req: { accountId: string; hold: ManualHoldType; reason?: string; ttlSeconds?: number; ttl?: number; actor?: string }) =>
     call<{

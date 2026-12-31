@@ -18,7 +18,7 @@ FQD is a single Node.js (22 or 24) process that polls quota data, stores it in S
 
 | Path | Contents |
 | :--- | :--- |
-| `src/` | Code shared by the server and the web panel: provider adapters (`services/providers`), OAuth flows, capacity math, CLIProxy transport and routing planner (`services/cpa`), formatters. No Node-only APIs. |
+| `src/` | Code shared by the server and the web panel: provider adapters (`services/providers`), OAuth flows, capacity math, CLIProxy transport and routing planner (`services/cpa`). No Node-only APIs. |
 | `server/src/` | The server: HTTP app, auth, config validation, SQLite store, pollers, routing engines, metrics. Built to `server/dist/server.mjs`. |
 | `web/src/` | React panel with four pages (Overview, Accounts, Usage, Settings) and one account panel. `App.tsx` holds the shell and data loading, `route.ts` the hash routes (every drill-down filter lives in the URL), and `components/` one folder per page. Built to `web/dist`. |
 | `tests/` | Plain `tsx` test scripts; `npm test` runs them all. `tests/vrt` holds visual-regression baselines for `npm run test:ui:vrt`. |
@@ -40,7 +40,6 @@ FQD is a single Node.js (22 or 24) process that polls quota data, stores it in S
 | `cpaUsageCollector.ts`, `telemetry.ts` | Read-only request and token telemetry from CLIProxy's usage queue. |
 | `src/services/liteLlmUsage.ts` | LiteLLM usage for `/api/usage`: reads the aggregated daily activity and the alias map (`/model/info`), groups by alias and provider family, and joins aliases to CLIProxy accounts on the model name. Needs an admin-read key. |
 | `quotaCache.ts`, `metrics.ts` | Build the `/api/quota` view and Prometheus text with ETags. |
-| `notify.ts` | In-app alert log and optional Telegram delivery. |
 | `net.ts` | Outbound guard: resolves hostnames and refuses private or reserved addresses for provider calls; caps response size. |
 
 ## Account states
@@ -52,7 +51,7 @@ The levels come from the routing policy (`policy.yaml`, or the built-in defaults
 3. **Tight** at or below the drain level (Pro 20%, Non-Pro 40% by default).
 4. **Healthy** otherwise.
 
-Every page uses this function so counts and labels agree. Telegram alerts and bar colours use the same levels.
+Every page uses this function so counts and labels agree. The in-app alert log and bar colours use the same levels.
 
 ## Known limitations
 

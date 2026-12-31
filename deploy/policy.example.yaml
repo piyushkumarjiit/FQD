@@ -5,7 +5,7 @@
 # defaults. A file that fails validation is ignored and FQD falls back to shadow mode.
 #
 # These levels drive everything FQD decides about quota: routing in CLIProxy, the
-# Healthy / Tight / Exhausted status in the panel, bar colours and Telegram alerts.
+# Healthy / Tight / Exhausted status in the panel, bar colours and the alert log.
 
 # off: FQD leaves routing alone. shadow: FQD logs what it would change.
 # enforce: FQD drains and disables accounts in CLIProxy (needs its weighted

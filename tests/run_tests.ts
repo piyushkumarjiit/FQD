@@ -1,11 +1,7 @@
 import { parseCurlForProvider, parseManualInput } from '../src/services/curlParser';
-import { formatTimeRemaining, plural } from '../src/utils/formatters';
 import { ClaudeProvider, parseClaudeUsage } from '../src/services/providers/ClaudeProvider';
 import { ChatGPTProvider, parseChatGPTUsage } from '../src/services/providers/ChatGPTProvider';
-import { GeminiProvider } from '../src/services/providers/GeminiProvider';
 import { mergeWithPrevious } from '../src/services/providers/common';
-import { applyRecipe, autoDetectWindows, mapWindow, RecipeProvider, resolvePath } from '../src/services/providers/recipe';
-import { getProvider } from '../src/services/providers';
 import { parseAuthCode } from '../src/services/oauth/authCode';
 import { identityFromTokens, isChatGPTCallbackUrl } from '../src/services/oauth/chatgptOAuth';
 import { claudePlanFromProfile, isClaudeCallbackUrl } from '../src/services/oauth/claudeOAuth';
@@ -78,16 +74,11 @@ async function runAllTests() {
     const chatgptCurl = `curl 'https://chatgpt.com/backend-api/wham/usage' -H 'cookie: __Secure-next-auth.session-token=jwt; cf_clearance=abc' -H 'chatgpt-account-id: acct-openai-99'`;
     assert(parseCurlForProvider(chatgptCurl, 'chatgpt').orgId === 'acct-openai-99', 'ChatGPT cURL: account id');
 
-    const geminiCurl = `curl 'https://gemini.google.com/_/BardChatUi/data/batchexecute?bl=boq_assistant-bard_2026&f.sid=-123456789&at=SNlM0e_token_val' -H 'cookie: __Secure-1PSID=sid_val; __Secure-1PSIDTS=ts_val'`;
-    const g = parseCurlForProvider(geminiCurl, 'gemini');
-    assert(g.bl === 'boq_assistant-bard_2026' && g.sid === '-123456789' && g.atToken === 'SNlM0e_token_val', 'Gemini cURL: bl/sid/at');
-
     const m1 = parseManualInput('sk-ant-sid01-abc_DEF-123', 'claude');
     assert(m1.ok && m1.credentials.sessionKey === 'sk-ant-sid01-abc_DEF-123' && m1.credentials.authType === 'cookie', 'Manual input: bare sessionKey');
     const m2 = parseManualInput('Bearer ' + fakeJwt({ a: 1 }), 'chatgpt');
     assert(m2.ok && m2.credentials.authType === 'token', 'Manual input: ChatGPT access token');
     assert(!parseManualInput('hello', 'claude').ok, 'Manual input: garbage is rejected');
-    assert(!parseManualInput('foo=bar', 'gemini').ok, 'Manual input: Gemini without PSID is rejected');
   }
 
   console.log('\nSuite 2: OAuth callback and codes');
@@ -205,8 +196,6 @@ async function runAllTests() {
 
     const empty = await new ChatGPTProvider().fetchUsage('g', {});
     assert(empty.snapshot.status === 'not_configured', 'ChatGPT without data → not_configured');
-    const gem = await new GeminiProvider().fetchUsage('g', {});
-    assert(gem.snapshot.status === 'not_configured' && gem.snapshot.buckets.length === 0, 'Gemini without data → not_configured');
 
     const prev: UsageSnapshot = {
       accountId: 'x', providerType: 'claude', planName: 'Pro', status: 'ok', fetchedAt: '2026-01-01T00:00:00Z',
@@ -215,69 +204,6 @@ async function runAllTests() {
     const failed: UsageSnapshot = { ...prev, status: 'rate_limited', errorMessage: '429', buckets: [], fetchedAt: new Date().toISOString() };
     const merged = mergeWithPrevious(failed, prev);
     assert(merged.isStale === true && merged.buckets[0].utilizationPercent === 40 && merged.status === 'rate_limited', 'Transient failure: last real data is marked stale');
-  }
-
-  console.log('\nSuite 7: Formatting');
-  {
-    assert(formatTimeRemaining(null) === '—', 'null → —');
-    assert(formatTimeRemaining(new Date(Date.now() - 5000).toISOString()) === 'Reset', 'past → Reset');
-    assert(formatTimeRemaining(new Date(Date.now() + 25 * 60e3 + 500).toISOString()) === '25m', '25m');
-    assert(formatTimeRemaining(new Date(Date.now() + (2 * 3600 + 15 * 60) * 1000 + 500).toISOString()) === '2h 15m', '2h 15m');
-    assert(formatTimeRemaining(new Date(Date.now() + (3 * 86400 + 4 * 3600) * 1000 + 500).toISOString()) === '3d 4h', '3d 4h');
-    assert(plural(1, ['item', 'items', 'items']) === 'item' && plural(4, ['item', 'items', 'items']) === 'items' && plural(11, ['a', 'b', 'c']) === 'c', 'Pluralization');
-  }
-
-  console.log('\nSuite 8: Recipe engine (Cursor/Copilot/Perplexity/… + Custom)');
-  {
-    assert(resolvePath({ a: { b: [{ c: 7 }] } }, 'a.b[0].c') === 7, 'resolvePath: nested path with index');
-    assert(resolvePath({ a: 1 }, 'x.y') === undefined, 'resolvePath: missing path → undefined');
-
-    // used/limit mapping (Cursor shape)
-    const cursorBody = { 'gpt-4': { numRequests: 125, maxRequestUsage: 500 } };
-    const b = mapWindow(cursorBody, { id: 'p', label: 'Premium', windowType: 'monthly_30d', usedPath: 'gpt-4.numRequests', limitPath: 'gpt-4.maxRequestUsage' })!;
-    assert(b.utilizationPercent === 25 && b.remainingPercent === 75, 'mapWindow: used/limit → 25% used');
-    assert(b.details?.used === '125' && b.details?.limit === '500', 'mapWindow: used/limit details');
-
-    // remaining/limit (Grok/Poe shape)
-    const grok = mapWindow({ remainingQueries: 8, totalQueries: 20 }, { id: 'w', label: 'W', windowType: 'sliding_window', remainingPath: 'remainingQueries', limitPath: 'totalQueries' })!;
-    assert(grok.utilizationPercent === 60, 'mapWindow: remaining/limit → 60% used');
-
-    // percent 0-1 with scale
-    const frac = mapWindow({ u: 0.42 }, { id: 'x', label: 'X', windowType: 'sliding_window', usedPercentPath: 'u', percentScale: 1 })!;
-    assert(frac.utilizationPercent === 42, 'mapWindow: 0-1 fraction is scaled to percent');
-
-    // reset formats
-    const r = mapWindow({ u: 10, reset: 120 }, { id: 'r', label: 'R', windowType: 'sliding_window', usedPercentPath: 'u', resetPath: 'reset', resetFormat: 'seconds_from_now' })!;
-    assert(r.resetsAt !== null && (r.resetSecondsRemaining ?? 0) > 100, 'mapWindow: reset seconds_from_now');
-
-    // auto-detect for custom (arbitrary response)
-    const auto = autoDetectWindows({ limits: { used: 30, limit: 100, resetAt: new Date(Date.now() + 3600e3).toISOString() } });
-    assert(auto.length === 1 && auto[0].utilizationPercent === 30, 'autoDetect: finds used/limit in arbitrary JSON');
-    const autoPct = autoDetectWindows({ quota: { utilization: 0.5 } });
-    assert(autoPct.length === 1 && autoPct[0].utilizationPercent === 50, 'autoDetect: finds utilization fraction');
-
-    // applyRecipe end-to-end
-    const snap = applyRecipe('acc', 'cursor', { usageUrl: 'x', auth: 'cookie', planPath: 'plan', windows: [{ id: 'p', label: 'P', windowType: 'monthly_30d', usedPath: 'u', limitPath: 'l' }] } as any, { plan: 'Pro', u: 1, l: 4 });
-    assert(snap.status === 'ok' && snap.planName === 'Pro' && snap.buckets[0].utilizationPercent === 25, 'applyRecipe: builds snapshot + plan');
-
-    // registry returns a RecipeProvider for new types
-    assert(getProvider('grok') instanceof RecipeProvider && getProvider('custom') instanceof RecipeProvider, 'Registry: new services → RecipeProvider');
-
-    // custom cURL → recipe
-    const customCurl = `curl 'https://api.svc.com/v1/usage' -H 'cookie: session=abc' `;
-    const cm = parseManualInput(customCurl, 'custom');
-    assert(cm.ok && cm.credentials.recipe?.usageUrl === 'https://api.svc.com/v1/usage' && cm.credentials.recipe?.auth === 'cookie', 'Custom: cURL → recipe with URL and cookie-auth');
-    const cmPost = parseManualInput(`curl 'https://poe.com/api/gql_POST' -H 'authorization: Bearer eyJx.y.z' --data-raw '{"q":1}'`, 'custom');
-    assert(cmPost.ok && cmPost.credentials.recipe?.method === 'POST' && cmPost.credentials.recipe?.body === '{"q":1}' && cmPost.credentials.recipe?.auth === 'bearer', 'Custom: POST + body + bearer');
-
-    // recipe provider cURL extracts cookie
-    const cur = parseManualInput(`curl 'https://cursor.com/api/usage' -H 'cookie: WorkosCursorSessionToken=xyz'`, 'cursor');
-    assert(Boolean(cur.ok && cur.credentials.cookies?.includes('WorkosCursorSessionToken')), 'Cursor: cURL → cookie');
-
-    // needsVerification recipe with no matching fields → honest error, not crash
-    const unverified = await getProvider('mistral').fetchUsage('m', { authType: 'cookie', cookies: 'x=y' });
-    // fetch will fail on network in test env; status is error/reauth, never ok with fake data
-    assert(unverified.snapshot.status !== 'ok', 'Unverified recipe without network does not produce fake data');
   }
 
   console.log('\n========================================');

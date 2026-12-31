@@ -2,9 +2,9 @@
  * Default quota levels that decide when an account counts as tight or exhausted.
  *
  * These are the built-in defaults of the watermark policy (policy.yaml):
- * tight = drainPct, exhausted = hardStopPct. Routing, account status, bar colours
- * and Telegram alerts all read the same numbers, so a policy file that overrides
- * them changes every one of those together. Nothing else should hardcode a threshold.
+ * tight = drainPct, exhausted = hardStopPct. Routing, account status and bar colours
+ * all read the same numbers, so a policy file that overrides them changes every one of
+ * those together. Nothing else should hardcode a threshold.
  */
 export interface StatusLevels {
   /** At or below this remaining %, the account is tight (policy drainPct). */

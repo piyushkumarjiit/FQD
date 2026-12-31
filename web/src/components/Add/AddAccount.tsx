@@ -41,33 +41,11 @@ const GUIDES: Partial<Record<ProviderType, { steps: string[]; placeholder: strin
     ],
     placeholder: 'curl https://chatgpt.com/backend-api/…',
   },
-  gemini: {
-    steps: [
-      'Open gemini.google.com on your computer and sign in to the Google account you want.',
-      'DevTools (F12) → Network → send any message → batchexecute request → Copy as cURL.',
-      'For a second Google account, use a separate browser profile.',
-    ],
-    placeholder: "curl 'https://gemini.google.com/_/BardChatUi/data/batchexecute…",
-  },
-  cursor: {
-    steps: ['Open cursor.com/settings and sign in.', 'DevTools → Network → usage request → Copy as cURL.', 'Paste it here.'],
-    placeholder: 'curl https://cursor.com/api/usage …',
-  },
-  custom: {
-    steps: [
-      'Open the service website and find the page with limits/quota.',
-      'DevTools → Network → the request that returns limits → Copy as cURL.',
-      'Paste it — the server will find the percentages and reset time in the response.',
-    ],
-    placeholder: 'curl … (any service)',
-  },
 };
 
 const ADD_GROUPS: Array<{ title: string; items: ProviderType[] }> = [
-  { title: 'Main', items: ['claude', 'chatgpt', 'gemini'] },
-  { title: 'Coding', items: ['antigravity', 'cursor', 'copilot'] },
-  { title: 'Chat assistants', items: ['perplexity', 'grok', 'mistral', 'deepseek', 'poe'] },
-  { title: 'Any other service', items: ['custom'] },
+  { title: 'Main', items: ['claude', 'chatgpt'] },
+  { title: 'Coding', items: ['antigravity'] },
 ];
 
 const supportsOAuth = (p: ProviderType) => p === 'claude' || p === 'chatgpt' || p === 'antigravity';

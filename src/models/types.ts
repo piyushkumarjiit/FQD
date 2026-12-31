@@ -27,20 +27,7 @@ export type ProviderType =
 export const NATIVE_PROVIDERS: ProviderType[] = [
   'claude',
   'chatgpt',
-  'gemini',
   'antigravity',
-];
-
-export const RECIPE_PROVIDERS: ProviderType[] = [
-  'cursor',
-  'copilot',
-  'perplexity',
-  'grok',
-  'mistral',
-  'deepseek',
-  'qwen',
-  'groq',
-  'poe',
 ];
 
 export type AuthType = 'oauth' | 'cookie' | 'token' | 'cpa' | 'local_linux';
@@ -216,13 +203,7 @@ export interface AccountCredentials {
   sessionKey?: string;
   orgId?: string;
   orgUrl?: string;
-  atToken?: string;
-  bl?: string;
-  sid?: string;
   webSessionActive?: boolean;
-
-  // Custom recipe
-  recipe?: ProviderRecipe;
 
   /** Linux username for local_linux accounts. */
   linuxUser?: string;
@@ -256,46 +237,7 @@ export interface AccountCredentials {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Declarative Provider Recipes
-// ---------------------------------------------------------------------------
-
-export type ResetFormat =
-  | 'iso'
-  | 'unix_s'
-  | 'unix_ms'
-  | 'seconds_from_now'
-  | 'ms_from_now';
-
-export interface WindowMapping {
-  id: string;
-  label: string;
-  windowType: QuotaWindowType;
-  unit?: string;
-  usedPercentPath?: string;
-  remainingPath?: string;
-  usedPath?: string;
-  limitPath?: string;
-  percentScale?: 1 | 100;
-  valueIsRemaining?: boolean;
-  resetPath?: string;
-  resetFormat?: ResetFormat;
-}
-
-export interface ProviderRecipe {
-  title?: string;
-  usageUrl: string;
-  method?: 'GET' | 'POST';
-  auth: 'cookie' | 'bearer';
-  body?: string;
-  extraHeaders?: Record<string, string>;
-  planPath?: string;
-  emailPath?: string;
-  windows: WindowMapping[];
-  needsVerification?: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// 5. Alerts & Historical Utilization
+// 4. Alerts & Historical Utilization
 // ---------------------------------------------------------------------------
 
 export interface NotificationSettings {

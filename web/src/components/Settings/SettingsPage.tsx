@@ -5,7 +5,7 @@ import { type PanelData } from '../common/bits';
 
 type CpaStatus = Awaited<ReturnType<typeof api.cpaStatus>>;
 type CpaPolicyData = Awaited<ReturnType<typeof api.cpaPolicy>>;
-type ServiceKey = 'cliproxy' | 'litellm' | 'linux' | 'telegram';
+type ServiceKey = 'cliproxy' | 'litellm' | 'linux';
 type RotationStrategy = 'balanced' | 'burn_urgency' | 'drain_one';
 
 interface PolicyDraft {
@@ -258,9 +258,6 @@ export const SettingsPage: React.FC<{
         color: 'var(--ok)',
       }
     : { label: 'Off', color: 'var(--muted)' };
-  const telegramStatusInfo = data.telegram
-    ? { label: 'Configured', color: 'var(--ok)' }
-    : { label: 'Off', color: 'var(--muted)' };
 
   const toggleSvc = (key: ServiceKey) => setOpenSvc((cur) => (cur === key ? null : key));
 
@@ -294,14 +291,6 @@ export const SettingsPage: React.FC<{
       notify(e instanceof Error ? e.message : 'Could not change routing mode.');
     } finally {
       setBusy(false);
-    }
-  };
-  const sendTest = async () => {
-    try {
-      await api.telegramTest();
-      notify('Test message sent.');
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Test message failed.');
     }
   };
   const updateDraft = (updater: (cur: PolicyDraft) => PolicyDraft) => {
@@ -476,23 +465,6 @@ export const SettingsPage: React.FC<{
                 : 'Not configured'}
             </div>
           </button>
-
-          <button
-            type="button"
-            className={`svc-pill${openSvc === 'telegram' ? ' open' : ''}`}
-            aria-expanded={openSvc === 'telegram'}
-            onClick={() => toggleSvc('telegram')}
-          >
-            <div className="svc-pill-head">
-              <span className="svc-pill-name">Telegram</span>
-              <span className="svc-pill-status" style={{ color: telegramStatusInfo.color }}>
-                <i />{telegramStatusInfo.label}
-              </span>
-            </div>
-            <div className="svc-pill-sub">
-              {data.telegram ? 'Low-quota & re-login alerts' : 'Not configured'}
-            </div>
-          </button>
         </div>
 
         {openSvc && (
@@ -532,20 +504,6 @@ export const SettingsPage: React.FC<{
               ) : (
                 <span>
                   Set <code>LOCAL_INGEST_TOKEN</code> in the server environment to enable scoped push ingest.
-                </span>
-              )
-            )}
-            {openSvc === 'telegram' && (
-              data.telegram ? (
-                <>
-                  <span>Low-quota, reset and re-login alerts are active.</span>
-                  <button type="button" className="btn" onClick={sendTest}>
-                    Send test message
-                  </button>
-                </>
-              ) : (
-                <span>
-                  Set <code>TELEGRAM_BOT_TOKEN</code> and <code>TELEGRAM_CHAT_ID</code> in the server environment to enable low-quota and re-login alerts.
                 </span>
               )
             )}

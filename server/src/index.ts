@@ -242,7 +242,6 @@ const server = createApp(
     trustProxy: process.env.TRUST_PROXY === '1',
     webDir: WEB_DIR,
     sessionDays: SESSION_DAYS,
-    telegram: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
     allowedHosts: ALLOWED_HOSTS,
     maxHeaderSize: 8192,
   },

@@ -234,7 +234,7 @@ th.num { text-align: right; }
 .lvl:last-of-type { border-bottom: none; }
 .lvl.head { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 
-.svc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.svc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .svc-pill { text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--inset); cursor: pointer; transition: border-color 0.12s, background 0.12s; min-width: 0; }
 .svc-pill:hover { border-color: var(--border-hi); background: var(--hover); }
 .svc-pill.open { border-color: var(--accent); background: var(--card-hi); }
