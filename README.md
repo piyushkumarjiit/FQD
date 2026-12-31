@@ -35,7 +35,7 @@ If you route coding agents through a pool of subscription accounts (Google Antig
 
 - **Routing control for CLIProxy.** In `enforce` mode FQD drains accounts that are running low and disables exhausted ones, then brings them back after their quota resets. See [Routing policy and enforce mode](#routing-policy-and-enforce-mode).
 - **Unified usage, cache savings, and spend.** One deduplicated report across CLIProxy (`cpa_usage`, including `cache_read_tokens`, `cache_creation_tokens`, `ttft_ms`, `latency_ms`, and `429`/`5xx` status breakdown), Local Linux CLI/AGY (`local_usage` with uncached input normalization), and LiteLLM (`prompt_caching_savings_spend`, virtual keys via `breakdown.api_keys`, and daily trends), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
-- **Alerts** in Telegram when an account gets tight or exhausted, recovers, or needs signing in again.
+- **In-app alert log** recording when an account gets tight or exhausted, recovers, or needs signing in again.
 - **Machine-readable output & pool control.** `GET /api/quota`, `GET /api/quota/providers` (per-provider remaining %, `5h`/`7d` averages, per-bucket reset times, operational counts, and pool filtering via `linuxUser`/`excludeLinuxUser`/`maxAgeSeconds`), `GET /api/quota/recommend` (ranked candidate selection with optional IP allowlist or scoped Node Tokens), `POST /api/quota/report-error` (advisory TTL cooldowns), and `GET /metrics` (Prometheus).
 
 ### When to use FQD
@@ -91,7 +91,6 @@ All integrations are configured through environment variables; see [`.env.exampl
 | Routing mode | `CPA_ROUTING_MODE` | `off`, `shadow` or `enforce`. Overrides the mode in the policy file. |
 | LiteLLM | `LITELLM_URL`, `LITELLM_KEY` | Usage by alias, model and provider. Use a read-only key (see below), never your master key. |
 | Local Linux Ingest | `LOCAL_INGEST_TOKEN` | Bearer token (at least 24 characters) for the `/api/local/*` endpoints used by Linux workstations/servers (see [`docs/local-linux-setup.md`](docs/local-linux-setup.md)). |
-| Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional alert channel. |
 
 Accounts that CLIProxy does not serve can be added directly from the Accounts page; FQD then signs in and polls them itself.
 
@@ -186,7 +185,7 @@ One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** wit
 
 <img src="docs/screenshots/settings.png" width="92%" alt="Settings page with compact System Status bar, CLIProxy Routing card with Drain One at a Time preset, Quota Sync & Data, and Remote Machines & Agent API" />
 
-- **System Status bar:** Compact 4-pill status strip for **CLIProxy**, **LiteLLM**, **Local Linux**, and **Telegram**; click any pill to inspect its connection URL, active routing strategy, last sync time, or send a Telegram test message.
+- **System Status bar:** Compact 3-pill status strip for **CLIProxy**, **LiteLLM**, and **Local Linux**; click any pill to inspect its connection URL, active routing strategy, or last sync time.
 - **CLIProxy Routing:** Master `Off | Observe | Enforce` segmented toggle and `Save policy` button, three one-click strategy presets (**Drain One at a Time**, **Spread by Urgency**, and **Balanced**), interactive **Spillover & Cutoff Thresholds** sliders (`5–50%` spillover, `0–15%` hard-stop where `0%` lets the active session finish to preserve prompt cache hits), linked **Managed CLIProxy Providers** checkboxes, 1-click *Re-manage all* for unmanaged CLIProxy accounts, and collapsible **Advanced routing thresholds**.
 - **Quota Sync & Data:** **CLIProxy quota sync** interval (`Manual only` with preserved auto interval and local `.jsonl`/CLIProxy log continuity, or `5m`–`60m`) + **Sync now**, **Skip idle CLIProxy accounts**, and **Cycle history retention** (`30`–`730` days, default `180` days; raw per-request logs retained `30` days in SQLite).
 - **Remote Machines & Agent API:** **Trusted LAN IPs** read-only IP/CIDR allowlist and revocable **Machine tokens** for dev machines and coding agents.
@@ -243,7 +242,7 @@ The policy sets two levels per tier, as percent of quota left in an account's ti
 
 Note that `hardStopPct: 2%` (Pro) / `5%` (Non-Pro) is the bare-YAML fallback when no preset is applied; the **Settings** UI presets set `hardStopPct` to `0%` (`drain_one`, so the active session finishes for prompt cache hits) or `5%` (`burn_urgency` and `balanced`).
 
-Each level has a recovery point a little higher (`drainRecoveryPct`, `hardStopRecoveryPct`) so accounts do not flap in and out. FQD also stops an account early when its current burn rate would cross the hard stop before the next check. The same levels drive the status badges, bar colours and Telegram alerts, so what you see is what FQD does.
+Each level has a recovery point a little higher (`drainRecoveryPct`, `hardStopRecoveryPct`) so accounts do not flap in and out. FQD also stops an account early when its current burn rate would cross the hard stop before the next check. The same levels drive the status badges, bar colours and in-app alert log, so what you see is what FQD does.
 
 **Tiers** are FQD's own, not the provider's plans. Pro accounts serve traffic first. Non-Pro accounts are a fallback pool: they take traffic only when no Pro account of the same provider can, and they are allowed to run lower. Classification rules in the policy assign the tier by matching CLIProxy's credential file name, for any provider:
 
@@ -267,8 +266,8 @@ Without classification rules, every CLIProxy account is a managed Pro account. O
 | Google Antigravity | 5-hour and weekly, per model family | Google OAuth |
 | Claude (Pro / Max / Team) | 5-hour session and 7-day | Claude OAuth or session cookie |
 | ChatGPT / Codex | 5-hour and weekly Codex limits, credits | ChatGPT OAuth or session cookie |
-| Gemini CLI | Session and weekly | Google OAuth |
-| Cursor, Copilot, Perplexity, Grok, Mistral, DeepSeek, Qwen, Groq, Poe | Whatever the service's usage page reports | Pasted request (recipe-based) |
+| Gemini CLI | Session and weekly | CLIProxy / Local Linux |
+| LiteLLM / OpenCode Go models (DeepSeek, GLM, Kimi, etc.) | Usage, requests, tokens, and spend | LiteLLM `/user/daily/activity` + `/model/info` |
 
 Accounts discovered through CLIProxy are matched to these providers automatically.
 

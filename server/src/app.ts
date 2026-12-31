@@ -6,7 +6,6 @@ import {
   type ProviderType,
   type QuotaBucket,
   type QuotaWindowType,
-  RECIPE_PROVIDERS,
   sanitizeActionUrl,
 } from '../../src/models/types';
 import { makeBucket } from '../../src/services/providers/common';
@@ -58,7 +57,6 @@ import { renderMetrics } from './metrics';
 import { TelemetryService } from './telemetry';
 import { ModelPricingService, computeCacheSavingsUsd, computeEstimatedCostUsd } from './modelPricing';
 import { accountFamily, modelFamily, modelKey } from '../../src/services/liteLlmUsage';
-import { sendTelegram } from './notify';
 
 /** Shared so the telemetry TTL cache survives across requests. */
 let defaultTelemetry: TelemetryService | undefined;
@@ -93,8 +91,6 @@ export interface AppConfig {
   webDir: string;
   /** Session lifetime in days. Defaults to 30. */
   sessionDays?: number;
-  /** Whether the Telegram alert channel is configured. */
-  telegram?: boolean;
   /** When set, requests whose Host is not listed are refused with 421. */
   allowedHosts?: string[];
   /** Maximum accepted size of the request line plus headers. Defaults to 8 KiB. */
@@ -380,7 +376,7 @@ function sameOrigin(origin: string, hostHeader: string): boolean {
   return hostPort === originPort;
 }
 
-const ALL_PROVIDERS: ProviderType[] = [...NATIVE_PROVIDERS, ...RECIPE_PROVIDERS, 'custom'];
+const ALL_PROVIDERS: ProviderType[] = [...NATIVE_PROVIDERS];
 
 /** Current session epoch, read from the settings table (absent means 0). */
 function readSessionEpoch(store: Store): number {
@@ -1303,7 +1299,6 @@ async function handleApi(
       cpaActiveWindowMin: store.getCpaActiveWindowMin(),
       cpaUsageHealthy: deps.cpaUsage ? deps.cpaUsage.isHealthy() : false,
       unauthenticatedQuotaRead: store.getUnauthenticatedQuotaRead(),
-      telegram: Boolean(config.telegram),
       localIngest: Boolean(config.localIngestToken),
       usageWindowRetentionDays: store.getUsageWindowRetentionDays(),
       cpaRouting: store.getCpaRoutingConfig(),
@@ -2793,10 +2788,6 @@ async function handleApi(
   }
 
   if (path === '/api/alerts' && method === 'GET') return send(res, 200, { alerts: store.alerts(100) });
-  if (path === '/api/telegram/test' && method === 'POST') {
-    const result = await sendTelegram('FQD test message', 'Telegram alerts are configured correctly.');
-    return send(res, result.ok ? 200 : 400, result.ok ? { ok: true } : { error: result.error });
-  }
   if (path === '/api/alerts' && method === 'DELETE') {
     store.clearAlerts();
     return send(res, 200, { ok: true });

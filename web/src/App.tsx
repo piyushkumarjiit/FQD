@@ -28,7 +28,6 @@ interface StateResponse {
   cpaActiveWindowMin?: number;
   cpaUsageHealthy?: boolean;
   unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
-  telegram: boolean;
   localIngest?: boolean;
   gateways?: { cliproxyUrl: string | null; litellmUrl: string | null };
 }
@@ -127,7 +126,6 @@ export function App() {
     cpaActiveWindowMin: state.cpaActiveWindowMin,
     cpaUsageHealthy: state.cpaUsageHealthy,
     unauthenticatedQuotaRead: state.unauthenticatedQuotaRead,
-    telegram: state.telegram,
     localIngest: state.localIngest,
   };
   const exhausted = data.accounts.filter((a) => !a.readOnly && statusOf(data, a) === 'exhausted').length;

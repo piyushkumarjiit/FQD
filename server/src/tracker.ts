@@ -11,7 +11,6 @@ import * as providerRegistry from '../../src/services/providers';
 import { mergeWithPrevious, bindingBucket } from '../../src/services/providers/common';
 const { getProvider } = providerRegistry;
 import type { ProviderFetchResult, UsageProvider } from '../../src/services/providers/UsageProvider';
-import { notify as sendNotification } from './notify';
 import { type ServerAccount, Store } from './store';
 import { circuitBreakers } from './cpaTripwireEngine';
 import { holdOwner } from './cpaHoldState';
@@ -704,7 +703,6 @@ export class Tracker { // account polling & OAuth
   private async alert(account: ServerAccount, kind: Parameters<Store['logAlert']>[1], title: string, body: string): Promise<void> {
     const targetId = account.id;
     this.store.logAlert(targetId, kind, title, body);
-    await sendNotification(title, body);
   }
   private async checkAlerts(account: ServerAccount, snapshot: UsageSnapshot, previousStatus: string): Promise<void> {
     if (snapshot.status === 'quarantined') {

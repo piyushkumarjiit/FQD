@@ -31,7 +31,7 @@ export interface PanelData {
   cpaActiveWindowMin?: number;
   cpaUsageHealthy?: boolean;
   unauthenticatedQuotaRead?: { mode: 'off' | 'allowlist'; allowlist: string[] };
-  telegram: boolean;
+  telegram?: boolean;
   localIngest?: boolean;
   usageWindowRetentionDays?: number;
 }

@@ -1,11 +1,8 @@
 import type { AccountCredentials, ProviderType } from '../models/types';
-import { RECIPE_PROVIDERS } from '../models/types';
 
 export type ManualParseResult =
   | { ok: true; credentials: AccountCredentials }
   | { ok: false; error: string };
-
-const RECIPE_PROVIDER_SET = new Set<string>(RECIPE_PROVIDERS);
 
 const URL_EXTRACTION_RULES: ReadonlyArray<RegExp> = [
   /--url\s+(?:'([^']*)'|"([^"]*)")/i,
@@ -100,17 +97,6 @@ export const parseCurlForProvider = (rawCurlText: string, providerType: Provider
       }
       break;
     }
-    case 'gemini': {
-      const blParam = /bl=([^&'"]+)/.exec(normalized);
-      if (blParam) result.bl = decodeURIComponent(blParam[1]);
-
-      const sidParam = /f\.sid=([^&'"]+)/.exec(normalized);
-      if (sidParam) result.sid = decodeURIComponent(sidParam[1]);
-
-      const atParam = /(?:[?&]at=|at=)([^&'"\s]+)/.exec(normalized);
-      if (atParam) result.atToken = decodeURIComponent(atParam[1]);
-      break;
-    }
     default:
       break;
   }
@@ -159,87 +145,6 @@ function parseChatgptManual(text: string): ManualParseResult {
   return { ok: false, error: 'Expected an access token (eyJ…), cookie, or cURL' };
 }
 
-function parseGeminiManual(text: string): ManualParseResult {
-  if (isCurlCommand(text)) {
-    const parsed = parseCurlForProvider(text, 'gemini');
-    if (!parsed.cookies?.includes('PSID')) {
-      return { ok: false, error: 'No __Secure-1PSID cookie in cURL' };
-    }
-    return { ok: true, credentials: { ...parsed, authType: 'cookie' } };
-  }
-  if (text.includes('PSID')) {
-    return { ok: true, credentials: { authType: 'cookie', cookies: text } };
-  }
-  return { ok: false, error: 'Expected Google cookies (__Secure-1PSID…) or cURL' };
-}
-
-function parseCustomManual(text: string): ManualParseResult {
-  if (!isCurlCommand(text)) {
-    return { ok: false, error: 'Paste the cURL of the request that returns your limits' };
-  }
-  const targetUrl = extractUrl(text);
-  if (!targetUrl) {
-    return { ok: false, error: 'No URL found in cURL' };
-  }
-  const cookieHeader = extractCookies(text) || undefined;
-  const bearerToken = extractBearerToken(extractDelimitedHeaders(text, 'authorization'));
-  if (!cookieHeader && !bearerToken) {
-    return { ok: false, error: 'No cookie or Authorization in cURL' };
-  }
-
-  const isPost = /-X\s+POST|--data|--data-raw|-d\s/i.test(text);
-  const bodyHit = /(?:--data-raw|--data|-d)\s+(?:'([^']*)'|"([^"]*)")/.exec(text);
-  const requestBody = bodyHit ? (bodyHit[1] ?? bodyHit[2]) : undefined;
-
-  return {
-    ok: true,
-    credentials: {
-      authType: bearerToken ? 'token' : 'cookie',
-      cookies: cookieHeader,
-      accessToken: bearerToken,
-      recipe: {
-        title: 'Custom',
-        usageUrl: targetUrl,
-        method: isPost ? 'POST' : 'GET',
-        body: requestBody,
-        auth: bearerToken ? 'bearer' : 'cookie',
-        windows: [],
-        needsVerification: true,
-      },
-    },
-  };
-}
-
-function parseRecipeManual(text: string): ManualParseResult {
-  let cookieHeader: string | undefined;
-  let bearerToken: string | undefined;
-
-  if (isCurlCommand(text)) {
-    cookieHeader = extractCookies(text) || undefined;
-    bearerToken = extractBearerToken(extractDelimitedHeaders(text, 'authorization'));
-  } else if (/^(bearer\s+)?(eyJ|gho_|ghu_|github_pat_)[\w.\-]+$/i.test(text)) {
-    bearerToken = text.replace(/^bearer\s+/i, '');
-  } else if (text.includes('=')) {
-    cookieHeader = text;
-  }
-
-  if (!cookieHeader && !bearerToken) {
-    return {
-      ok: false,
-      error: 'Paste the cURL for this service (Network → Copy as cURL), a cookie, or a token',
-    };
-  }
-
-  return {
-    ok: true,
-    credentials: {
-      authType: bearerToken ? 'token' : 'cookie',
-      cookies: cookieHeader,
-      accessToken: bearerToken,
-    },
-  };
-}
-
 /** Parses pasted manual connection input (cURL, raw cookie, sessionKey, token, or Antigravity JSON/token). */
 export const parseManualInput = (input: string, providerType: ProviderType): ManualParseResult => {
   const text = input.trim();
@@ -247,7 +152,6 @@ export const parseManualInput = (input: string, providerType: ProviderType): Man
 
   if (providerType === 'claude') return parseClaudeManual(text);
   if (providerType === 'chatgpt') return parseChatgptManual(text);
-  if (providerType === 'gemini') return parseGeminiManual(text);
 
   if (providerType === 'antigravity') {
     if (text.length > 16384) {
@@ -300,8 +204,5 @@ export const parseManualInput = (input: string, providerType: ProviderType): Man
     };
   }
 
-  if (providerType === 'custom') return parseCustomManual(text);
-  if (RECIPE_PROVIDER_SET.has(providerType)) return parseRecipeManual(text);
-
-  return { ok: false, error: 'Unknown service' };
+  return { ok: false, error: 'Direct polling is only supported for Claude, ChatGPT, and Antigravity' };
 };
