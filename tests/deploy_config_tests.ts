@@ -1,5 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { validateConfig, validateConfigWarnings } from '../server/src/config';
@@ -328,7 +338,13 @@ PATH=/usr/bin:/bin exec install "\${ARGS[@]}"`,
   });
   assert(deployRun.status === 0, 'deploy/deploy.sh runs cleanly in sandbox', `${deployRun.stdout}\n${deployRun.stderr}`);
 
-  const calls = existsSync(callsLog) ? readFileSync(callsLog, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+  let callsContent = '';
+  try {
+    callsContent = readFileSync(callsLog, 'utf8');
+  } catch {
+    callsContent = '';
+  }
+  const calls = callsContent.split(/\r?\n/).filter(Boolean);
   assert(
     calls.some((l) => l.startsWith('useradd ') && l.includes('--system') && /\bfqd$/.test(l)),
     'deploy/deploy.sh creates fqd system user when absent',
@@ -341,18 +357,27 @@ PATH=/usr/bin:/bin exec install "\${ARGS[@]}"`,
   );
 
   const generatedEnvPath = join(appDir, 'server/.env');
-  assert(existsSync(generatedEnvPath), 'deploy/deploy.sh generates server/.env');
-  if (existsSync(generatedEnvPath)) {
-    const mode = statSync(generatedEnvPath).mode & 0o777;
+  let envFd: number | null = null;
+  try {
+    envFd = openSync(generatedEnvPath, 'r');
+  } catch {
+    envFd = null;
+  }
+  assert(envFd !== null, 'deploy/deploy.sh generates server/.env');
+  if (envFd !== null) {
+    const mode = fstatSync(envFd).mode & 0o777;
+    const envContent = readFileSync(envFd, 'utf8');
+    closeSync(envFd);
     assert(mode === 0o600, 'deploy/deploy.sh writes server/.env with 0600 permissions', `mode=${mode.toString(8)}`);
 
-    const parsedEnv: Record<string, string> = {};
-    for (const line of readFileSync(generatedEnvPath, 'utf8').split(/\r?\n/)) {
+    const envEntries = new Map<string, string>();
+    for (const line of envContent.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
       const eq = trimmed.indexOf('=');
-      if (eq > 0) parsedEnv[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+      if (eq > 0) envEntries.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
     }
+    const parsedEnv: Record<string, string> = Object.fromEntries(envEntries);
     assert(parsedEnv.TRUST_PROXY === '1', 'deploy/deploy.sh sets TRUST_PROXY=1 in server/.env', parsedEnv.TRUST_PROXY);
     assert(
       validateConfig(parsedEnv).length === 0,
