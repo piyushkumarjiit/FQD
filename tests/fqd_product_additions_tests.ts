@@ -541,9 +541,9 @@ function runUiTests() {
 
   const healthyIdle = makeAccount({
     id: 'agy-1',
-    name: 'naveen@devbox-01',
+    name: 'worker-c@devbox-01',
     readOnly: true,
-    linuxUser: 'naveen',
+    linuxUser: 'worker-c',
     linuxHost: 'devbox-01',
   });
   const healthyInUse = makeAccount({
@@ -574,9 +574,9 @@ function runUiTests() {
   });
   const quarantinedAcc = makeAccount({
     id: 'agy-5',
-    name: 'rohit@devbox-01',
+    name: 'worker-d@devbox-01',
     readOnly: true,
-    linuxUser: 'rohit',
+    linuxUser: 'worker-d',
     linuxHost: 'devbox-01',
     lastStatus: 'quarantined',
     latestSnapshot: {
@@ -591,9 +591,9 @@ function runUiTests() {
   });
   const reauthAcc = makeAccount({
     id: 'agy-6',
-    name: 'ananya@devbox-02',
+    name: 'worker-e@devbox-02',
     readOnly: true,
-    linuxUser: 'ananya',
+    linuxUser: 'worker-e',
     linuxHost: 'devbox-02',
     lastStatus: 'reauth_required',
     latestSnapshot: {
@@ -659,7 +659,7 @@ function runUiTests() {
     })
   );
   assert.ok(inUseHtml.includes('worker-a@devbox-01'));
-  assert.ok(!inUseHtml.includes('naveen@devbox-01'));
+  assert.ok(!inUseHtml.includes('worker-c@devbox-01'));
 
   // 4. AccountPanel on locked local_linux account WITHOUT checkOnceCapable hides check-once button, keeps steps
   for (const locked of [verifyAcc, quarantinedAcc, reauthAcc]) {
