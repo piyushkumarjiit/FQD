@@ -162,12 +162,16 @@ export class ClaudeProvider implements UsageProvider {
     let response = await requestUsage(creds.accessToken!);
 
     if (response.status === 401 && creds.refreshToken) {
+      let refreshed = false;
       try {
         creds = await refreshClaudeToken(creds);
         mutated = true;
-        response = await requestUsage(creds.accessToken!);
+        refreshed = true;
       } catch {
         // Handled by the 401/403 branch below
+      }
+      if (refreshed) {
+        response = await requestUsage(creds.accessToken!);
       }
     }
 
