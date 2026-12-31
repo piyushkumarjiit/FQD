@@ -21,6 +21,11 @@ import {
   isTosAccount,
   attentionGroupHeader,
 } from '../web/src/components/common/cpaUiUtils';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Overview } from '../web/src/components/Overview/Overview';
+import { DEFAULT_STATUS_LEVELS } from '../src/constants/statusLevels';
+import type { PanelData } from '../web/src/components/common/bits';
 import type { Account } from '../web/src/api';
 
 let totalTests = 0;
@@ -448,6 +453,70 @@ console.log('\nSuite 7: Account Status & Attention Group Header Separation');
   assertEquals(ACCOUNT_STATUS_BADGE.needs_verification, 'badge-warn', 'needs_verification badge is badge-warn');
   const verifyHdr = attentionGroupHeader('needs_verification', [verifyAcc]);
   assertEquals(verifyHdr.title, 'Verification Required', 'needs_verification header title is Verification Required');
+}
+
+// -----------------------------------------------------------------------------
+// Suite 8: Overview Accounts Tile Subtitle (No Claude/Anthropic Double-Counting)
+// -----------------------------------------------------------------------------
+console.log('\nSuite 8: Overview Accounts Tile Subtitle');
+
+{
+  const makeHealthyAcc = (id: string, providerType: Account['providerType']): Account => ({
+    id,
+    name: id,
+    providerType,
+    orderIndex: 0,
+    isActive: true,
+    lastStatus: 'ok',
+    createdAt: new Date().toISOString(),
+    latestSnapshot: {
+      accountId: id,
+      providerType,
+      status: 'ok',
+      fetchedAt: new Date().toISOString(),
+      buckets: [
+        {
+          id: 'b-5h',
+          label: '5-hour limit',
+          windowType: 'session_5h',
+          remainingPercent: 80,
+          utilizationPercent: 20,
+          resetsAt: new Date().toISOString(),
+          isExhausted: false,
+          severity: 'healthy',
+        },
+      ],
+    },
+  });
+
+  const accounts: Account[] = [
+    ...Array.from({ length: 6 }, (_, i) => makeHealthyAcc(`g-${i}`, 'antigravity')),
+    ...Array.from({ length: 4 }, (_, i) => makeHealthyAcc(`c-${i}`, 'claude')),
+  ];
+
+  const panelData: PanelData = {
+    accounts,
+    overview: null,
+    telemetry: null,
+    levels: DEFAULT_STATUS_LEVELS,
+    gateways: { cliproxyUrl: null, litellmUrl: null },
+    intervalMin: 5,
+    telegram: false,
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(Overview, { data: panelData, openAccount: () => {}, refreshKey: 0 })
+  );
+
+  assert(
+    html.includes('10 operational · 6 Google · 4 Anthropic'),
+    'Overview Accounts tile subtitle sums families to total without redundant Claude prefix',
+    `got html snippet: ${html.match(/10 operational[^<]*/)?.[0] ?? 'not found'}`
+  );
+  assert(
+    !html.includes('4 Claude ·'),
+    'Overview Accounts tile subtitle does not double-count Claude accounts'
+  );
 }
 
 console.log('\n======================================================');
