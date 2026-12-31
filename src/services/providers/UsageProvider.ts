@@ -1,20 +1,21 @@
-import { AccountCredentials, ProviderType, UsageSnapshot } from '../../models/types';
+import type { AccountCredentials, ProviderType, UsageSnapshot } from '../../models/types';
 
-export interface ProviderFetchResult {
+/** Result returned by a provider adapter's `fetchUsage` call. */
+export type ProviderFetchResult = {
   snapshot: UsageSnapshot;
   updatedCredentials?: AccountCredentials;
-}
+};
 
 export interface FetchUsageOptions {
   /** Probe even though CLIProxy reports the credential as disabled (FQD disabled it itself). */
   allowDisabled?: boolean;
 }
 
-export interface UsageProvider {
+/** Adapter contract for validating account credentials and fetching usage quotas. */
+export type UsageProvider = {
   readonly id: string;
   readonly type: ProviderType;
   readonly name: string;
-
   validateCredentials(credentials: AccountCredentials): boolean;
   fetchUsage(accountId: string, credentials: AccountCredentials, options?: FetchUsageOptions): Promise<ProviderFetchResult>;
-}
+};

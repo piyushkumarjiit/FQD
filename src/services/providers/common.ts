@@ -1,20 +1,45 @@
-import { LimitSeverity, ProviderType, QuotaBucket, QuotaWindowType, SyncStatus, UsageSnapshot } from '../../models/types';
+import type {
+  LimitSeverity,
+  ProviderType,
+  QuotaBucket,
+  QuotaWindowType,
+  SyncStatus,
+  UsageSnapshot,
+} from '../../models/types';
 
+/** Access tokens are refreshed proactively within this window before expiry. */
+export const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+
+/** Map a numeric utilization percentage (0..100) to a severity level. */
 export function calculateSeverity(utilization: number | null): LimitSeverity {
-  if (utilization === null || isNaN(utilization)) return 'unavailable';
-  if (utilization >= 100) return 'exhausted';
-  if (utilization >= 90) return 'critical';
-  if (utilization >= 70) return 'warning';
+  if (utilization === null || Number.isNaN(utilization)) {
+    return 'unavailable';
+  }
+  if (utilization >= 100) {
+    return 'exhausted';
+  }
+  if (utilization >= 90) {
+    return 'critical';
+  }
+  if (utilization >= 70) {
+    return 'warning';
+  }
   return 'normal';
 }
 
+/** Return whole seconds remaining until `resetsAtIso`, clamped at zero. */
 export function secondsUntil(resetsAtIso: string | null): number | undefined {
-  if (!resetsAtIso) return undefined;
-  const t = new Date(resetsAtIso).getTime();
-  if (isNaN(t)) return undefined;
-  return Math.max(0, Math.floor((t - Date.now()) / 1000));
+  if (!resetsAtIso) {
+    return undefined;
+  }
+  const targetMs = Date.parse(resetsAtIso);
+  if (Number.isNaN(targetMs)) {
+    return undefined;
+  }
+  return Math.max(0, Math.floor((targetMs - Date.now()) / 1000));
 }
 
+/** Construct a normalized `QuotaBucket` with clamped/rounded percentages and severity. */
 export function makeBucket(
   id: string,
   label: string,
@@ -23,24 +48,26 @@ export function makeBucket(
   resetsAt: string | null,
   details?: Record<string, any>
 ): QuotaBucket {
-  const used =
-    utilization === null || isNaN(utilization)
+  const clamped =
+    utilization === null || Number.isNaN(utilization)
       ? null
       : Math.min(100, Math.max(0, Math.round(utilization * 10) / 10));
+
   return {
     id,
     label,
     windowType,
-    utilizationPercent: used,
-    remainingPercent: used === null ? null : Math.round((100 - used) * 10) / 10,
+    utilizationPercent: clamped,
+    remainingPercent: clamped === null ? null : Math.round((100 - clamped) * 10) / 10,
     resetsAt,
     resetSecondsRemaining: secondsUntil(resetsAt),
-    isExhausted: used !== null && used >= 100,
-    severity: calculateSeverity(used),
+    isExhausted: clamped !== null && clamped >= 100,
+    severity: calculateSeverity(clamped),
     details,
   };
 }
 
+/** Build an empty `UsageSnapshot` representing an error or unconfigured state. */
 export function failureSnapshot(
   accountId: string,
   providerType: ProviderType,
@@ -59,17 +86,17 @@ export function failureSnapshot(
   };
 }
 
-/** Access tokens are refreshed when they expire within this window. */
-export const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
-
+/** Return true when an OAuth access token expires within `TOKEN_REFRESH_MARGIN_MS`. */
 export function needsRefresh(expiresAt: number | undefined): boolean {
-  if (!expiresAt) return false;
+  if (!expiresAt) {
+    return false;
+  }
   return expiresAt - Date.now() < TOKEN_REFRESH_MARGIN_MS;
 }
 
 /**
- * When a sync fails temporarily we keep showing the last real numbers,
- * flagged as stale, instead of blanking the card.
+ * Preserve the last known quota buckets as stale during transient sync failures
+ * instead of clearing the displayed metrics.
  */
 export function mergeWithPrevious(
   fresh: UsageSnapshot,
@@ -103,26 +130,19 @@ export function mergeWithPrevious(
   return merged;
 }
 
-/** The window that runs out first is the one that actually limits the account. */
-export function bindingBucket(snapshot: UsageSnapshot | undefined) {
-  if (!snapshot) return undefined;
-  const withNumbers = snapshot.buckets.filter(
-    (b) => b.utilizationPercent !== null && b.windowType !== 'monthly_30d'
-  );
-  if (!withNumbers.length) return undefined;
-  return withNumbers.reduce((a, b) => ((b.utilizationPercent ?? 0) > (a.utilizationPercent ?? 0) ? b : a));
-}
-
-/**
- * The headline window shown on the dashboard: the short (5-hour) session if the
- * provider has one, otherwise whatever limit actually binds. This keeps the main
- * card number focused on "how much of my current session is left" rather than the
- * weekly window, which is what people glance at most.
- */
-export function headlineBucket(snapshot: UsageSnapshot | undefined) {
-  if (!snapshot) return undefined;
-  const session = snapshot.buckets.find(
-    (b) => b.windowType === 'session_5h' && b.utilizationPercent !== null
-  );
-  return session || bindingBucket(snapshot);
+/** Return the non-monthly quota bucket with the highest utilization. */
+export function bindingBucket(snapshot: UsageSnapshot | undefined): QuotaBucket | undefined {
+  if (!snapshot) {
+    return undefined;
+  }
+  let highest: QuotaBucket | undefined;
+  for (const bucket of snapshot.buckets) {
+    if (bucket.utilizationPercent === null || bucket.windowType === 'monthly_30d') {
+      continue;
+    }
+    if (!highest || (bucket.utilizationPercent ?? 0) > (highest.utilizationPercent ?? 0)) {
+      highest = bucket;
+    }
+  }
+  return highest;
 }

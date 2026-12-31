@@ -1,22 +1,39 @@
-/** Extracts `code` / `state` from a redirect URL, or from a pasted "code#state" string. */
-export function parseAuthCode(input: string): { code: string; state?: string } | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-
-  const queryStart = trimmed.indexOf('?');
-  if (/^https?:\/\//i.test(trimmed) && queryStart > -1) {
-    const query = trimmed.substring(queryStart + 1).split('#')[0];
-    const params: Record<string, string> = {};
-    for (const pair of query.split('&')) {
-      const [k, v = ''] = pair.split('=');
-      if (k) params[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' '));
-    }
-    if (!params.code) return null;
-    return { code: params.code, state: params.state };
+/**
+ * Parse an OAuth authorization code (and optional state) from either
+ * a full callback URL or a pasted `code#state` string.
+ */
+export function parseAuthCode(rawInput: string): { code: string; state?: string } | null {
+  const input = rawInput.trim();
+  if (input.length === 0) {
+    return null;
   }
 
-  // Manual "code#state" format shown by the Claude callback page
-  const [code, state] = trimmed.split('#');
-  if (!code || /\s/.test(code)) return null;
-  return { code, state };
+  if (/^https?:\/\//i.test(input)) {
+    const queryIdx = input.indexOf('?');
+    if (queryIdx !== -1) {
+      const fragmentIdx = input.indexOf('#', queryIdx);
+      const rawQuery = fragmentIdx === -1 ? input.slice(queryIdx + 1) : input.slice(queryIdx + 1, fragmentIdx);
+      const queryParams = new URLSearchParams(rawQuery);
+      const authCode = queryParams.get('code');
+      if (!authCode) {
+        return null;
+      }
+      const authState = queryParams.get('state');
+      return {
+        code: authCode,
+        state: authState ?? undefined,
+      };
+    }
+  }
+
+  const hashPos = input.indexOf('#');
+  const authCode = hashPos === -1 ? input : input.slice(0, hashPos);
+  const authState = hashPos === -1 ? undefined : input.slice(hashPos + 1);
+  if (authCode.length === 0 || /\s/.test(authCode)) {
+    return null;
+  }
+  return {
+    code: authCode,
+    state: authState,
+  };
 }
