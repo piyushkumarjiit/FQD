@@ -1,11 +1,10 @@
-import { PROVIDER_NAMES } from '../../constants/theme';
 import type { ProviderType } from '../../models/types';
-import { AntigravityProvider } from './AntigravityProvider';
-import { ChatGPTProvider } from './ChatGPTProvider';
-import { ClaudeProvider } from './ClaudeProvider';
+import { PROVIDER_NAMES } from '../../constants/theme';
 import { failureSnapshot } from './common';
 import type { ProviderFetchResult, UsageProvider } from './UsageProvider';
-
+import { AntigravityProvider } from './AntigravityProvider';
+import { ClaudeProvider } from './ClaudeProvider';
+import { ChatGPTProvider } from './ChatGPTProvider';
 /**
  * Fallback adapter for provider types that no longer have a direct-polling
  * implementation (removed recipe/cookie scrapers or `custom`), so stored
@@ -38,17 +37,14 @@ class UnsupportedProvider implements UsageProvider {
   }
 }
 
-const providerMap: Partial<Record<ProviderType, UsageProvider>> = {
-  antigravity: new AntigravityProvider(),
-  claude: new ClaudeProvider(),
-  chatgpt: new ChatGPTProvider(),
-};
-
+const REGISTRY = new Map<ProviderType, UsageProvider>([
+  ['antigravity', new AntigravityProvider()],
+  ['chatgpt', new ChatGPTProvider()],
+  ['claude', new ClaudeProvider()],
+]);
 /** Resolve the `UsageProvider` adapter for a given provider type, falling back to `UnsupportedProvider`. */
-export function getProvider(providerType: ProviderType): UsageProvider {
-  return providerMap[providerType] ?? new UnsupportedProvider(providerType);
-}
-
+export const getProvider = (providerType: ProviderType): UsageProvider =>
+  REGISTRY.get(providerType) ?? new UnsupportedProvider(providerType);
 export * from './AntigravityProvider';
 export { ChatGPTProvider, parseChatGPTUsage } from './ChatGPTProvider';
 export { ClaudeProvider, parseClaudeUsage } from './ClaudeProvider';

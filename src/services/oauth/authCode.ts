@@ -1,39 +1,32 @@
+export type ParsedAuthCode = { code: string; state?: string };
+
+function extractCodeFromCallbackUrl(rawUrl: string): ParsedAuthCode | null {
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart === -1) return null;
+  const hashStart = rawUrl.indexOf('#', queryStart);
+  const querySlice =
+    hashStart === -1 ? rawUrl.slice(queryStart + 1) : rawUrl.slice(queryStart + 1, hashStart);
+  const params = new URLSearchParams(querySlice);
+  const code = params.get('code');
+  if (!code) return null;
+  const state = params.get('state');
+  return state !== null ? { code, state } : { code, state: undefined };
+}
+
 /**
  * Parse an OAuth authorization code (and optional state) from either
  * a full callback URL or a pasted `code#state` string.
  */
-export function parseAuthCode(rawInput: string): { code: string; state?: string } | null {
-  const input = rawInput.trim();
-  if (input.length === 0) {
-    return null;
+export const parseAuthCode = (rawInput: string): ParsedAuthCode | null => {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    const fromUrl = extractCodeFromCallbackUrl(trimmed);
+    if (fromUrl) return fromUrl;
+    if (trimmed.includes('?')) return null;
   }
-
-  if (/^https?:\/\//i.test(input)) {
-    const queryIdx = input.indexOf('?');
-    if (queryIdx !== -1) {
-      const fragmentIdx = input.indexOf('#', queryIdx);
-      const rawQuery = fragmentIdx === -1 ? input.slice(queryIdx + 1) : input.slice(queryIdx + 1, fragmentIdx);
-      const queryParams = new URLSearchParams(rawQuery);
-      const authCode = queryParams.get('code');
-      if (!authCode) {
-        return null;
-      }
-      const authState = queryParams.get('state');
-      return {
-        code: authCode,
-        state: authState ?? undefined,
-      };
-    }
-  }
-
-  const hashPos = input.indexOf('#');
-  const authCode = hashPos === -1 ? input : input.slice(0, hashPos);
-  const authState = hashPos === -1 ? undefined : input.slice(hashPos + 1);
-  if (authCode.length === 0 || /\s/.test(authCode)) {
-    return null;
-  }
-  return {
-    code: authCode,
-    state: authState,
-  };
-}
+  const sep = trimmed.indexOf('#');
+  const code = sep === -1 ? trimmed : trimmed.slice(0, sep);
+  const state = sep === -1 ? undefined : trimmed.slice(sep + 1);
+  return !code || /\s/.test(code) ? null : { code, state };
+};

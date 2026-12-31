@@ -296,25 +296,28 @@ function resolveNextHop(resp: Response, currentUrl: URL, method: string, redirec
   return assertSafeUrl(resolved.toString());
 }
 
+async function withTimeoutSignal<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const abortCtrl = new AbortController();
+  const timeoutHandle = setTimeout(() => abortCtrl.abort(), timeoutMs);
+  return run(abortCtrl.signal).finally(() => clearTimeout(timeoutHandle));
+}
+
 export async function isolatedFetch(url: string, init: IsolatedFetchInit = {}): Promise<Response> {
   const { timeoutMs = 15_000, ...requestInit } = init;
   const method = (requestInit.method || 'GET').toUpperCase();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
+  return withTimeoutSignal(timeoutMs, async (signal) => {
     let targetUrl = assertSafeUrl(url);
     let activeHeaders = requestInit.headers;
     let redirectsFollowed = 0;
 
     while (true) {
-      await assertHostResolvesSafe(targetUrl, controller.signal);
+      await assertHostResolvesSafe(targetUrl, signal);
       const response = await fetch(targetUrl.toString(), {
         ...requestInit,
         headers: activeHeaders,
         credentials: 'omit',
         redirect: 'manual',
-        signal: controller.signal,
+        signal,
       });
 
       if (!REDIRECT_STATUSES.has(response.status)) {
@@ -330,47 +333,32 @@ export async function isolatedFetch(url: string, init: IsolatedFetchInit = {}): 
       targetUrl = nextUrl;
       redirectsFollowed += 1;
     }
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function readJsonSafe(resp: Response): Promise<any> {
-  let payloadText: string;
-  try {
-    payloadText = await readTextSafe(resp);
-  } catch (err) {
-    if (err instanceof ResponseTooLargeError) throw err;
-    return null;
-  }
-  if (!payloadText) return null;
-  try {
-    return JSON.parse(payloadText);
-  } catch {
-    return null;
-  }
-}
-
-function decodeBase64UrlSegment(segment: string): string {
-  const standardBase64 = segment.replace(/-/g, '+').replace(/_/g, '/');
-  const paddingNeeded = (4 - (standardBase64.length % 4)) % 4;
-  const padded = standardBase64 + '='.repeat(paddingNeeded);
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(padded, 'base64').toString('utf8');
-  }
-  const rawBinary = atob(padded);
-  const octets = Uint8Array.from(rawBinary, (c) => c.charCodeAt(0));
+  });
+};
+const tryParseJson = (raw: string): any => { try { return JSON.parse(raw); } catch { return undefined; } };
+export const readJsonSafe = (resp: Response): Promise<any> =>
+  readTextSafe(resp).then(
+    (payloadText) => (payloadText ? (tryParseJson(payloadText) ?? null) : null),
+    (err) => {
+      if (err instanceof ResponseTooLargeError) throw err;
+      return null;
+    }
+  );
+const decodeBase64UrlSegment = (segment: string): string => {
+  if (typeof Buffer !== 'undefined') return Buffer.from(segment, 'base64url').toString('utf8');
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  const octets = Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0));
   return new TextDecoder().decode(octets);
-}
-
-export function decodeJwtPayload(token: string | undefined | null): Record<string, any> | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length < 2 || !parts[1]) return null;
+};
+export const decodeJwtPayload = (token: string | undefined | null): Record<string, any> | null => {
+  if (typeof token !== 'string' || !token) return null;
+  const [, payloadSegment] = token.split('.');
+  if (!payloadSegment) return null;
   try {
-    const decoded = JSON.parse(decodeBase64UrlSegment(parts[1]));
-    return decoded !== null && typeof decoded === 'object' ? decoded : null;
+    const decoded = tryParseJson(decodeBase64UrlSegment(payloadSegment));
+    return decoded && typeof decoded === 'object' ? (decoded as Record<string, any>) : null;
   } catch {
     return null;
   }
-}
+};

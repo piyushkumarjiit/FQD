@@ -1,5 +1,4 @@
-<div align="center">
-
+<div align='center'>
 <img src="web/public/icon.svg" width="88" height="88" alt="FQD logo" />
 
 # FQD — Fleet Quota Display
@@ -9,20 +8,16 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
 <img src="https://img.shields.io/badge/Docker-ghcr.io%2Fcaldvik%2Ffqd-2496ed?logo=docker&logoColor=white" alt="Docker image" />
 <img src="https://img.shields.io/badge/Gateways-CLIProxy%20·%20LiteLLM-38bdf8" alt="Supported gateways" />
-
 <br/><br/>
 <img src="docs/screenshots/overview.png" width="92%" alt="FQD Overview: exhausted-account banner, four summary tiles, headroom by provider, LiteLLM Direct endpoints, and the Needs attention list" />
-
 <sub>The Overview page, shown with sample accounts.</sub>
-
 </div>
 
----
+***
 
 ## What FQD does
 
 If you route coding agents through a pool of subscription accounts (Google Antigravity, Claude, ChatGPT/Codex, Gemini CLI) with [CLIProxy](https://github.com/router-for-me/CLIProxyAPI) or [LiteLLM](https://github.com/BerriAI/litellm), FQD shows how much quota each account has left and can take accounts out of the pool before they run dry.
-
 - **Every quota window a provider reports**, with reset countdowns: 5-hour and weekly limits, per-model windows (Claude Opus / Sonnet, Antigravity Gemini and Claude/GPT), monthly or daily limits for other services.
 - **One status per account, the same on every page**, decided by your routing policy:
 
@@ -46,7 +41,7 @@ Use FQD when you run a pool of AI subscription accounts (Claude, ChatGPT/Codex, 
 
 FQD never invents numbers. Percentages come from the providers' own usage endpoints; burn rates and exhaustion times are derived from how those percentages change between polls. When a provider does not report a window or a reset time, FQD says "not reported" rather than showing a placeholder. Quota polling only reads usage endpoints and never sends prompts.
 
----
+***
 
 ## Quick start
 
@@ -397,10 +392,8 @@ Example alert:
   labels: { severity: warning }
 ```
 
----
-
+***
 ## Security and docs
-
 - **Encrypted credentials.** Stored tokens and cookies are encrypted with AES-256-GCM using a key derived from `APP_SECRET`.
 - **Hardened container.** Read-only root filesystem, all Linux capabilities dropped, runs as the non-root `node` user (UID 1000).
 - **Outbound guard.** Provider requests resolve hostnames first and refuse private or reserved addresses; CLIProxy and LiteLLM connections go only to the URLs you configure.
@@ -421,16 +414,12 @@ Report vulnerabilities privately; see [CONTRIBUTING.md](CONTRIBUTING.md#reportin
 ## Development
 
 Requires Node.js 22 or 24 (the server uses the built-in `node:sqlite`); CI tests both.
-
-```bash
+~~~sh
 npm ci --ignore-scripts --legacy-peer-deps
 npm run typecheck:all    # shared code, server and web
 npm run build            # server/dist/server.mjs and web/dist
 npm test                 # full test suite
-```
-
----
-
+~~~
+***
 ## License
-
-MIT (see [LICENSE](LICENSE)) © 2026 Caldvik LLC. FQD is a substantially refactored derivative of [AI Limits Tracker](https://github.com/Rauan228/AI-Limits-Tracker) by Rauan (Portions © 2026 Rauan, MIT License).
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Caldvik LLC.

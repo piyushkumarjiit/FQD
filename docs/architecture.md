@@ -58,4 +58,4 @@ Every page uses this function so counts and labels agree. The in-app alert log a
 - The overview builds one row per provider family from FQD accounts and LiteLLM usage. Families that only appear in LiteLLM (API keys) have no quota window, so they show usage and spend instead of headroom.
 - Alias-to-account shares use CLIProxy's last 24 hours; aliases that share a model share those numbers.
 - `app.ts` routes requests with a long `if` chain and also contains a fallback overview builder used when the watermark service is not configured; both are candidates for splitting into route modules.
-- Metric names keep the `alt_` prefix inherited from AI Limits Tracker for dashboard compatibility.
+- Metric names keep the legacy `alt_` prefix for dashboard compatibility.

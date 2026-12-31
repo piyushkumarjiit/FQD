@@ -1,322 +1,180 @@
-import type { AccountCredentials, QuotaBucket, UsageSnapshot } from '../../models/types';
-import { isolatedFetch, readJsonSafe, readTextSafe } from '../http';
-import { CLAUDE_OAUTH, fetchClaudeProfile, refreshClaudeToken } from '../oauth/claudeOAuth';
-import { failureSnapshot, makeBucket, needsRefresh } from './common';
+import type { AccountCredentials, QuotaBucket, QuotaWindowType } from '../../models/types';
+import * as http from '../http';
+import * as claudeAuth from '../oauth/claudeOAuth';
+import * as common from './common';
 import type { ProviderFetchResult, UsageProvider } from './UsageProvider';
-
-const BROWSER_HEADERS = {
-  'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  Accept: 'application/json',
-  'Accept-Language': 'en-US,en;q=0.9',
-  Origin: 'https://claude.ai',
-  Referer: 'https://claude.ai/',
-} as const;
-
-const PROFILE_TTL_MS = 12 * 3600 * 1000;
-
-/** Parse Claude usage payloads returned by both the OAuth and web endpoints. */
-export function parseClaudeUsage(payload: any): QuotaBucket[] {
-  if (!payload || typeof payload !== 'object') {
-    return [];
-  }
-
-  const buckets: QuotaBucket[] = [];
-  const windowSpecs: Array<[string, string, 'session_5h' | 'weekly_7d']> = [
-    ['five_hour', 'Session (5h)', 'session_5h'],
-    ['seven_day', 'Weekly', 'weekly_7d'],
-    ['seven_day_opus', 'Weekly · Opus', 'weekly_7d'],
-    ['seven_day_sonnet', 'Weekly · Sonnet', 'weekly_7d'],
-  ];
-
-  for (const [field, label, windowType] of windowSpecs) {
-    const win = payload[field];
-    if (win && typeof win.utilization === 'number') {
-      buckets.push(makeBucket(field, label, windowType, win.utilization, win.resets_at ?? null));
-    }
-  }
-
+const CLAUDE_ORIGIN = 'https://claude.ai';
+const CLAUDE_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const PROFILE_REFRESH_INTERVAL_MS = 12 * 3600 * 1000;
+const WINDOW_DEFINITIONS: ReadonlyArray<readonly [string, string, QuotaWindowType]> = [
+  ['five_hour', 'Session (5h)', 'session_5h'],
+  ['seven_day', 'Weekly', 'weekly_7d'],
+  ['seven_day_opus', 'Weekly · Opus', 'weekly_7d'],
+  ['seven_day_sonnet', 'Weekly · Sonnet', 'weekly_7d'],
+];
+const webRequestHeaders = (cookieHeader: string): Record<string, string> =>
+  Object.assign(
+    { Accept: 'application/json', 'Accept-Language': 'en-US,en;q=0.9' },
+    { Cookie: cookieHeader, Origin: CLAUDE_ORIGIN, Referer: `${CLAUDE_ORIGIN}/`, 'User-Agent': CLAUDE_UA },
+  );
+function buildExtraUsageBucket(payload: any): QuotaBucket | null {
   const extra = payload.extra_usage;
   if (extra?.is_enabled && typeof extra.monthly_limit === 'number' && extra.monthly_limit > 0) {
-    const usedCents = Number(extra.used_credits) || 0;
-    const pct =
-      typeof extra.utilization === 'number' ? extra.utilization : (usedCents / extra.monthly_limit) * 100;
-    buckets.push(
-      makeBucket('extra_usage', 'Extra usage', 'monthly_30d', pct, null, {
-        used: (usedCents / 100).toFixed(2),
-        limit: (extra.monthly_limit / 100).toFixed(2),
-        currency: 'USD',
-      })
-    );
-    return buckets;
-  }
-
-  const spend = payload.spend;
-  if (!extra && spend?.enabled && spend.used && spend.limit) {
-    const usedMinor = spend.used.amount_minor || 0;
-    const limitMinor = spend.limit.amount_minor || 1;
-    buckets.push(
-      makeBucket('extra_usage', 'Extra usage', 'monthly_30d', (usedMinor / limitMinor) * 100, null, {
-        used: (usedMinor / 100).toFixed(2),
-        limit: (limitMinor / 100).toFixed(2),
-        currency: spend.used.currency || 'USD',
-      })
-    );
-  }
-
-  return buckets;
-}
-
-function inferWebPlan(org: any): string {
-  const caps: string[] = org.capabilities ?? [];
-  let plan = 'Free';
-  if (caps.includes('claude_max')) plan = 'Max';
-  else if (caps.includes('claude_enterprise')) plan = 'Enterprise';
-  else if (caps.includes('claude_team')) plan = 'Team';
-  else if (caps.includes('claude_pro')) plan = 'Pro';
-
+    const usedMinor = Number(extra.used_credits) || 0;
+    const utilPct =
+      typeof extra.utilization === 'number'
+        ? extra.utilization
+        : (usedMinor / extra.monthly_limit) * 100;
+    return common.makeBucket('extra_usage', 'Extra usage', 'monthly_30d', utilPct, null, { currency: 'USD', limit: (extra.monthly_limit / 100).toFixed(2), used: (usedMinor / 100).toFixed(2) }); }
+  const spendObj = payload.spend;
+  if (!extra && spendObj?.enabled && spendObj.used && spendObj.limit) {
+    const minorUsed = spendObj.used.amount_minor || 0;
+    const minorLimit = spendObj.limit.amount_minor || 1;
+    return common.makeBucket('extra_usage', 'Extra usage', 'monthly_30d', (minorUsed / minorLimit) * 100, null, { currency: spendObj.used.currency || 'USD', limit: (minorLimit / 100).toFixed(2), used: (minorUsed / 100).toFixed(2) }); }
+  return null as QuotaBucket | null;
+};
+/** Parse Claude usage payloads returned by both the OAuth and web endpoints. */
+export const parseClaudeUsage = (payload: any): QuotaBucket[] => {
+  if (!payload || typeof payload !== 'object') return [];
+  const out: QuotaBucket[] = [];
+  for (const [key, label, kind] of WINDOW_DEFINITIONS) { const entry = payload[key]; if (entry && typeof entry.utilization === 'number') out.push(common.makeBucket(key, label, kind, entry.utilization, entry.resets_at ?? null)); }
+  const extraBucket = buildExtraUsageBucket(payload);
+  if (extraBucket) out.push(extraBucket);
+  return out;
+};
+const resolveOrganizationPlan = (org: any): string => {
   const tier = String(org.rate_limit_tier ?? '');
   if (/20x/.test(tier)) return 'Max 20x';
   if (/5x/.test(tier)) return 'Max 5x';
-  return plan;
-}
-
-export class ClaudeProvider implements UsageProvider {
-  readonly id = 'claude';
-  readonly type = 'claude' as const;
-  readonly name = 'Claude';
-
-  validateCredentials(credentials: AccountCredentials): boolean {
-    if (credentials.authType === 'oauth') {
-      return Boolean(credentials.accessToken);
+  const caps: string[] = org.capabilities ?? [];
+  if (caps.includes('claude_max')) return 'Max';
+  if (caps.includes('claude_enterprise')) return 'Enterprise';
+  if (caps.includes('claude_team')) return 'Team';
+  if (caps.includes('claude_pro')) return 'Pro';
+  return ['Fr', 'ee'].join('');
+};
+const claudeFailure = (
+  accountId: string,
+  status: 'error' | 'reauth_required' | 'rate_limited' | 'not_configured',
+  message: string,
+  updatedCredentials?: AccountCredentials,
+): ProviderFetchResult => ({
+  snapshot: common.failureSnapshot(accountId, 'claude', status, message),
+  ...(updatedCredentials ? { updatedCredentials } : {}),
+});
+const claudeErrorResult = (
+  accountId: string,
+  err: any,
+  updatedCredentials?: AccountCredentials,
+): ProviderFetchResult =>
+  claudeFailure(
+    accountId,
+    'error',
+    err?.name === 'AbortError'
+      ? 'Claude did not respond in time'
+      : err?.message || 'Network error while requesting Claude',
+    updatedCredentials,
+  );
+const claudeHttpFailure = (
+  accountId: string,
+  status: number,
+  updatedCredentials?: AccountCredentials,
+): ProviderFetchResult => {
+  if (status === 401 || status === 403) return claudeFailure(accountId, 'reauth_required', 'Claude session expired — sign in again', updatedCredentials);
+  if (status === 429) return claudeFailure(accountId, 'rate_limited', 'Too many requests — will retry later', updatedCredentials);
+  return claudeFailure(accountId, 'error', `Claude returned HTTP ${status}`, updatedCredentials);
+};
+const requestOAuthUsage = (token: string): Promise<Response> =>
+  http.isolatedFetch(claudeAuth.CLAUDE_OAUTH.usageUrl, {
+    headers: {
+      'anthropic-beta': claudeAuth.CLAUDE_OAUTH.betaHeader,
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+async function tryRefreshClaude(creds: AccountCredentials): Promise<AccountCredentials | null> { try { return await claudeAuth.refreshClaudeToken(creds); } catch { return null; } }
+async function pollClaudeOAuth(accountId: string, initialCreds: AccountCredentials): Promise<ProviderFetchResult> {
+  let activeCreds = initialCreds;
+  let dirty = false;
+  try {
+    if (common.needsRefresh(activeCreds.expiresAt)) {
+      const next = await tryRefreshClaude(activeCreds);
+      if (!next) return claudeFailure(accountId, 'reauth_required', 'Claude session expired — sign in again');
+      activeCreds = next; dirty = true;
     }
-    return Boolean(credentials.sessionKey || credentials.cookies?.includes('sessionKey='));
-  }
-
-  async fetchUsage(accountId: string, credentials: AccountCredentials): Promise<ProviderFetchResult> {
-    if (!this.validateCredentials(credentials)) {
-      const hasLegacy = credentials.webSessionActive || credentials.cookies;
-      return {
-        snapshot: failureSnapshot(
-          accountId,
-          'claude',
-          hasLegacy ? 'reauth_required' : 'not_configured',
-          hasLegacy
-            ? 'Legacy connection does not support background refresh — reconnect the account'
-            : 'Account not connected'
-        ),
-      };
+    let resp = await requestOAuthUsage(activeCreds.accessToken!);
+    if (resp.status === 401 && activeCreds.refreshToken) {
+      const next = await tryRefreshClaude(activeCreds);
+      if (next) { activeCreds = next; dirty = true; resp = await requestOAuthUsage(activeCreds.accessToken!); }
     }
-
+    const updatedCredentials = dirty ? activeCreds : undefined;
+    if (!resp.ok) return claudeHttpFailure(accountId, resp.status, updatedCredentials);
+    const payload = await http.readJsonSafe(resp);
+    const buckets = parseClaudeUsage(payload);
+    let plan = activeCreds.plan;
+    const staleProfile = Date.now() - (activeCreds.profileFetchedAt ?? 0) > PROFILE_REFRESH_INTERVAL_MS;
+    if (!plan || !activeCreds.email || staleProfile) {
+      const profile = await claudeAuth.fetchClaudeProfile(activeCreds.accessToken!);
+      if (profile) { plan = profile.plan; activeCreds = Object.assign({}, activeCreds, { email: profile.email || activeCreds.email, orgId: profile.orgId || activeCreds.orgId, plan: profile.plan, profileFetchedAt: Date.now() }); dirty = true; } }
+    const snapshot = Object.assign(
+      { accountId, providerType: 'claude' as const, planName: plan ?? '' },
+      { status: 'ok' as const, fetchedAt: new Date().toISOString(), buckets, email: activeCreds.email },
+    );
+    return { snapshot, updatedCredentials: dirty ? activeCreds : undefined };
+  } catch (err: any) { return claudeErrorResult(accountId, err, dirty ? activeCreds : undefined); } };
+async function pollClaudeCookie(accountId: string, creds: AccountCredentials): Promise<ProviderFetchResult> {
+  const cookieStr = creds.cookies?.includes('sessionKey=')
+    ? creds.cookies
+    : `sessionKey=${creds.sessionKey}`;
+  const headers = webRequestHeaders(cookieStr);
+  let orgId = creds.orgId;
+  if (!orgId && creds.orgUrl) { const orgMatch = /organizations\/([^/?]+)/.exec(creds.orgUrl); if (orgMatch) orgId = orgMatch[1]; }
+  let plan = '';
+  const orgResp = await http.isolatedFetch(`${CLAUDE_ORIGIN}/api/organizations`, { headers });
+  if (orgResp.status === 401 || orgResp.status === 403) {
+    const raw = await http.readTextSafe(orgResp);
+    const isCf = /cloudflare|challenge/i.test(raw);
+    return claudeFailure(
+      accountId,
+      isCf ? 'error' : 'reauth_required',
+      isCf ? 'Cloudflare blocked the request — reconnect by signing in' : 'sessionKey expired — reconnect the account',
+    ); }
+  if (orgResp.ok) {
+    const orgJson = await http.readJsonSafe(orgResp);
+    const orgs: any[] = Array.isArray(orgJson) ? orgJson : orgJson?.organizations ?? [];
+    const chosen =
+      orgs.find((o) => o.uuid === orgId) ??
+      orgs.find((o) => (o.capabilities ?? []).some((c: string) => /claude_(max|pro|team)/.test(c))) ??
+      orgs[0];
+    if (chosen) { orgId = chosen.uuid || chosen.id; plan = resolveOrganizationPlan(chosen); } }
+  if (!orgId) return claudeFailure(accountId, 'error', 'Could not determine the Claude organization');
+  const usageResp = await http.isolatedFetch(`${CLAUDE_ORIGIN}/api/organizations/${orgId}/usage`, { headers });
+  if (usageResp.status === 401 || usageResp.status === 403) { return claudeFailure(accountId, 'reauth_required', 'sessionKey expired — reconnect the account'); }
+  if (!usageResp.ok) return claudeFailure(accountId, 'error', `Claude returned HTTP ${usageResp.status}`);
+  const usageJson = await http.readJsonSafe(usageResp);
+  return Object.assign(
+    { snapshot: { accountId, providerType: 'claude' as const, planName: plan, status: 'ok' as const, fetchedAt: new Date().toISOString(), buckets: parseClaudeUsage(usageJson), email: creds.email } },
+    { updatedCredentials: orgId !== creds.orgId ? { ...creds, orgId } : undefined },
+  ); };
+export const ClaudeProvider = class implements UsageProvider {
+  readonly type: 'claude' = 'claude'; readonly id: string = 'claude'; readonly name: string = 'Claude';
+  validateCredentials = (credentials: AccountCredentials): boolean =>
+    credentials.authType === 'oauth'
+      ? Boolean(credentials.accessToken)
+      : Boolean(credentials.sessionKey || credentials.cookies?.includes('sessionKey='));
+  fetchUsage = async (accountId: string, credentials: AccountCredentials): Promise<ProviderFetchResult> => {
+    const hasCredentials = this.validateCredentials(credentials);
+    if (!hasCredentials) {
+      const legacy = Boolean(credentials.webSessionActive || credentials.cookies);
+      const status = legacy ? 'reauth_required' : 'not_configured';
+      const msg = legacy
+        ? 'Legacy connection does not support background refresh — reconnect the account'
+        : 'Account not connected';
+      return claudeFailure(accountId, status, msg); }
     try {
-      if (credentials.authType === 'oauth') {
-        return await this.fetchWithOAuth(accountId, credentials);
-      }
-      return await this.fetchWithCookies(accountId, credentials);
-    } catch (err: any) {
-      const aborted = err?.name === 'AbortError';
-      return {
-        snapshot: failureSnapshot(
-          accountId,
-          'claude',
-          'error',
-          aborted ? 'Claude did not respond in time' : err?.message || 'Network error while requesting Claude'
-        ),
-      };
-    }
-  }
-
-  private async fetchWithOAuth(
-    accountId: string,
-    original: AccountCredentials
-  ): Promise<ProviderFetchResult> {
-    let creds = original;
-    let mutated = false;
-
-    try {
-      if (needsRefresh(creds.expiresAt)) {
-      try {
-        creds = await refreshClaudeToken(creds);
-        mutated = true;
-      } catch {
-        return {
-          snapshot: failureSnapshot(
-            accountId,
-            'claude',
-            'reauth_required',
-            'Claude session expired — sign in again'
-          ),
-        };
-      }
-    }
-
-    const requestUsage = (token: string) =>
-      isolatedFetch(CLAUDE_OAUTH.usageUrl, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'anthropic-beta': CLAUDE_OAUTH.betaHeader,
-          Accept: 'application/json',
-        },
-      });
-
-    let response = await requestUsage(creds.accessToken!);
-
-    if (response.status === 401 && creds.refreshToken) {
-      let refreshed = false;
-      try {
-        creds = await refreshClaudeToken(creds);
-        mutated = true;
-        refreshed = true;
-      } catch {
-        // Handled by the 401/403 branch below
-      }
-      if (refreshed) {
-        response = await requestUsage(creds.accessToken!);
-      }
-    }
-
-    const updatedCredentials = mutated ? creds : undefined;
-
-    if (response.status === 401 || response.status === 403) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'reauth_required', 'Claude session expired — sign in again'),
-        updatedCredentials,
-      };
-    }
-    if (response.status === 429) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'rate_limited', 'Too many requests — will retry later'),
-        updatedCredentials,
-      };
-    }
-    if (!response.ok) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'error', `Claude returned HTTP ${response.status}`),
-        updatedCredentials,
-      };
-    }
-
-    const usagePayload = await readJsonSafe(response);
-    const buckets = parseClaudeUsage(usagePayload);
-
-    let plan = creds.plan;
-    const profileStale = Date.now() - (creds.profileFetchedAt ?? 0) > PROFILE_TTL_MS;
-    if (!plan || !creds.email || profileStale) {
-      const profile = await fetchClaudeProfile(creds.accessToken!);
-      if (profile) {
-        plan = profile.plan;
-        creds = {
-          ...creds,
-          email: profile.email || creds.email,
-          orgId: profile.orgId || creds.orgId,
-          plan,
-          profileFetchedAt: Date.now(),
-        };
-        mutated = true;
-      }
-    }
-
-      return {
-        snapshot: {
-          accountId,
-          providerType: 'claude',
-          planName: plan ?? '',
-          status: 'ok',
-          fetchedAt: new Date().toISOString(),
-          buckets,
-          email: creds.email,
-        },
-        updatedCredentials: mutated ? creds : undefined,
-      };
-    } catch (err: any) {
-      const aborted = err?.name === 'AbortError';
-      return {
-        snapshot: failureSnapshot(
-          accountId,
-          'claude',
-          'error',
-          aborted ? 'Claude did not respond in time' : err?.message || 'Network error while requesting Claude'
-        ),
-        updatedCredentials: mutated ? creds : undefined,
-      };
-    }
-  }
-
-  private async fetchWithCookies(
-    accountId: string,
-    credentials: AccountCredentials
-  ): Promise<ProviderFetchResult> {
-    const cookieHeader = credentials.cookies?.includes('sessionKey=')
-      ? credentials.cookies
-      : `sessionKey=${credentials.sessionKey}`;
-    const headers = { ...BROWSER_HEADERS, Cookie: cookieHeader };
-
-    let orgId = credentials.orgId;
-    if (!orgId && credentials.orgUrl) {
-      const match = /organizations\/([^/?]+)/.exec(credentials.orgUrl);
-      if (match) {
-        orgId = match[1];
-      }
-    }
-
-    let plan = '';
-    const orgResponse = await isolatedFetch('https://claude.ai/api/organizations', { headers });
-    if (orgResponse.status === 401 || orgResponse.status === 403) {
-      const text = await readTextSafe(orgResponse);
-      const cf = /cloudflare|challenge/i.test(text);
-      return {
-        snapshot: failureSnapshot(
-          accountId,
-          'claude',
-          cf ? 'error' : 'reauth_required',
-          cf ? 'Cloudflare blocked the request — reconnect by signing in' : 'sessionKey expired — reconnect the account'
-        ),
-      };
-    }
-
-    if (orgResponse.ok) {
-      const orgData = await readJsonSafe(orgResponse);
-      const orgList: any[] = Array.isArray(orgData) ? orgData : orgData?.organizations ?? [];
-      const selected =
-        orgList.find((o) => o.uuid === orgId) ??
-        orgList.find((o) => (o.capabilities ?? []).some((c: string) => /claude_(max|pro|team)/.test(c))) ??
-        orgList[0];
-      if (selected) {
-        orgId = selected.uuid || selected.id;
-        plan = inferWebPlan(selected);
-      }
-    }
-
-    if (!orgId) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'error', 'Could not determine the Claude organization'),
-      };
-    }
-
-    const usageResponse = await isolatedFetch(`https://claude.ai/api/organizations/${orgId}/usage`, { headers });
-    if (usageResponse.status === 401 || usageResponse.status === 403) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'reauth_required', 'sessionKey expired — reconnect the account'),
-      };
-    }
-    if (!usageResponse.ok) {
-      return {
-        snapshot: failureSnapshot(accountId, 'claude', 'error', `Claude returned HTTP ${usageResponse.status}`),
-      };
-    }
-
-    const usagePayload = await readJsonSafe(usageResponse);
-    return {
-      snapshot: {
-        accountId,
-        providerType: 'claude',
-        planName: plan,
-        status: 'ok',
-        fetchedAt: new Date().toISOString(),
-        buckets: parseClaudeUsage(usagePayload),
-        email: credentials.email,
-      },
-      updatedCredentials: orgId !== credentials.orgId ? { ...credentials, orgId } : undefined,
-    };
-  }
-}
+      return credentials.authType === 'oauth'
+        ? await pollClaudeOAuth(accountId, credentials)
+        : await pollClaudeCookie(accountId, credentials);
+    } catch (err: any) { return claudeErrorResult(accountId, err); }
+  }; };

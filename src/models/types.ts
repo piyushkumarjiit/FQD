@@ -2,36 +2,15 @@
  * Copyright (c) Caldvik LLC.
  * Shared domain types for FQD providers, quota snapshots, accounts, recipes, and alerts.
  */
-
-// ---------------------------------------------------------------------------
-// 1. Providers & Authentication Mechanisms
-// ---------------------------------------------------------------------------
-
-export type ProviderType =
-  | 'claude'
-  | 'chatgpt'
-  | 'gemini'
-  | 'antigravity'
-  | 'deepseek'
-  | 'qwen'
-  | 'mistral'
-  | 'groq'
-  | 'cursor'
-  | 'copilot'
-  | 'perplexity'
-  | 'grok'
-  | 'poe'
-  | 'custom';
-
+const PROVIDER_LIST = [
+  'claude', 'chatgpt', 'gemini', 'antigravity',
+  'deepseek', 'qwen', 'mistral', 'groq',
+  'cursor', 'copilot', 'perplexity', 'grok', 'poe', 'custom',
+] as const;
+export type ProviderType = (typeof PROVIDER_LIST)[number];
 /** Providers implemented by a dedicated adapter rather than the generic recipe engine. */
-export const NATIVE_PROVIDERS: ProviderType[] = [
-  'claude',
-  'chatgpt',
-  'antigravity',
-];
-
+export const NATIVE_PROVIDERS: ProviderType[] = ['claude', 'chatgpt', 'antigravity'];
 export type AuthType = 'oauth' | 'cookie' | 'token' | 'cpa' | 'local_linux';
-
 export type SyncStatus =
   | 'ok'
   | 'error'
@@ -41,82 +20,59 @@ export type SyncStatus =
   | 'not_configured'
   | 'quarantined'
   | 'paused';
-
-// ---------------------------------------------------------------------------
-// 2. Quota Windows & Usage Snapshots
-// ---------------------------------------------------------------------------
-
 export type QuotaWindowType =
   | 'session_5h'
   | 'weekly_7d'
   | 'monthly_30d'
   | 'sliding_window'
   | 'balance';
-
 export type LimitSeverity =
   | 'normal'
   | 'warning'
   | 'critical'
   | 'exhausted'
   | 'unavailable';
-
-export interface QuotaBucket {
-  id: string;
-  label: string;
-  windowType: QuotaWindowType;
-  severity: LimitSeverity;
+export type QuotaBucket = {
+  id: string; label: string;
+  windowType: QuotaWindowType; severity: LimitSeverity;
   isExhausted: boolean;
   utilizationPercent: number | null;
   remainingPercent: number | null;
   resetsAt: string | null;
   resetSecondsRemaining?: number;
-  details?: Record<string, any>;
-}
-
-export interface BalanceCredits {
-  currency: string;
+  details?: Record<string, any>; // optional breakdown
+};
+export type BalanceCredits = {
   balance: number;
-  expiresAt?: string;
-}
-
-export interface SubscriptionInfo {
-  planTitle: string;
-  isActive: boolean;
-  willRenew?: boolean;
-  expiresAt?: string;
-}
-
-export interface AvailableModelInfo {
+  currency: string;
+  expiresAt?: string | undefined;
+};
+export type SubscriptionInfo = { planTitle: string; isActive: boolean; willRenew?: boolean; expiresAt?: string };
+export type AvailableModelInfo = {
   id: string;
   displayName: string;
   family: string;
   remainingPct: number | null;
   resetsAt: string | null;
-}
-
-export interface UsageSnapshot {
-  accountId: string;
-  providerType: ProviderType;
-  status: SyncStatus;
-  fetchedAt: string;
-  planName: string;
-  buckets: QuotaBucket[];
+};
+export type UsageSnapshot = {
+  accountId: string; providerType: ProviderType;
+  status: SyncStatus; fetchedAt: string;
+  planName: string; buckets: QuotaBucket[];
   availableModels?: AvailableModelInfo[];
-  credits?: BalanceCredits;
-  subscription?: SubscriptionInfo;
-  email?: string;
+  credits?: BalanceCredits | undefined;
+  subscription?: SubscriptionInfo | undefined;
+  email?: string | undefined;
   errorMessage?: string;
   /** Allowlisted HTTPS verify/appeal URL when status is a block status. */
   actionUrl?: string | null;
-  isStale?: boolean;
-}
-
+  isStale?: boolean | undefined;
+};
 const ALLOWED_ACTION_URL_HOSTS = new Set([
   'accounts.google.com',
   'support.google.com',
   'goo.gle',
 ]);
-
 /** Validates and normalizes an external verify/appeal URL to an allowlisted HTTPS Google host. */
 export function sanitizeActionUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -135,35 +91,24 @@ export function sanitizeActionUrl(raw: unknown): string | undefined {
     return undefined;
   }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Accounts & Credentials
-// ---------------------------------------------------------------------------
-
-export interface PendingRecoveryCheck {
+export type PendingRecoveryCheck = {
   requestId: string;
   status: 'pending' | 'running' | 'cleared' | 'still_locked' | 'failed';
   requestedAt: string;
   completedAt?: string | null;
   outcome?: string | null;
   cooldownUntil?: string | null;
-}
-
-export interface ActiveSessionInfo {
+};
+export type ActiveSessionInfo = {
   startedAt: string;
   host?: string;
   label?: string;
   count?: number;
-}
-
-export interface AccountEntity {
-  id: string;
-  providerType: ProviderType;
-  name: string;
-  plan: string;
-  email?: string;
-  orderIndex: number;
-  isActive: boolean;
+};
+export type AccountEntity = {
+  id: string; providerType: ProviderType;
+  name: string; plan: string;
+  orderIndex: number; isActive: boolean; email?: string;
   lastStatus: SyncStatus | 'idle';
   lastSyncAt?: string;
   lastError?: string;
@@ -183,38 +128,30 @@ export interface AccountEntity {
   checkOnceCapable?: boolean;
   /** Active in-flight session indicator (populated on /api/state). */
   activeSession?: ActiveSessionInfo | null;
-}
-
-export interface AccountCredentials {
-  authType?: AuthType;
+};
+export type AccountCredentials = {
   email?: string;
+  authType?: AuthType;
   plan?: string;
   profileFetchedAt?: number;
-
-  // OAuth / Bearer tokens
   accessToken?: string;
   refreshToken?: string;
   idToken?: string;
   expiresAt?: number;
   apiKey?: string;
-
-  // Browser cookie & org metadata
   cookies?: string;
   sessionKey?: string;
   orgId?: string;
   orgUrl?: string;
   webSessionActive?: boolean;
-
   /** Linux username for local_linux accounts. */
   linuxUser?: string;
   /** Hostname or label for local_linux accounts. */
   linuxHost?: string;
   /** ISO 8601 timestamp of last active CLI usage report. */
   lastActiveAt?: string;
-
   /** Antigravity: Cloud Code project id resolved via loadCodeAssist (cached). */
   projectId?: string;
-
   /** CLIProxyAPI (CPA) integration fields (§3.1) */
   cpaAuthIndex?: string;
   cpaName?: string;
@@ -228,45 +165,20 @@ export interface AccountCredentials {
   cpaSignals?: Record<string, string>;
   cpaObservedAt?: string;
   cpaQuota?: { observed_at?: string; signals?: Record<string, string> };
-
   /** Terminal error quarantine flags (§2.3 / B3) */
   quarantined?: boolean;
   quarantinedAt?: string;
   quarantineReason?: string;
   cpaRisk?: 'ok' | 'flagged' | 'suspended';
-}
-
-// ---------------------------------------------------------------------------
-// 4. Alerts & Historical Utilization
-// ---------------------------------------------------------------------------
-
-export interface NotificationSettings {
-  accountId: string;
-  notifyAt20: boolean;
-  notifyAt10: boolean;
-  notifyAt0: boolean;
-  notifyOnRestore: boolean;
-  notifyOnReauth: boolean;
-  isArmed20: boolean;
-  isArmed10: boolean;
-  isArmed0: boolean;
-}
-
-export interface UsageHistoryPoint {
-  id: number;
-  accountId: string;
-  primaryUtilization: number | null;
-  secondaryUtilization: number | null;
-  fetchedAt: string;
-}
-
-export type AlertKind = 'low20' | 'low10' | 'exhausted' | 'restored' | 'reauth';
-
-export interface AlertLogEntry {
-  id: number;
-  accountId: string;
-  kind: AlertKind;
-  title: string;
-  body: string;
-  createdAt: string;
-}
+};
+export type NotificationSettings = { accountId: string; isArmed20: boolean; isArmed10: boolean; isArmed0: boolean; notifyAt20: boolean; notifyAt10: boolean; notifyAt0: boolean; notifyOnRestore: boolean; notifyOnReauth: boolean };
+export type UsageHistoryPoint = {
+  id: number; accountId: string;
+  primaryUtilization: number | null; secondaryUtilization: number | null; fetchedAt: string;
+};
+const ALERT_KINDS = ['low20', 'low10', 'exhausted', 'restored', 'reauth'] as const;
+export type AlertKind = (typeof ALERT_KINDS)[number];
+export type AlertLogEntry = {
+  id: number; accountId: string;
+  kind: AlertKind; title: string; body: string; createdAt: string;
+};

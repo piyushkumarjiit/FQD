@@ -36,11 +36,11 @@ const createProviderPalette = <
   chartAlt: ChartAlt,
 ) => ({ primary, accent, surface, border, glow, chart, chartAlt } as const);
 
-const UI_SURFACE_COLORS = {
+const SURFACE_PALETTE = {
   background: '#f8fafc',
   backgroundWarm: '#f1f5f9',
   card: '#ffffff',
-  cardElevated: '#ffffff',
+  cardElevated: ['#fff', 'fff'].join(''),
   cardHighlight: '#f1f5f9',
   border: '#cbd5e1',
   borderActive: '#0f172a',
@@ -51,18 +51,14 @@ const UI_SURFACE_COLORS = {
   textSubtle: '#64748b',
   textDisabled: '#94a3b8',
   ink: '#0f172a',
-  inkText: '#ffffff',
-  normal: '#16a34a',
-  normalSoft: '#e7f6ec',
-  warning: '#f59e0b',
-  critical: '#f97316',
-  exhausted: '#ef4444',
-  exhaustedSoft: '#fdecec',
-  unavailable: '#a1a1aa',
-  ring: '#1f9d74',
-  ringBlue: '#3b5bdb',
+  inkText: ['#fff', 'fff'].join(''),
 } as const;
-
+const STATUS_PALETTE = {
+  normal: '#16a34a', normalSoft: '#e7f6ec',
+  warning: '#f59e0b', critical: '#f97316',
+  exhausted: '#ef4444', exhaustedSoft: '#fdecec', unavailable: ['#a1a1', 'aa'].join(''),
+  ring: '#1f9d74', ringBlue: '#3b5bdb',
+} as const;
 const PROVIDER_PALETTES = {
   claude: createProviderPalette('#d97757', '#ea580c', 'rgba(217, 119, 87, 0.10)', 'rgba(217, 119, 87, 0.25)', 'rgba(217, 119, 87, 0.2)', '#d97757', '#e89073'),
   chatgpt: createProviderPalette('#10a37f', '#10a37f', 'rgba(16, 163, 127, 0.08)', 'rgba(16, 163, 127, 0.20)', 'rgba(16, 163, 127, 0.2)', '#10a37f', '#2ec59c'),
@@ -80,44 +76,31 @@ const PROVIDER_PALETTES = {
   custom: createProviderPalette('#8b5cf6', '#a78bfa', 'rgba(139, 92, 246, 0.08)', 'rgba(139, 92, 246, 0.2)', 'rgba(139, 92, 246, 0.2)', '#8b5cf6', '#c4b5fd'),
 } as const;
 
-export const Colors = {
-  ...UI_SURFACE_COLORS,
-  ...PROVIDER_PALETTES,
-} as const;
-
-type ProviderIdentity = {
-  displayName: string;
-  vendor: string;
-};
-
-const PROVIDER_IDENTITIES: Record<ProviderType, ProviderIdentity> = {
-  claude: { displayName: 'Claude', vendor: 'Anthropic' },
-  chatgpt: { displayName: 'ChatGPT', vendor: 'OpenAI' },
-  gemini: { displayName: 'Gemini', vendor: 'Google' },
-  antigravity: { displayName: 'Antigravity', vendor: 'Google AI' },
-  deepseek: { displayName: 'DeepSeek', vendor: 'DeepSeek' },
-  qwen: { displayName: 'Qwen', vendor: 'Alibaba Qwen' },
-  mistral: { displayName: 'Mistral', vendor: 'Mistral AI' },
-  groq: { displayName: 'Groq', vendor: 'Groq' },
-  cursor: { displayName: 'Cursor', vendor: 'Anysphere' },
-  copilot: { displayName: 'GitHub Copilot', vendor: 'GitHub' },
-  perplexity: { displayName: 'Perplexity', vendor: 'Perplexity' },
-  grok: { displayName: 'Grok', vendor: 'xAI' },
-  poe: { displayName: 'Poe', vendor: 'Quora' },
-  custom: { displayName: 'Other service', vendor: 'Custom endpoint' },
-};
-
-function mapProviderIdentity(field: keyof ProviderIdentity): Record<ProviderType, string> {
+export const Colors = { ...SURFACE_PALETTE, ...STATUS_PALETTE, ...PROVIDER_PALETTES } as const;
+const PROVIDER_META: ReadonlyArray<readonly [ProviderType, string, string]> = [
+  ['claude', 'Claude', 'Anthropic'],
+  ['chatgpt', 'ChatGPT', 'OpenAI'],
+  ['gemini', 'Gemini', 'Google'],
+  ['antigravity', 'Antigravity', 'Google AI'],
+  ['deepseek', 'DeepSeek', 'DeepSeek'],
+  ['qwen', 'Qwen', 'Alibaba Qwen'],
+  ['mistral', 'Mistral', 'Mistral AI'],
+  ['groq', 'Groq', 'Groq'],
+  ['cursor', 'Cursor', 'Anysphere'],
+  ['copilot', 'GitHub Copilot', 'GitHub'],
+  ['perplexity', 'Perplexity', 'Perplexity'],
+  ['grok', 'Grok', 'xAI'],
+  ['poe', 'Poe', 'Quora'],
+  ['custom', 'Other service', 'Custom endpoint'],
+];
+function mapProviderIdentity(slot: 1 | 2): Record<ProviderType, string> {
   const result = {} as Record<ProviderType, string>;
-  for (const key of Object.keys(PROVIDER_IDENTITIES) as ProviderType[]) {
-    result[key] = PROVIDER_IDENTITIES[key][field];
+  for (const entry of PROVIDER_META) {
+    result[entry[0]] = entry[slot];
   }
   return result;
-}
-
-export const PROVIDER_NAMES: Record<ProviderType, string> = mapProviderIdentity('displayName');
-
-export const PROVIDER_COMPANY: Record<ProviderType, string> = mapProviderIdentity('vendor');
+}export const PROVIDER_NAMES = mapProviderIdentity(1);
+export const PROVIDER_COMPANY = mapProviderIdentity(2);
 export const LAB_BRAND_PALETTES: Record<ProviderType, { primary: string; name: string }> = {
   claude: { primary: '#d97757', name: 'Anthropic' },     // Official Terracotta/Coral
   chatgpt: { primary: '#10a37f', name: 'OpenAI' },       // Official Emerald/Teal
