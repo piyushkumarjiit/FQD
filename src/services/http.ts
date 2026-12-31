@@ -355,6 +355,10 @@ export const decodeJwtPayload = (token: string | undefined | null): Record<strin
   if (typeof token !== 'string' || !token) return null;
   const [, payloadSegment] = token.split('.');
   if (!payloadSegment) return null;
-  const decoded = tryParseJson(decodeBase64UrlSegment(payloadSegment));
-  return decoded && typeof decoded === 'object' ? (decoded as Record<string, any>) : null;
+  try {
+    const decoded = tryParseJson(decodeBase64UrlSegment(payloadSegment));
+    return decoded && typeof decoded === 'object' ? (decoded as Record<string, any>) : null;
+  } catch {
+    return null;
+  }
 };

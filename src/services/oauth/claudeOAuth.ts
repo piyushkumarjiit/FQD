@@ -46,17 +46,18 @@ async function postClaudeToken(payload: Record<string, string>): Promise<any> {
     body: JSON.stringify(payload),
   };
   for (const endpoint of CLAUDE_OAUTH.tokenUrls) {
-    const outcome = await http.isolatedFetch(endpoint, reqInit).then(
-      async (resp) => ({ ok: true as const, resp, body: await http.readJsonSafe(resp) }),
-      (err: any) => ({ ok: false as const, message: err?.message || failureReason }),
-    );
-    if (!outcome.ok) {
-      failureReason = outcome.message;
+    let resp: Response;
+    let body: any;
+    try {
+      resp = await http.isolatedFetch(endpoint, reqInit);
+      body = await http.readJsonSafe(resp);
+    } catch (err: any) {
+      failureReason = err?.message || failureReason;
       continue;
     }
-    if (outcome.resp.ok && outcome.body?.access_token) return outcome.body;
-    if (outcome.resp.status === 400 || outcome.resp.status === 401) { const b = outcome.body; throw new Error(b?.error_description || b?.error?.message || b?.error || 'Authorization code rejected'); }
-    failureReason = `HTTP ${outcome.resp.status}`; }
+    if (resp.ok && body?.access_token) return body;
+    if (resp.status === 400 || resp.status === 401) { throw new Error(body?.error_description || body?.error?.message || body?.error || 'Authorization code rejected'); }
+    failureReason = `HTTP ${resp.status}`; }
   throw new Error(failureReason); };
 const assembleClaudeCredentials = (
   tokenPayload: any,
@@ -113,10 +114,13 @@ export const fetchClaudeProfile = async (accessToken: string): Promise<ClaudePro
     Authorization: `Bearer ${accessToken}`,
     'anthropic-beta': CLAUDE_OAUTH.betaHeader,
   };
-  const json = await http.isolatedFetch(CLAUDE_OAUTH.profileUrl, { headers: reqHeaders }).then(
-    (resp) => (resp.ok ? http.readJsonSafe(resp) : null),
-    () => null,
-  );
+  let json: any;
+  try {
+    const resp = await http.isolatedFetch(CLAUDE_OAUTH.profileUrl, { headers: reqHeaders });
+    json = resp.ok ? await http.readJsonSafe(resp) : null;
+  } catch {
+    return null;
+  }
   if (!json) return null;
   return {
     plan: claudePlanFromProfile(json),
