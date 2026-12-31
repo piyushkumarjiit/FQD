@@ -1,4 +1,4 @@
-* text=auto
-*.ico -text -diff
-*.jpg -text -diff
-*.png -text -diff
+* text=auto eol=lf
+*.ico -text -diff -merge
+*.jpg -text -diff -merge
+*.png -text -diff -merge
