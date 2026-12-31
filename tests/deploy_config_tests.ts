@@ -318,9 +318,11 @@ done
 rewrite_args "\${ARGS[@]}"
 PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
   );
-  for (const cmd of ['mkdir', 'cp', 'tee', 'grep', 'sed', 'ln']) {
+  for (const cmd of ['mkdir', 'cp', 'tee', 'grep', 'sed', 'ln', '[', 'test']) {
     writeStub(cmd, `${rewriteHelper}\nrewrite_args "$@"\nPATH=/usr/bin:/bin exec ${cmd} "\${REWRITTEN[@]}"`);
   }
+  const bashEnv = join(sandbox, 'bash_env.sh');
+  writeFileSync(bashEnv, 'enable -n [ test\n');
 
   const deployRun = spawnSync('bash', ['deploy/deploy.sh'], {
     cwd: repoDir,
@@ -328,6 +330,7 @@ PATH=/usr/bin:/bin exec install "\${REWRITTEN[@]}"`,
     env: {
       ...process.env,
       PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+      BASH_ENV: bashEnv,
       DOMAIN: 'fqd.example.test',
       SANDBOX_ROOTFS: rootFs,
       SANDBOX_CALLS: callsLog,
