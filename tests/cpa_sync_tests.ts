@@ -10,7 +10,8 @@ import { CpaTransport } from '../src/services/cpa/CpaTransport';
 import {
   CpaCredential,
 } from '../src/services/cpa/types';
-import { UsageProvider, UsageResult } from '../src/services/providers/UsageProvider';
+import { UsageProvider, ProviderFetchResult } from '../src/services/providers/UsageProvider';
+import type { AccountCredentials } from '../src/models/types';
 import {
   reconcile,
   buildIdentityKey,
@@ -82,7 +83,9 @@ async function runTests() {
         name: 'acc-old-name',
         email: 'user1@example.com',
         isActive: true,
-        sortOrder: 0,
+        orderIndex: 0,
+        plan: 'Pro',
+        lastStatus: 'ok',
         createdAt: new Date(now - 10000).toISOString(),
       },
     ];
@@ -126,7 +129,9 @@ async function runTests() {
         name: 'claude-native',
         email: 'native@example.com',
         isActive: true,
-        sortOrder: 0,
+        orderIndex: 0,
+        plan: 'Pro',
+        lastStatus: 'ok',
         createdAt: new Date(now - 10000).toISOString(),
       },
     ];
@@ -174,7 +179,9 @@ async function runTests() {
         providerType: 'claude',
         name: 'claude-cpa',
         isActive: true,
-        sortOrder: 0,
+        orderIndex: 0,
+        plan: 'Pro',
+        lastStatus: 'ok',
         createdAt: new Date(now - 10000).toISOString(),
       },
     ];
@@ -208,7 +215,9 @@ async function runTests() {
         providerType: 'claude',
         name: 'claude-old',
         isActive: true,
-        sortOrder: 0,
+        orderIndex: 0,
+        plan: 'Pro',
+        lastStatus: 'ok',
         createdAt: new Date(now - 20 * 86400000).toISOString(),
       },
     ];
@@ -290,7 +299,9 @@ async function runTests() {
         name: 'acc-existing',
         email: 'exist@example.com',
         isActive: true,
-        sortOrder: 0,
+        orderIndex: 0,
+        plan: 'Pro',
+        lastStatus: 'ok',
         createdAt: new Date(now - 10000).toISOString(),
       },
     ];
@@ -513,6 +524,8 @@ async function runTests() {
       providerType: 'claude',
       isActive: true,
       orderIndex: 0,
+      plan: 'Pro',
+      lastStatus: 'ok',
       createdAt: new Date().toISOString(),
     };
     store.upsertAccount(acc);
@@ -628,14 +641,20 @@ async function runTests() {
 
     let cpaFetchCalled = false;
     const mockCpaProvider: UsageProvider = {
-      fetchUsage: async (accountId: string, creds: any): Promise<UsageResult> => {
+      id: 'mock-cpa',
+      type: 'claude',
+      name: 'Mock CPA Provider',
+      validateCredentials: (_credentials: AccountCredentials): boolean => true,
+      fetchUsage: async (accountId: string, creds: any): Promise<ProviderFetchResult> => {
         cpaFetchCalled = true;
         return {
           snapshot: {
+            accountId,
+            providerType: 'claude',
             status: 'ok',
             planName: 'CPA Plan',
             buckets: [],
-            updatedAt: new Date().toISOString(),
+            fetchedAt: new Date().toISOString(),
           },
         };
       },
@@ -648,6 +667,8 @@ async function runTests() {
       providerType: 'claude',
       isActive: true,
       orderIndex: 0,
+      plan: 'Pro',
+      lastStatus: 'ok',
       createdAt: new Date().toISOString(),
     };
     testStore.upsertAccount(cpaAcc);

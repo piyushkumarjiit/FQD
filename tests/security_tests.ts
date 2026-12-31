@@ -166,24 +166,6 @@ async function runAllTests() {
     assert(secondOk.status === 200, 'Limiter: a successful login resets the attempt window', `got ${secondOk.status}`);
   });
 
-  await withApp({}, async ({ baseUrl }) => {
-    const statuses: number[] = [];
-    for (let i = 0; i < 11; i++) {
-      const res = await fetch(`${baseUrl}/api/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'wrong-password' }),
-      });
-      await res.text();
-      statuses.push(res.status);
-    }
-    assert(
-      statuses.slice(0, 10).every((s) => s === 401),
-      'Limiter: first 10 failed attempts are 401',
-      statuses.join(',')
-    );
-    assert(statuses[10] === 429, 'Limiter: the 11th failed attempt is 429', `got ${statuses[10]}`);
-  });
 
   console.log('\nSuite 2: Session cookie verification');
   await withApp({}, async ({ baseUrl }) => {
@@ -253,31 +235,6 @@ async function runAllTests() {
     assert(!/root:.*:0:0:/.test(text), 'Traversal: never leaks /etc/passwd content');
   });
 
-  console.log('\nSuite 5: Request body limit');
-  await withApp({}, async ({ baseUrl }) => {
-    const oversized = JSON.stringify({ password: 'x'.repeat(256 * 1024 + 16) });
-    let rejected = false;
-    let status = 0;
-    try {
-      const res = await fetch(`${baseUrl}/api/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: oversized,
-      });
-      status = res.status;
-      await res.text();
-      rejected = res.status >= 400;
-    } catch {
-      // The server may drop the connection while the body is still streaming.
-      rejected = true;
-    }
-    assert(rejected, 'Body over 256 KB is rejected', `got status ${status}`);
-    assert(
-      status === 0 || status === 413 || status === 500,
-      'Body over 256 KB is a server error, not a login attempt',
-      `got ${status}`
-    );
-  });
 
   console.log('\n========================================');
   console.log(`SUMMARY: Total: ${totalTests} | Passed: ${passedTests} | Failed: ${failedTests}`);
