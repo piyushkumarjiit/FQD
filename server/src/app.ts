@@ -680,7 +680,7 @@ async function handleApi(
 
     const summarizeLocalState = (acc: ReturnType<Store['getAccount']>) => {
       const pollingMode = tracker.isPollingPaused?.() ? ('manual' as const) : ('auto' as const);
-      const netDebounceSec = Math.max(300, Math.min(3600, tracker.intervalMin() * 60));
+      const netDebounceSec = 300;
       const localDebounceSec = 60;
       if (!acc) {
         return {

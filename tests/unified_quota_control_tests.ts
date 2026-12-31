@@ -206,7 +206,7 @@ async function run() {
     const usagePushJson = (await usagePush.json()) as any;
     assert.equal(usagePushJson.paused, true);
     assert.ok(usagePushJson.holdExpiresAt);
-    assert.equal(usagePushJson.netDebounceSec, 1800);
+    assert.equal(usagePushJson.netDebounceSec, 300);
 
     console.log('✓ All unified_quota_control_tests passed!');
   } finally {
