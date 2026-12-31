@@ -11,7 +11,7 @@
 <img src="https://img.shields.io/badge/Gateways-CLIProxy%20·%20LiteLLM-38bdf8" alt="Supported gateways" />
 
 <br/><br/>
-<img src="docs/screenshots/overview.png" width="92%" alt="FQD Overview: exhausted-account warning, four headroom tiles, headroom by provider and the Needs attention list" />
+<img src="docs/screenshots/overview.png" width="92%" alt="FQD Overview: exhausted-account banner, four summary tiles, headroom by provider, LiteLLM Direct endpoints, and the Needs attention list" />
 
 <sub>The Overview page, shown with sample accounts.</sub>
 
@@ -37,6 +37,10 @@ If you route coding agents through a pool of subscription accounts (Google Antig
 - **Unified usage, cache savings, and spend.** One deduplicated report across CLIProxy (`cpa_usage`, including `cache_read_tokens`, `cache_creation_tokens`, `ttft_ms`, `latency_ms`, and `429`/`5xx` status breakdown), Local Linux CLI/AGY (`local_usage` with uncached input normalization), and LiteLLM (`prompt_caching_savings_spend`, virtual keys via `breakdown.api_keys`, and daily trends), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
 - **Alerts** in Telegram when an account gets tight or exhausted, recovers, or needs signing in again.
 - **Machine-readable output & pool control.** `GET /api/quota`, `GET /api/quota/providers` (per-provider remaining %, `5h`/`7d` averages, per-bucket reset times, operational counts, and pool filtering via `linuxUser`/`excludeLinuxUser`/`maxAgeSeconds`), `GET /api/quota/recommend` (ranked candidate selection with optional IP allowlist or scoped Node Tokens), `POST /api/quota/report-error` (advisory TTL cooldowns), and `GET /metrics` (Prometheus).
+
+### When to use FQD
+
+Use FQD when you run a pool of AI subscription accounts (Claude, ChatGPT/Codex, Antigravity, Gemini CLI) behind CLIProxy or LiteLLM, want to drain accounts before they hit 429s, or need unified token/cache/spend tracking across CLIProxy, LiteLLM, and local Linux CLI/IDE sessions. If you only use a single pay-as-you-go API key with no subscription pool, LiteLLM's built-in dashboard alone is simpler.
 
 ### Data honesty
 
@@ -126,17 +130,19 @@ sudo bash scripts/setup-linux-reporter.sh \
 
 ---
 
-## How to use FQD
+## UI tour
 
 FQD has four pages. Start on **Overview**: it answers whether anything needs you, and every number on it opens the page that explains it, already filtered to what you clicked. One account opens in a side panel without leaving the page. Filters live in the URL, so the browser's Back button works and a filtered view can be bookmarked or shared.
 
 ### Overview
 
-- **Exhausted warning.** The only banner FQD shows: accounts out of quota that are still in the pool, and when the next one comes back. Click it to see those accounts, or dismiss it until another account runs out.
+- **Status banners.** FQD surfaces two dismissible banners at the top of Overview when accounts need immediate attention:
+  - **Exhausted warning:** Accounts out of quota that are still in the pool, and when the next one resets. Click it to see those accounts, or dismiss it until the exhausted set changes.
+  - **TOS / restriction notice:** Accounts flagged with a provider TOS notice (for example, Google 403 TOS notices), noting that routing and quota polling are paused in cooldown to protect them.
 - **Four tiles.** Number of accounts, average 5-hour and weekly headroom (with the lowest account), and 7-day usage (requests, API spend, cache savings, and local turns). Each opens Accounts or Usage, sorted or filtered to match.
 - **Headroom by provider.** One row per pooled provider family, with provider signature colors (`#1a73e8` Google, `#d97757` Anthropic, `#10a37f` OpenAI), `5h` and `7d` pool averages, and **5-block stepped bars** (`Left = 5h`, `Right = 7d`, 20% per block; switching to amber/red/blue/pink on low, exhausted, cooldown, or TOS). Click a bar to open that account, click the row to expand its accounts inline, or click the usage summary to open Usage filtered to that provider.
 - **API Endpoints (LiteLLM Direct).** Dedicated rows for direct-only LiteLLM models (such as DeepSeek or direct OpenAI keys) showing active model chips, token mix bar (`Input / Cache / Output`), cache hit %, failure rate, and effective `$/1M` rate.
-- **Needs attention.** Exhausted accounts first, then tight ones, each with the reason and reset time in plain words.
+- **Needs attention.** Lists `exhausted`, `tos`, `quarantined`, `needs_verification`, and `reauth` accounts sorted by tightest remaining quota, each with the reason and reset time in plain words.
 
 ### Accounts
 
@@ -230,10 +236,12 @@ If the mode is `enforce` but CLIProxy's strategy is not `weighted-round-robin`, 
 
 The policy sets two levels per tier, as percent of quota left in an account's tightest window:
 
-| Level | Policy key | Status | In enforce mode | Default: Pro | Default: Non-Pro |
+| Level | Policy key | Status | In enforce mode | Bare-YAML fallback: Pro | Bare-YAML fallback: Non-Pro |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Drain | `drainPct` | Tight | Weight 1 | 20% | 40% |
 | Hard stop | `hardStopPct` | Exhausted | Weight 0, disabled | 2% | 5% |
+
+Note that `hardStopPct: 2%` (Pro) / `5%` (Non-Pro) is the bare-YAML fallback when no preset is applied; the **Settings** UI presets set `hardStopPct` to `0%` (`drain_one`, so the active session finishes for prompt cache hits) or `5%` (`burn_urgency` and `balanced`).
 
 Each level has a recovery point a little higher (`drainRecoveryPct`, `hardStopRecoveryPct`) so accounts do not flap in and out. FQD also stops an account early when its current burn rate would cross the hard stop before the next check. The same levels drive the status badges, bar colours and Telegram alerts, so what you see is what FQD does.
 
@@ -266,13 +274,15 @@ Accounts discovered through CLIProxy are matched to these providers automaticall
 
 ---
 
-## API
+## API and metrics
 
 Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine token**, `LOCAL_INGEST_TOKEN`, a signed-in browser session, or an allowlisted IP/CIDR when **Remote Machines & Agent API → Trusted LAN IPs** is set to **IP Allowlist** in Settings (`/metrics` remains Bearer-only).
 
 | Endpoint | Auth | Notes |
 | :--- | :--- | :--- |
+| `GET /api/health` | None | Unauthenticated liveness probe; returns `{ "ok": true }`. |
 | `GET /api/quota` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Filters: `provider` (`claude`, `chatgpt`/`codex`, `gemini`, `antigravity`/`agy`), `source`, `account`, `email`, `linuxUser`, `linuxHost`, `model`, `minRemainingPct`. Supports `ETag` / `If-None-Match`. |
+| `GET /api/quota/providers` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Per-provider remaining %, `5h`/`7d` averages, per-bucket reset times, operational counts, and pool filters (`provider`, `source`, `account`, `email`, `linuxUser`, `excludeLinuxUser`, `linuxHost`, `model`, `maxAgeSeconds`). Supports `ETag` / `If-None-Match`. |
 | `GET /api/quota/recommend` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Returns `{ recommended, candidates, candidatesCount }` (`?limit=1..20`) with `target` routing metadata; excludes held, cooldown, and stale accounts (and `local_linux` unless `source=local_linux` or `linuxHost`/`linuxUser` matches). |
 | `POST /api/quota/report-error` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist (JSON same-origin) | Advisory-only TTL cooldown (`30–900s`) for `401`/`403`/`429`/`5xx` without writing to CLIProxy. |
 | `GET /api/incidents` | `API_TOKEN` / Node Token / `LOCAL_INGEST_TOKEN` / IP Allowlist | Block log of `needs_verification` / `quarantined` / `reauth_required` incidents per account (`?accountId=`, `?openOnly=true`, `?limit=1..200`, default 50). |
@@ -284,6 +294,7 @@ Read endpoints accept `Authorization: Bearer $API_TOKEN`, a revocable **Machine 
 | `GET/PUT /api/cpa/policy` | `API_TOKEN` | Read or update the watermark / token-maximizing routing policy (validated, atomically saved to `watermark-policy.yaml`, and hot-reloaded); also reports any active `unmanaged` CLIProxy accounts. |
 | `POST /api/cpa/manage` | `API_TOKEN` | Re-enables watermark management (`managed: true`) and syncs `applied` weights for unmanaged CLIProxy accounts. |
 | `GET/POST/DELETE /api/nodes/tokens` | `API_TOKEN` | List, create, and revoke scoped Bearer tokens for non-allowlisted nodes. |
+| `POST /api/sessions/revoke-all` | Session / `API_TOKEN` | Bumps the session epoch to invalidate all active browser session cookies immediately and clears the caller's cookie. |
 | `POST /api/local/quota` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux quota buckets + optional `usageEvents` batch; `status` must be a known status (including `needs_verification`) or the push is rejected with `400`; optional `sessionActive` (`true`/`false`) and `sessionLabel` drive the **In use** marker (also accepted by `/api/local/usage`); returns `pollingMode`, `netDebounceSec`, `paused`, and `holdExpiresAt`. |
 | `POST /api/local/usage` | `LOCAL_INGEST_TOKEN` / Node Token | Event-driven push for local Linux token/turn usage events (`local_usage`). |
 | `GET /api/local/check-requests` | `LOCAL_INGEST_TOKEN` / Node Token | Pending check-once requests (under 10 minutes old) for locked `local_linux` accounts (`?linuxHost=`). |
@@ -377,7 +388,7 @@ Every account series carries `provider`, `account`, `auth_index` and `email` lab
 | `alt_cpa_routing_writes_total`, `alt_cpa_routing_blocked` | counter / gauge | Routing write activity and blocks |
 | `alt_cpa_credentials`, `alt_cpa_ignored_credentials`, `alt_cpa_requests_total`, `alt_cpa_discovery_last_success_timestamp_seconds` | mixed | CLIProxy discovery health |
 
-The `alt_` prefix is kept from the project FQD is derived from so existing dashboards keep working.
+The `alt_` metric prefix is retained for backwards compatibility with existing Prometheus dashboards and alert rules.
 
 Example alert:
 
@@ -389,7 +400,7 @@ Example alert:
 
 ---
 
-## Security
+## Security and docs
 
 - **Encrypted credentials.** Stored tokens and cookies are encrypted with AES-256-GCM using a key derived from `APP_SECRET`.
 - **Hardened container.** Read-only root filesystem, all Linux capabilities dropped, runs as the non-root `node` user (UID 1000).
@@ -399,6 +410,13 @@ Example alert:
 
 Report vulnerabilities privately; see [CONTRIBUTING.md](CONTRIBUTING.md#reporting-security-issues).
 
+### Documentation
+
+- [Architecture](docs/architecture.md) — process model, SQLite storage, and bundle layout
+- [Local Linux setup](docs/local-linux-setup.md) — event-driven reporter, `agy` lock protocol, and `fqd-check-once` service
+- [Antigravity ban recovery deploy](docs/agy-ban-recovery-deploy.md) — deploy order and rollback guide
+- [Contributing](CONTRIBUTING.md) — workflow, PR guidelines, and security reporting
+
 ---
 
 ## Development
@@ -406,20 +424,14 @@ Report vulnerabilities privately; see [CONTRIBUTING.md](CONTRIBUTING.md#reportin
 Requires Node.js 22 or 24 (the server uses the built-in `node:sqlite`); CI tests both.
 
 ```bash
-npm ci
+npm ci --ignore-scripts --legacy-peer-deps
+npm run typecheck:all    # shared code, server and web
 npm run build            # server/dist/server.mjs and web/dist
 npm test                 # full test suite
-npm run typecheck:all    # shared code, server and web
 ```
-
-See [docs/architecture.md](docs/architecture.md) for how the pieces fit together and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ---
 
-## Acknowledgements
-
-FQD is a substantially refactored derivative of [AI Limits Tracker](https://github.com/Rauan228/AI-Limits-Tracker) by [Rauan](https://github.com/Rauan228), used under the MIT License.
-
 ## License
 
-[MIT](LICENSE) © 2026 Caldvik LLC. Portions © 2026 Rauan.
+MIT (see [LICENSE](LICENSE)) © 2026 Caldvik LLC. FQD is a substantially refactored derivative of [AI Limits Tracker](https://github.com/Rauan228/AI-Limits-Tracker) by Rauan (Portions © 2026 Rauan, MIT License).
