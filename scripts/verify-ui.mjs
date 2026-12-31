@@ -390,7 +390,7 @@ function makeMockData({ enforcePaused = false } = {}) {
 
   const cpaOverview = {
     mode: 'enforce',
-    routingStrategy: enforcePaused ? 'round-robin' : 'drain_one',
+    routingStrategy: enforcePaused ? 'round-robin' : 'weighted-round-robin',
     writesBlockedReason: enforcePaused ? 'strategy' : null,
     tierState: 'tight',
     poolRunwayMinutes: 245,
@@ -1469,6 +1469,8 @@ async function openFrozenPage(browser, vp, mockOptions = {}) {
     hasTouch: vp.hasTouch,
     deviceScaleFactor: 1,
     colorScheme: 'dark',
+    locale: 'en-US',
+    timezoneId: 'UTC',
   });
 
   await context.addInitScript((fixedMs) => {
