@@ -70,6 +70,11 @@ export const AccountPanel: React.FC<{
   const isCheckPending = pendingCheck?.status === 'pending' || pendingCheck?.status === 'running';
   const canCheckOnce = !a.readOnly || a.checkOnceCapable === true;
   const checkTipId = `check-once-tip-${a.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const useEmailAsHeading = Boolean(
+    a.readOnly &&
+      a.email &&
+      (!a.name || (a.linuxUser && a.linuxHost && a.name === `${a.linuxUser}@${a.linuxHost}`))
+  );
 
   useEffect(() => {
     setName(a.name);
@@ -219,7 +224,7 @@ export const AccountPanel: React.FC<{
               </div>
             ) : (
               <div className="name-row">
-                <h3>{a.readOnly && a.email ? a.email : a.name}</h3>
+                <h3>{useEmailAsHeading ? a.email : a.name}</h3>
                 {sess.inUse && (
                   <span className="b-inuse" title={sess.tooltip ?? 'Active session'}>
                     <i />
@@ -233,7 +238,7 @@ export const AccountPanel: React.FC<{
             )}
             {a.email && (
               <div className="muted small" style={{ marginTop: 4, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                {!(a.readOnly && a.email) && a.email !== a.name && a.email}
+                {!useEmailAsHeading && a.email !== a.name && a.email}
                 <button className="link" onClick={copyEmail}>Copy email</button>
               </div>
             )}

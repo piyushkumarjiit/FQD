@@ -20,8 +20,8 @@ export function useUsageState(
   range: UsageRangeKey | number,
   refreshKey = 0,
 ): { report: UsageReportWithUnified | null; error: string | null; retry: () => void } {
-  const [report, setReport] = useState<UsageReportWithUnified | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [reportState, setReportState] = useState<{ range: UsageRangeKey | number; report: UsageReportWithUnified } | null>(null);
+  const [errorState, setErrorState] = useState<{ range: UsageRangeKey | number; message: string } | null>(null);
   const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
@@ -31,12 +31,15 @@ export function useUsageState(
         .usage(range)
         .then((r) => {
           if (!live) return;
-          setReport(r);
-          setError(null);
+          setReportState({ range, report: r });
+          setErrorState(null);
         })
         .catch((err) => {
           if (!live) return;
-          setError(err instanceof Error && err.message ? err.message : 'Failed to load usage data.');
+          setErrorState({
+            range,
+            message: err instanceof Error && err.message ? err.message : 'Failed to load usage data.',
+          });
         });
     load();
     const t = setInterval(load, 5 * 60 * 1000);
@@ -47,11 +50,15 @@ export function useUsageState(
   }, [range, refreshKey, retryTick]);
 
   const retry = () => {
-    setError(null);
+    setErrorState(null);
     setRetryTick((n) => n + 1);
   };
 
-  return { report, error, retry };
+  return {
+    report: reportState && reportState.range === range ? reportState.report : null,
+    error: errorState && errorState.range === range ? errorState.message : null,
+    retry,
+  };
 }
 
 /**

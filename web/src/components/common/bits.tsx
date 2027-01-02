@@ -369,7 +369,7 @@ export function statusTooltipOf(data: PanelData, a: Account): string {
 }
 
 export const Badge: React.FC<{ status: AccountStatus | 'tight'; title?: string; inUse?: boolean }> = ({ status, title, inUse }) => (
-  <span className={`badge b-${status}${inUse ? ' b-badge-inuse' : ''}${title ? ' badge-tip' : ''}`} title={title}>
+  <span className={`badge b-${status}${inUse && status === 'healthy' ? ' b-badge-inuse' : ''}${title ? ' badge-tip' : ''}`} title={title}>
     {status === 'tight' ? 'Tight' : ACCOUNT_STATUS_LABEL[status]}
   </span>
 );
