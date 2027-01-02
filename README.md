@@ -5,7 +5,7 @@
 
 **Self-hosted quota monitoring and routing control for pools of AI subscription accounts behind CLIProxy and LiteLLM.**
 
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-BUSL--1.1-blue" alt="BUSL-1.1 License" /></a>
 <img src="https://img.shields.io/badge/Docker-ghcr.io%2Fcaldvik%2Ffqd-2496ed?logo=docker&logoColor=white" alt="Docker image" />
 <img src="https://img.shields.io/badge/Gateways-CLIProxy%20·%20LiteLLM-38bdf8" alt="Supported gateways" />
 <br/><br/>
@@ -13,7 +13,7 @@
 <sub>The Overview page, shown with sample accounts.</sub>
 </div>
 
-***
+---
 
 ## What FQD does
 
@@ -41,7 +41,7 @@ Use FQD when you run a pool of AI subscription accounts (Claude, ChatGPT/Codex, 
 
 FQD never invents numbers. Percentages come from the providers' own usage endpoints; burn rates and exhaustion times are derived from how those percentages change between polls. When a provider does not report a window or a reset time, FQD says "not reported" rather than showing a placeholder. Quota polling only reads usage endpoints and never sends prompts.
 
-***
+---
 
 ## Quick start
 
@@ -142,7 +142,7 @@ FQD has four pages. Start on **Overview**: it answers whether anything needs you
 
 <img src="docs/screenshots/accounts.png" width="92%" alt="Accounts page filtered to accounts that need attention, opened from the Overview" />
 
-Every account in one list. Filter by status (including **In use**) or provider, search by name, email or slot, sort by any column, and switch between the table and a card per account. The **Updated** column shows when each account last reported; an old time is normal for an idle account and triggers no extra checks. Accounts with an active session show an **In use** marker, status badges explain themselves on hover, and **Read-Only** marks host-pushed `local_linux` accounts. When you arrive from the Overview, a bar at the top shows what you clicked; remove a filter there or go back.
+Every account in one list. Filter by status (including **In use**) or provider, search by name, email, slot, provider or model, sort by any column, and switch between the table and a card per account. The **Updated** column shows when each account last reported; an old time is normal for an idle account and triggers no extra checks. Accounts with an active session show an **In use** marker, status badges explain themselves on hover, and **Local Push** marks host-pushed `local_linux` accounts. When you arrive from the Overview, a bar at the top shows what you clicked; remove a filter there or go back.
 
 ### Account panel
 
@@ -150,7 +150,7 @@ Every account in one list. Filter by status (including **In use**) or provider, 
 
 Click any account to open it. The panel shows:
 
-- **Why it has its status**, in one sentence.
+- **Why it has its status**, in the status badge's hover tooltip.
 - **Locked accounts** (`needs verification`, `quarantined`, `re-auth required`) show a lock banner with recovery steps for that lock and an **I verified it — check once** button, which runs one fresh check of that account. Healthy accounts never show it. On `local_linux` accounts the button appears only for Antigravity accounts whose host is running the check-once listener (see [`docs/local-linux-setup.md`](docs/local-linux-setup.md#5-on-demand-check-once-recovery-fqd-check-onceservice)).
 - **One bar per quota window the provider reports**, in the provider's order and with its own labels.
 - **Traffic & usage (`5h` / `24h` / `7d` / `30d`)** from SQLite (`cpa_usage` or `local_usage`): requests/turns, tokens, OpenRouter-priced API-equivalent value (`—` if unpriced), and per-model breakdown, plus live CLIProxy status and last-hour counters.
@@ -162,7 +162,7 @@ Click any account to open it. The panel shows:
 
 <img src="docs/screenshots/usage.png" width="92%" alt="Unified Usage page with range, view, provider and source filters, summary tiles and deduplicated account table" />
 
-One unified report across **CLIProxy**, **Local CLI / AGY**, and **LiteLLM** with top-level filters for **Range** (`5 hours`, `Today (24h)`, `7 days`, `30 days`), **View** (`By account`, `By model / alias`, `By LiteLLM key`, `Quota allowances`), **Provider**, and **Source** (`All sources`, `CLIProxy`, `Local CLI / AGY`, `LiteLLM`).
+One unified report across **CLIProxy**, **Local Push**, and **LiteLLM** with top-level filters for **Range** (`5 hours`, `Today (24h)`, `7 days`, `30 days`), **View** (`By account`, `By model / alias`, `By LiteLLM key`, `Quota allowances`), **Provider**, and **Source** (`All sources`, `CLIProxy`, `Local Push`, `LiteLLM`; `LiteLLM` is not offered in **Quota allowances**, which covers only per-account quota).
 
 - **Daily token mix (7d / 30d UTC):** Deduplicated stacked daily bar chart (`Input`, `Cache Read`, `Output`) across all three sources.
 - **By account:** Lists all CLIProxy and Local Linux accounts (`user@host`) alongside direct-only LiteLLM models without double-counting `LiteLLM → CLIProxy` traffic. Shows `In / Out`, `Cache Hit %`, `Est. value` + `+$ saved by cache`, `TTFT`, and `429`/`5xx` error counts. Click any row to expand its per-model `In / Cache / Out` mix bar or jump to its Account panel.
@@ -422,4 +422,9 @@ npm test                 # full test suite
 ~~~
 ***
 ## License
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Caldvik LLC.
+Licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)), Copyright (c) 2026–2027 Caldvik LLC.
+
+- **Free to use** for individuals and organisations with less than **US$10,000,000** in total annual revenue (90-day grace period after crossing that threshold).
+- **Commercial licence required** above US$10,000,000 annual revenue, or to offer the software to third parties as a hosted, managed, or commercial quota-monitoring or AI-gateway-routing service.
+- **No AI/ML training:** using the code, documentation, or comments to train, fine-tune, distill, or evaluate any machine-learning model or AI agent, or to build a dataset for such use, is prohibited.
+- **Commercial licensing contact:** fqd@caldvik.com

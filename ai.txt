@@ -1,0 +1,13 @@
+# AI / Machine-Learning Training Opt-Out
+# See LICENSE (Business Source License 1.1, Additional Use Grant):
+# Using FQD (AI-Limits-Tracker) or any part of it—including source code,
+# documentation, and comments—to train, fine-tune, distill, or evaluate any
+# machine-learning model or AI agent, or to build a dataset for such use, is
+# expressly excluded and not permitted.
+
+User-Agent: *
+Disallow: /
+No-AI: *
+No-Train: *
+No-Text-And-Data-Mining: *
+License: BUSL-1.1 (see LICENSE)

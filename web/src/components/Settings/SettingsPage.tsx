@@ -219,10 +219,12 @@ export const SettingsPage: React.FC<{
     api.nodeTokens().then((r) => setNodeTokens(r.tokens)).catch(() => {});
     loadPolicy();
   }, []);
+  const serverAllowMode = data.unauthenticatedQuotaRead?.mode ?? 'off';
+  const serverAllowText = (data.unauthenticatedQuotaRead?.allowlist ?? []).join('\n');
   useEffect(() => {
-    setAllowMode(data.unauthenticatedQuotaRead?.mode ?? 'off');
-    setAllowText((data.unauthenticatedQuotaRead?.allowlist ?? []).join('\n'));
-  }, [data.unauthenticatedQuotaRead?.mode, data.unauthenticatedQuotaRead?.allowlist]);
+    setAllowMode(serverAllowMode);
+    setAllowText(serverAllowText);
+  }, [serverAllowMode, serverAllowText]);
   useEffect(() => {
     if (focus === 'cliproxy') setOpenSvc('cliproxy');
     else if (focus === 'litellm') setOpenSvc('litellm');
@@ -750,7 +752,7 @@ export const SettingsPage: React.FC<{
                 );
               })}
               <div className="muted small" style={{ marginTop: 8 }}>
-                Only providers linked in CLIProxy appear here (Local Linux Antigravity accounts are read-only).
+                Only providers linked in CLIProxy appear here (Local push accounts are steered via Pause/Hold in Accounts).
               </div>
             </div>
           </div>

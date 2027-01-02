@@ -54,4 +54,4 @@ Please do not open a public issue for vulnerabilities. Use GitHub's private repo
 
 ## License
 
-By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing you agree that your contributions are licensed under the [Business Source License 1.1](LICENSE).

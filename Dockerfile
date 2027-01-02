@@ -21,7 +21,7 @@ FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809
 LABEL org.opencontainers.image.title="FQD - Fleet Quota Display" \
       org.opencontainers.image.description="Unified observability deck for AI subscription fleets, proxy pools, and API keys" \
       org.opencontainers.image.source="https://github.com/caldvik/FQD" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="BUSL-1.1" \
       org.opencontainers.image.base.name="docker.io/library/node:24-alpine"
 WORKDIR /app
 ENV NODE_ENV=production \

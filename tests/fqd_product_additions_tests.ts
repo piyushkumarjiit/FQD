@@ -706,7 +706,7 @@ function runUiTests() {
   );
   assert.ok(!healthyPanelHtml.includes('I verified it — check once'), 'Healthy AccountPanel must never show check-once button');
   assert.ok(!healthyPanelHtml.includes('d-steps'), 'Healthy AccountPanel must never show lock recovery steps');
-  assert.ok(healthyPanelHtml.includes('Reading freshness'), 'AccountPanel shows neutral Reading freshness section');
+  assert.ok(!healthyPanelHtml.includes('Reading freshness'), 'AccountPanel no longer duplicates Reading freshness section');
   assert.ok(healthyPanelHtml.includes(IDLE_READING_NOTE), 'AccountPanel includes neutral idle reading note');
 
   // 6. AccountPanel on pending recovery check disables button and shows pending bar

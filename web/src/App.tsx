@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { WatermarkFleetOverview } from '../../server/src/cpaWatermarkTypes';
 import type { TelemetryResponse } from '../../src/services/telemetryService';
 import { DEFAULT_STATUS_LEVELS } from '../../src/constants/statusLevels';
@@ -42,24 +42,36 @@ export function App() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [openId, setOpenId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null); // Ephemeral status message
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [, setClockTick] = useState(0);
+  const loadSeqRef = useRef(0);
+  const lastLoadAtRef = useRef(0);
   const notify = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((t) => (t === msg ? null : t)), 2400);
   }, []);
   const load = useCallback(async () => { // Fetch initial state, overview, and telemetry
+      const seq = ++loadSeqRef.current;
+      lastLoadAtRef.current = Date.now();
       let res: StateResponse;
       try {
           res = await api.state();
       } catch (err) {
+          if (seq !== loadSeqRef.current) return;
           if (err instanceof ApiError && err.status === 401) {
+              setLoadErr(null);
               setAuthed(false);
               return;
           }
           console.error(err);
+          setLoadErr(err instanceof Error && err.message ? err.message : 'Unable to reach FQD server.');
           return;
       }
+      if (seq !== loadSeqRef.current) return;
+      setLoadErr(null);
       setState(res); setAuthed(true);
       const [ov, tel] = await Promise.allSettled([api.cpaOverview(), api.telemetry()]);
+      if (seq !== loadSeqRef.current) return;
       if (ov.status === 'fulfilled') setOverview(ov.value);
       if (tel.status === 'fulfilled') setTelemetry(tel.value);
   }, []);
@@ -71,6 +83,34 @@ export function App() {
           window.removeEventListener('alt:unauthorized', onUnauthorized);
       };
   }, [load]); // end mount effect
+  // Silent visibility-aware auto-refresh of local state + 30s relative timestamp ticker
+  useEffect(() => {
+    if (!authed) return;
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void load();
+      }
+    }, 60_000);
+    const tick = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setClockTick((n) => n + 1);
+      }
+    }, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        setClockTick((n) => n + 1);
+        if (Date.now() - lastLoadAtRef.current >= 10_000) {
+          void load();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(poll);
+      window.clearInterval(tick);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authed, load]);
   // Reloads the dashboard on user request; background provider polling is server-driven.
   const refresh = async () => {
       setSyncing(true);
@@ -102,6 +142,21 @@ export function App() {
   // Close the account panel whenever the page changes.
   useEffect(() => setOpenId(null), [route.path]);
   if (authed === null) {
+    if (loadErr) {
+      return (
+        <div className="splash">
+          <div className="card" style={{ maxWidth: 420, textAlign: 'center', display: 'grid', gap: 12 }}>
+            <strong>Unable to connect to FQD</strong>
+            <span className="muted small">{loadErr}</span>
+            <div>
+              <button type="button" className="btn primary" onClick={() => { setLoadErr(null); void load(); }}>
+                Retry
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="splash">
         <div className="spinner" />
@@ -197,13 +252,21 @@ export function App() {
           </div>
         </nav>{/* Bottom navigation */}
 
-        <main>{page}</main>
+        <main>
+          {loadErr && (
+            <div className="banner danger">
+              <span>Connection error: {loadErr} (showing last loaded state)</span>
+              <button type="button" className="btn" onClick={() => void load()}>Retry</button>
+            </div>
+          )}
+          {page}
+        </main>
 
         <footer className="app-footer">
           <span>FQD · Fleet Quota Display</span>
           <a href="https://github.com/caldvik/FQD" target="_blank" rel="noreferrer">GitHub</a>
           <a href="https://github.com/caldvik/FQD#readme" target="_blank" rel="noreferrer">Documentation</a>
-          <span>MIT License</span>
+          <span>BUSL-1.1 License</span>
         </footer>
       </div>
 
