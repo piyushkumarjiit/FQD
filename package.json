@@ -2,7 +2,7 @@
     "name": "fqd",
     "version": "1.0.0",
     "description": "FQD (Fleet Quota Display) — Unified observability deck for AI subscription fleets, proxy pools, and API keys.",
-    "license": "MIT",
+    "license": "BUSL-1.1",
     "author": "Caldvik LLC (https://github.com/caldvik/FQD)",
     "scripts": {
         "build": "node scripts/build.mjs",

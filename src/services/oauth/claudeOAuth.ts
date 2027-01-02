@@ -48,10 +48,7 @@ async function postClaudeToken(payload: Record<string, string>): Promise<any> {
   for (const endpoint of CLAUDE_OAUTH.tokenUrls) {
     let resp: Response;
     let body: any;
-    try {
-      resp = await http.isolatedFetch(endpoint, reqInit);
-      body = await http.readJsonSafe(resp);
-    } catch (err: any) {
+    try { resp = await http.isolatedFetch(endpoint, reqInit); body = await http.readJsonSafe(resp); } catch (err: any) {
       failureReason = err?.message || failureReason;
       continue;
     }
@@ -114,13 +111,8 @@ export const fetchClaudeProfile = async (accessToken: string): Promise<ClaudePro
     Authorization: `Bearer ${accessToken}`,
     'anthropic-beta': CLAUDE_OAUTH.betaHeader,
   };
-  let json: any;
-  try {
-    const resp = await http.isolatedFetch(CLAUDE_OAUTH.profileUrl, { headers: reqHeaders });
-    json = resp.ok ? await http.readJsonSafe(resp) : null;
-  } catch {
-    return null;
-  }
+  const resp = await http.isolatedFetch(CLAUDE_OAUTH.profileUrl, { headers: reqHeaders }).catch(() => null);
+  const json = resp?.ok ? await http.readJsonSafe(resp).catch(() => null) : null;
   if (!json) return null;
   return {
     plan: claudePlanFromProfile(json),

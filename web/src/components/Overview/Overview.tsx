@@ -347,9 +347,9 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
           }
           if (localReqs > 0) {
             return tile(
-              'Local CLI · 7 days',
+              'Local Push · 7 days',
               `${fmtCompact(localReqs)} turns`,
-              `${localSpend > 0 ? `Est. ${fmtSpend(localSpend)} API-equiv` : 'Native OAuth CLI / AGY'}${cachePct !== null ? ` · ${cachePct}% cache hit` : ''}`,
+              `${localSpend > 0 ? `Est. ${fmtSpend(localSpend)} API-equiv` : 'Local Push'}${cachePct !== null ? ` · ${cachePct}% cache hit` : ''}`,
               href('usage', { range: 7, from: 'overview' })
             );
           }
@@ -513,10 +513,10 @@ export const Overview: React.FC<{ data: PanelData; openAccount: (id: string) => 
                     const w = win(a);
                     return (
                       <div className="mini-row" key={a.id} role="button" tabIndex={0} onClick={() => openAccount(a.id)} onKeyDown={(e) => (e.key === 'Enter' ? openAccount(a.id) : undefined)}>
-                        <span>{a.name}<span className="muted small"> · slot {slotOf(data, a)}</span></span>
-                        <span className="hide-sm"><Meter value={(w.fiveHour ?? w.binding)?.remaining} levels={levelsOf(data, a)} /></span>
-                        <span className="hide-sm"><Meter value={w.weekly?.remaining} levels={levelsOf(data, a)} /></span>
-                        <span><Badge status={status(a)} /></span>
+                        <span className="mini-name">{a.name}<span className="muted small"> · slot {slotOf(data, a)}</span></span>
+                        <span className="mini-m1"><Meter value={(w.fiveHour ?? w.binding)?.remaining} levels={levelsOf(data, a)} /></span>
+                        <span className="mini-m2"><Meter value={w.weekly?.remaining} levels={levelsOf(data, a)} /></span>
+                        <span className="mini-badge"><Badge status={status(a)} /></span>
                       </div>
                     );
                   })}

@@ -6,10 +6,8 @@ import {
   Badge,
   BucketBar,
   Dot,
-  IDLE_READING_NOTE,
   PencilIcon,
   READONLY_TOOLTIP,
-  STATUS_COLOR,
   activeSessionOf,
   agoText,
   familyOf,
@@ -20,7 +18,6 @@ import {
   lockStepsOf,
   providerColor,
   providerName,
-  reasonOf,
   slotOf,
   statusOf,
   statusTooltipOf,
@@ -198,7 +195,7 @@ export const AccountPanel: React.FC<{
   return (
     <>
       <div className="scrim" onClick={onClose} />
-      <aside className="drawer" role="dialog" aria-label={`Details for ${a.name}`}>
+      <aside className="drawer" role="dialog" aria-modal="true" aria-label={`Details for ${a.name}`}>
         <div className="d-head">
           <div style={{ minWidth: 0 }}>
             {editing ? (
@@ -222,7 +219,7 @@ export const AccountPanel: React.FC<{
               </div>
             ) : (
               <div className="name-row">
-                <h3>{a.name}</h3>
+                <h3>{a.readOnly && a.email ? a.email : a.name}</h3>
                 {sess.inUse && (
                   <span className="b-inuse" title={sess.tooltip ?? 'Active session'}>
                     <i />
@@ -236,14 +233,17 @@ export const AccountPanel: React.FC<{
             )}
             {a.email && (
               <div className="muted small" style={{ marginTop: 4, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                {a.email !== a.name && a.email}
+                {!(a.readOnly && a.email) && a.email !== a.name && a.email}
                 <button className="link" onClick={copyEmail}>Copy email</button>
               </div>
             )}
-            <div className="muted small">
+            <div
+              className="muted small"
+              title={a.readOnly ? `Linux host: ${a.linuxUser || '?'}@${a.linuxHost || '?'}` : undefined}
+            >
               <Dot color={providerColor(a.providerType)} /> {providerName(a.providerType)} · slot {slotOf(data, a)} ·{' '}
               {a.readOnly
-                ? `read-only local push (${a.linuxUser || '?'}@${a.linuxHost || '?'})`
+                ? 'from Local push'
                 : fromCliproxy
                   ? 'from CLIProxy'
                   : 'added directly'}
@@ -257,24 +257,15 @@ export const AccountPanel: React.FC<{
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             {!editing && a.readOnly && (
               <span className="badge b-readonly" title={READONLY_TOOLTIP}>
-                Read-Only
+                Local Push
               </span>
             )}
-            {!editing && <Badge status={st} title={statusTooltipOf(data, a)} />}
+            {!editing && <Badge status={st} title={statusTooltipOf(data, a)} inUse={sess.inUse} />}
             <button className="btn" aria-label="Close panel" onClick={onClose}>
               Close
             </button>
           </div>
         </div>
-
-        <div className="why" style={{ borderLeft: `3px solid ${STATUS_COLOR[st]}` }}>{reasonOf(data, a)}</div>
-
-        {sess.inUse && sess.tooltip && (
-          <div className="d-sec" style={{ marginTop: 12 }}>
-            <h4>Active session</h4>
-            <p className="small" style={{ margin: 0 }}>{sess.tooltip}</p>
-          </div>
-        )}
 
         {lockGuidance && (
           <div className={`d-banner ${lockGuidance.bannerClass}`}>
@@ -439,15 +430,6 @@ export const AccountPanel: React.FC<{
           ) : (
             <span className="muted small">{a.lastError || 'The provider has not reported any quota yet.'}</span>
           )}
-        </div>
-
-        <div className="d-sec">
-          <h4>Reading freshness</h4>
-          <div className="kv">
-            <span className="muted">Last updated</span>
-            <b title={updatedTooltipOf(a, updatedAt)}>{updatedAt ? agoText(updatedAt) : '—'}</b>
-          </div>
-          <p className="muted small" style={{ margin: '6px 0 0' }}>{IDLE_READING_NOTE}</p>
         </div>
 
         <div className="d-sec">
@@ -677,7 +659,7 @@ export const AccountPanel: React.FC<{
                 <button
                   className="btn danger"
                   disabled={busy}
-                  title="Remove this read-only local record from FQD's display. It will reappear if the user's CLI hook pushes again."
+                  title="Remove this local push record from FQD's display. It will reappear if the user's CLI hook pushes again."
                   onClick={remove}
                 >
                   Delete

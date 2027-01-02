@@ -750,7 +750,7 @@ export const SettingsPage: React.FC<{
                 );
               })}
               <div className="muted small" style={{ marginTop: 8 }}>
-                Only providers linked in CLIProxy appear here (Local Linux Antigravity accounts are read-only).
+                Only providers linked in CLIProxy appear here (Local push accounts are steered via Pause/Hold in Accounts).
               </div>
             </div>
           </div>

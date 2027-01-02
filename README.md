@@ -1,11 +1,8 @@
 <div align='center'>
 <img src="web/public/icon.svg" width="88" height="88" alt="FQD logo" />
-
 # FQD — Fleet Quota Display
-
 **Self-hosted quota monitoring and routing control for pools of AI subscription accounts behind CLIProxy and LiteLLM.**
-
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-BUSL--1.1-blue" alt="BUSL-1.1 License" /></a>
 <img src="https://img.shields.io/badge/Docker-ghcr.io%2Fcaldvik%2Ffqd-2496ed?logo=docker&logoColor=white" alt="Docker image" />
 <img src="https://img.shields.io/badge/Gateways-CLIProxy%20·%20LiteLLM-38bdf8" alt="Supported gateways" />
 <br/><br/>
@@ -13,36 +10,28 @@
 <sub>The Overview page, shown with sample accounts.</sub>
 </div>
 
-***
-
+---
 ## What FQD does
-
 If you route coding agents through a pool of subscription accounts (Google Antigravity, Claude, ChatGPT/Codex, Gemini CLI) with [CLIProxy](https://github.com/router-for-me/CLIProxyAPI) or [LiteLLM](https://github.com/BerriAI/litellm), FQD shows how much quota each account has left and can take accounts out of the pool before they run dry.
 - **Every quota window a provider reports**, with reset countdowns: 5-hour and weekly limits, per-model windows (Claude Opus / Sonnet, Antigravity Gemini and Claude/GPT), monthly or daily limits for other services.
 - **One status per account, the same on every page**, decided by your routing policy:
-
   | Status | Meaning |
   | :--- | :--- |
   | Healthy | Tightest window above the policy's drain level |
   | Tight | At or below the drain level: running low |
   | Exhausted | At or below the hard stop, or rate-limited, while still in the pool: callers may get 429 errors |
   | Cooldown | Out of the CLIProxy pool, taken out by FQD's policy or by an operator |
-
 - **Routing control for CLIProxy.** In `enforce` mode FQD drains accounts that are running low and disables exhausted ones, then brings them back after their quota resets. See [Routing policy and enforce mode](#routing-policy-and-enforce-mode).
 - **Unified usage, cache savings, and spend.** One deduplicated report across CLIProxy (`cpa_usage`, including `cache_read_tokens`, `cache_creation_tokens`, `ttft_ms`, `latency_ms`, and `429`/`5xx` status breakdown), Local Linux CLI/AGY (`local_usage` with uncached input normalization), and LiteLLM (`prompt_caching_savings_spend`, virtual keys via `breakdown.api_keys`, and daily trends), stored in SQLite with OpenRouter model pricing, per-account `5h`/`24h`/`7d`/`30d` breakdowns, reset-period history, and provider/account allowance comparison charts.
 - **In-app alert log** recording when an account gets tight or exhausted, recovers, or needs signing in again.
 - **Machine-readable output & pool control.** `GET /api/quota`, `GET /api/quota/providers` (per-provider remaining %, `5h`/`7d` averages, per-bucket reset times, operational counts, and pool filtering via `linuxUser`/`excludeLinuxUser`/`maxAgeSeconds`), `GET /api/quota/recommend` (ranked candidate selection with optional IP allowlist or scoped Node Tokens), `POST /api/quota/report-error` (advisory TTL cooldowns), and `GET /metrics` (Prometheus).
-
 ### When to use FQD
 
 Use FQD when you run a pool of AI subscription accounts (Claude, ChatGPT/Codex, Antigravity, Gemini CLI) behind CLIProxy or LiteLLM, want to drain accounts before they hit 429s, or need unified token/cache/spend tracking across CLIProxy, LiteLLM, and local Linux CLI/IDE sessions. If you only use a single pay-as-you-go API key with no subscription pool, LiteLLM's built-in dashboard alone is simpler.
 
 ### Data honesty
-
 FQD never invents numbers. Percentages come from the providers' own usage endpoints; burn rates and exhaustion times are derived from how those percentages change between polls. When a provider does not report a window or a reset time, FQD says "not reported" rather than showing a placeholder. Quota polling only reads usage endpoints and never sends prompts.
-
-***
-
+---
 ## Quick start
 
 ### Docker
@@ -363,8 +352,7 @@ Response (one account shown):
     }
   ]
 }
-```
-
+~~~
 ### `GET /metrics`
 
 Every account series carries `provider`, `account`, `auth_index` and `email` labels; window series add `window`.
@@ -381,9 +369,7 @@ Every account series carries `provider`, `account`, `auth_index` and `email` lab
 | `alt_cpa_routing_weight` | gauge | Planned and applied CLIProxy weight |
 | `alt_cpa_routing_writes_total`, `alt_cpa_routing_blocked` | counter / gauge | Routing write activity and blocks |
 | `alt_cpa_credentials`, `alt_cpa_ignored_credentials`, `alt_cpa_requests_total`, `alt_cpa_discovery_last_success_timestamp_seconds` | mixed | CLIProxy discovery health |
-
 The `alt_` metric prefix is retained for backwards compatibility with existing Prometheus dashboards and alert rules.
-
 Example alert:
 
 ```yaml
@@ -399,9 +385,7 @@ Example alert:
 - **Outbound guard.** Provider requests resolve hostnames first and refuse private or reserved addresses; CLIProxy and LiteLLM connections go only to the URLs you configure.
 - **Sign-in protection.** Constant-time secret comparison, per-address and global throttling, CSRF checks on state-changing requests, optional `ALLOWED_HOSTS`.
 - **Supply chain.** Multi-arch images are signed with keyless cosign and published with provenance and SBOM attestations; CI actions are pinned to commit SHAs.
-
 Report vulnerabilities privately; see [CONTRIBUTING.md](CONTRIBUTING.md#reporting-security-issues).
-
 ### Documentation
 
 - [Architecture](docs/architecture.md) — process model, SQLite storage, and bundle layout
@@ -422,4 +406,9 @@ npm test                 # full test suite
 ~~~
 ***
 ## License
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Caldvik LLC.
+Licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)), Copyright (c) 2026–2027 Caldvik LLC.
+
+- **Free to use** for individuals and organisations with less than **US$10,000,000** in total annual revenue (90-day grace period after crossing that threshold).
+- **Commercial licence required** above US$10,000,000 annual revenue, or to offer the software to third parties as a hosted, managed, or commercial quota-monitoring or AI-gateway-routing service.
+- **No AI/ML training:** using the code, documentation, or comments to train, fine-tune, distill, or evaluate any machine-learning model or AI agent, or to build a dataset for such use, is prohibited.
+- **Commercial licensing contact:** `TODO: add Caldvik LLC commercial licensing contact email`

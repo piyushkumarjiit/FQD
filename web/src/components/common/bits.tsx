@@ -159,7 +159,7 @@ export function reasonOf(data: PanelData, a: Account): string {
     return `Idle · quota reset passed (${b.label} projected at 100%).${activeSuffix}`;
   }
   if (a.readOnly && b) {
-    return `Read-only local push (${b.label} at ${b.remaining}%).${back}${activeSuffix}`;
+    return `Local push (${b.label} at ${b.remaining}%).${back}${activeSuffix}`;
   }
   return `Lowest quota: ${b.label} at ${b.remaining}%.`;
 }
@@ -208,7 +208,7 @@ export const STATUS_COLOR: Record<AccountStatus, string> = {
 };
 
 export const READONLY_TOOLTIP =
-  'Host-pushed local CLI account (read-only): FQD receives snapshots from the Linux host hook and does not poll or reconnect it directly.';
+  'Host-pushed local CLI account: snapshots come from the Linux host hook, and Pause / Cooldown controls steer /api/quota eligibility.';
 
 export const IDLE_READING_NOTE =
   'Older readings are normal when idle — active OAuth sessions have full quota and the same models as last check.';
@@ -324,41 +324,52 @@ export function activeSessionOf(a: Account): { inUse: boolean; tooltip: string |
   };
 }
 
-/** Concise one-line tooltip explaining an account's status badge. */
+/** Concise tooltip explaining an account's status badge, active session, and badge colours. */
 export function statusTooltipOf(data: PanelData, a: Account): string {
   const st = statusOf(data, a);
   const b = bindingOf(a);
   const sess = activeSessionOf(a);
+  const colorGuide = 'Colours: bright green = active in-use session, green = healthy, amber = tight/attention, red = exhausted/restricted, blue = cooldown/paused.';
+  let detail: string;
   switch (st) {
     case 'healthy':
-      if (sess.inUse && sess.tooltip) return sess.tooltip;
-      return b ? `Available in rotation (${b.label} at ${b.remaining}%)` : 'Available in rotation';
+      detail = b ? `Available in rotation (${b.label} at ${b.remaining}%)` : 'Available in rotation';
+      break;
     case 'exhausted':
-      return b?.resetsAt
+      detail = b?.resetsAt
         ? `Not in rotation: ${b.label} at ${b.remaining}% (resets in ${untilText(b.resetsAt)})`
         : 'Not in rotation: quota exhausted or rate-limited';
+      break;
     case 'cooldown': {
       const hold = viewOf(data, a.id)?.manualHold;
-      return hold && hold !== 'none'
+      detail = hold && hold !== 'none'
         ? `Not in rotation: manual ${hold} hold active`
         : 'Not in rotation: cooldown active';
+      break;
     }
     case 'paused':
-      return 'Not in rotation: paused by operator';
+      detail = 'Not in rotation: paused by operator';
+      break;
     case 'needs_verification':
-      return 'Not in rotation: verification required — click to open steps and request one check';
+      detail = 'Not in rotation: verification required — click to open steps and request one check';
+      break;
     case 'quarantined':
     case 'tos':
-      return 'Not in rotation: quarantined / restricted — click to open recovery steps and check once';
+      detail = 'Not in rotation: quarantined / restricted — click to open recovery steps and check once';
+      break;
     case 'reauth':
-      return 'Not in rotation: sign-in expired — click to open re-auth steps and check once';
+      detail = 'Not in rotation: sign-in expired — click to open re-auth steps and check once';
+      break;
     case 'logged_out':
-      return 'Not in rotation: logged out on host (no local credentials)';
+      detail = 'Not in rotation: logged out on host (no local credentials)';
+      break;
   }
+  const activePart = sess.inUse && sess.tooltip ? `${sess.tooltip}. ` : '';
+  return `${activePart}${detail}. ${colorGuide}`;
 }
 
-export const Badge: React.FC<{ status: AccountStatus | 'tight'; title?: string }> = ({ status, title }) => (
-  <span className={`badge b-${status}${title ? ' badge-tip' : ''}`} title={title}>
+export const Badge: React.FC<{ status: AccountStatus | 'tight'; title?: string; inUse?: boolean }> = ({ status, title, inUse }) => (
+  <span className={`badge b-${status}${inUse ? ' b-badge-inuse' : ''}${title ? ' badge-tip' : ''}`} title={title}>
     {status === 'tight' ? 'Tight' : ACCOUNT_STATUS_LABEL[status]}
   </span>
 );

@@ -353,12 +353,9 @@ const decodeBase64UrlSegment = (segment: string): string => {
 };
 export const decodeJwtPayload = (token: string | undefined | null): Record<string, any> | null => {
   if (typeof token !== 'string' || !token) return null;
-  const [, payloadSegment] = token.split('.');
-  if (!payloadSegment) return null;
-  try {
-    const decoded = tryParseJson(decodeBase64UrlSegment(payloadSegment));
-    return decoded && typeof decoded === 'object' ? (decoded as Record<string, any>) : null;
-  } catch {
-    return null;
-  }
+  const parts = token.split('.');
+  if (!parts[1]) return null;
+  let parsed: unknown = null;
+  try { parsed = tryParseJson(decodeBase64UrlSegment(parts[1])); } catch { parsed = null; }
+  return parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : null;
 };

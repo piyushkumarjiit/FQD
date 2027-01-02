@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { setParams, type Route } from '../../route';
-import { useUsage, USAGE_RANGE_LABEL, type UsageRangeKey } from './useUsage';
+import { useUsageState, USAGE_RANGE_LABEL, type UsageRangeKey } from './useUsage';
 import { modelFamily } from '../../../../src/services/liteLlmUsage';
 import { ContextBar, Dot, familyColor, familyOf, fmtCompact, fmtNum, fmtSpend, providerColor, providerName, type PanelData } from '../common/bits';
 import type { UnifiedAccountRow } from '../../api';
@@ -19,9 +19,9 @@ function parseRangeParam(raw: string | null): UsageRangeKey {
 }
 
 const sourceLabel = (s: 'cliproxy' | 'local_linux' | 'litellm') =>
-  s === 'cliproxy' ? 'CLIProxy' : s === 'local_linux' ? 'Local CLI / AGY' : 'LiteLLM Direct';
+  s === 'cliproxy' ? 'CLIProxy' : s === 'local_linux' ? 'Local Push' : 'LiteLLM Direct';
 
-/** Unified usage report across CLIProxy, Local CLI/AGY, and LiteLLM with top-level filters. */
+/** Unified usage report across CLIProxy, Local Push, and LiteLLM with top-level filters. */
 export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (id: string) => void; refreshKey: number }> = ({
   data,
   route,
@@ -43,7 +43,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
           ? 'allowances'
           : 'accounts';
 
-  const report = useUsage(range, refreshKey);
+  const { report, error: usageError, retry: retryUsage } = useUsageState(range, refreshKey);
   const [open, setOpen] = useState<Record<string, boolean>>({});
 
   const unified = report?.unified;
@@ -334,7 +334,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
         <select className="sel" aria-label="Source" value={src} onChange={(e) => setParams({ source: e.target.value || null })}>
           <option value="">All sources</option>
           <option value="cliproxy">CLIProxy</option>
-          <option value="local_linux">Local CLI / AGY</option>
+          <option value="local_linux">Local Push</option>
           {groupBy !== 'allowances' && <option value="litellm">LiteLLM</option>}
         </select>
       </div>
@@ -342,9 +342,22 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
       {groupBy === 'allowances' ? (
         <AllowancesCharts familyFilter={fam} sourceFilter={src} openAccount={openAccount} refreshKey={refreshKey} />
       ) : !report ? (
-        <div className="card muted small">Loading unified usage…</div>
+        usageError ? (
+          <div className="banner danger">
+            <span>{usageError}</span>
+            <button type="button" className="btn" onClick={retryUsage}>Retry</button>
+          </div>
+        ) : (
+          <div className="card muted small">Loading unified usage…</div>
+        )
       ) : (
         <>
+          {usageError && (
+            <div className="banner danger">
+              <span>Refresh failed: {usageError} (showing last loaded data)</span>
+              <button type="button" className="btn" onClick={retryUsage}>Retry</button>
+            </div>
+          )}
           <div className="tiles">
             {tile('Requests / Turns', fmtNum(kpi.requests), `${fmtNum(Math.max(0, kpi.requests - kpi.failed))} succeeded`)}
             {tile(
@@ -430,7 +443,7 @@ export const UsagePage: React.FC<{ data: PanelData; route: Route; openAccount: (
               </h2>
               <span className="muted small">
                 {groupBy === 'accounts'
-                  ? 'All CLIProxy, Local CLI/AGY, and direct LiteLLM traffic in one view (deduplicated).'
+                  ? 'All CLIProxy, Local Push, and direct LiteLLM traffic in one view (deduplicated).'
                   : groupBy === 'keys'
                     ? 'Per-key spend, cache efficiency, and average response latency from LiteLLM.'
                     : 'All models and LiteLLM aliases across your fleet.'}

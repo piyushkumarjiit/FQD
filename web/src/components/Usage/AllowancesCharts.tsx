@@ -10,6 +10,8 @@ export const AllowancesCharts: React.FC<{
   refreshKey: number;
 }> = ({ familyFilter, sourceFilter, openAccount, refreshKey }) => {
   const [data, setData] = useState<AllowancesReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [win, setWin] = useState<'5h' | '7d'>('7d');
   const [trendTarget, setTrendTarget] = useState<string>('');
 
@@ -17,14 +19,34 @@ export const AllowancesCharts: React.FC<{
     let live = true;
     api
       .usageAllowances()
-      .then((res) => live && setData(res))
-      .catch(() => live && setData(null));
+      .then((res) => {
+        if (!live) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!live) return;
+        setError(err instanceof Error && err.message ? err.message : 'Failed to load quota allowance charts.');
+      });
     return () => {
       live = false;
     };
-  }, [refreshKey]);
+  }, [refreshKey, retryTick]);
+
+  const retry = () => {
+    setError(null);
+    setRetryTick((t) => t + 1);
+  };
 
   if (!data) {
+    if (error) {
+      return (
+        <div className="banner danger" style={{ marginBottom: 0 }}>
+          <span>{error}</span>
+          <button type="button" className="btn" onClick={retry}>Retry</button>
+        </div>
+      );
+    }
     return <div className="card muted small">Loading quota allowance charts…</div>;
   }
 
@@ -61,6 +83,12 @@ export const AllowancesCharts: React.FC<{
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {error && (
+        <div className="banner danger" style={{ marginBottom: 0 }}>
+          <span>Refresh failed: {error} (showing last loaded data)</span>
+          <button type="button" className="btn" onClick={retry}>Retry</button>
+        </div>
+      )}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <div className="seg-group" role="group" aria-label="Allowance window">
           <button className={win === '5h' ? 'on' : ''} onClick={() => setWin('5h')}>5-hour window</button>
@@ -86,7 +114,7 @@ export const AllowancesCharts: React.FC<{
               const peak = win === '5h' ? p.peak5hTokens : p.peak7dTokens;
               const col = providerColor(p.provider);
               return (
-                <div key={p.provider} style={{ display: 'grid', gridTemplateColumns: '150px 1fr 170px', gap: 10, alignItems: 'center' }}>
+                <div key={p.provider} className="allowance-row allowance-prov-row">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <Dot color={col} />
                     <strong>{providerName(p.provider)}</strong>
@@ -124,10 +152,10 @@ export const AllowancesCharts: React.FC<{
               const projVal = m.projectedTokens ?? peakCycle;
               const projPct = (projVal / maxAccVal) * 100;
               return (
-                <div
+                <button
                   key={a.accountId}
-                  className="clickable"
-                  style={{ display: 'grid', gridTemplateColumns: '210px 1fr 220px', gap: 10, alignItems: 'center', padding: '4px 6px', borderRadius: 6 }}
+                  type="button"
+                  className="allowance-row allowance-acct-row clickable"
                   onClick={() => openAccount(a.accountId)}
                 >
                   <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -151,7 +179,7 @@ export const AllowancesCharts: React.FC<{
                     {m.usedPct !== null ? <span className="muted"> ({Math.round(m.usedPct)}%)</span> : null}
                     <span className="muted"> · {fmtNum(m.requests)} req</span>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>

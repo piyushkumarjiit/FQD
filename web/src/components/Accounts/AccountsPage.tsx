@@ -49,6 +49,9 @@ const SORT_LABEL: Record<string, string> = {
   status: 'status',
 };
 
+const isMobileViewport = () =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 640px)').matches;
+
 /** Every per-account view in one place: one filtered list, as a table or as cards. */
 export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount: (id: string) => void }> = ({ data, route, openAccount }) => {
   const p = route.params;
@@ -58,7 +61,8 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
   const search = p.get('q') || '';
   const sort = p.get('sort') || 'slot';
   const dir = p.get('dir') || 'asc';
-  const view = p.get('view') || 'table';
+  const viewParam = p.get('view');
+  const view = viewParam === 'table' || viewParam === 'cards' ? viewParam : isMobileViewport() ? 'cards' : 'table';
   const highlight = p.get('highlight');
 
   const status = (a: Account) => statusOf(data, a);
@@ -101,7 +105,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
     .filter(
       (a) =>
         !search ||
-        `${a.name} ${a.email ?? ''} ${a.linuxUser ?? ''} ${a.linuxHost ?? ''} ${slotOf(data, a)}`
+        `${a.name} ${a.email ?? ''} ${a.linuxUser ?? ''} ${a.linuxHost ?? ''} ${slotOf(data, a)} ${providerName(a.providerType)} ${(a.latestSnapshot?.availableModels ?? []).map((m) => `${m.id} ${m.displayName} ${m.family}`).join(' ')} ${(a.latestSnapshot?.buckets ?? []).map((b) => `${b.id} ${b.label}`).join(' ')}`
           .toLowerCase()
           .includes(search.toLowerCase())
     )
@@ -137,9 +141,14 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
     <th
       className={`sortable ${sort === k ? 'sorted' : ''}`}
       aria-sort={sort === k ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}
-      onClick={() => setParams({ sort: k, dir: sort === k && dir === 'asc' ? 'desc' : 'asc' })}
     >
-      {label}
+      <button
+        type="button"
+        className="th-sort-btn"
+        onClick={() => setParams({ sort: k, dir: sort === k && dir === 'asc' ? 'desc' : 'asc' })}
+      >
+        {label}
+      </button>
     </th>
   );
 
@@ -166,20 +175,20 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
         <select className="sel" aria-label="Source" value={src} onChange={(e) => setParams({ source: e.target.value === 'all' ? null : e.target.value })}>
           <option value="all">All sources</option>
           <option value="cpa">CLIProxy</option>
-          <option value="local_linux">Local CLI</option>
+          <option value="local_linux">Local Push</option>
           <option value="native">Direct</option>
         </select>
         <input
           className="search"
-          placeholder="Search account or slot"
+          placeholder="Search account, slot, or model"
           aria-label="Search accounts"
           value={search}
           onChange={(e) => setParams({ q: e.target.value || null })}
         />
         <span className="spacer" />
         <div className="seg-group" role="group" aria-label="Layout">
-          <button className={view === 'table' ? 'on' : ''} onClick={() => setParams({ view: null })}>Table</button>
-          <button className={view === 'cards' ? 'on' : ''} onClick={() => setParams({ view: 'cards' })}>Cards</button>
+          <button className={view === 'table' ? 'on' : ''} onClick={() => setParams({ view: isMobileViewport() ? 'table' : null })}>Table</button>
+          <button className={view === 'cards' ? 'on' : ''} onClick={() => setParams({ view: isMobileViewport() ? null : 'cards' })}>Cards</button>
         </div>
         <button className="btn primary" onClick={() => go('add')}>Add account</button>
       </div>
@@ -204,7 +213,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                         )}
                         {a.readOnly && (
                           <span className="badge b-readonly" title={READONLY_TOOLTIP}>
-                            Read-Only
+                            Local Push
                           </span>
                         )}
                       </div>
@@ -213,7 +222,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                         {updatedAt ? ` · Updated ${agoText(updatedAt)}` : ''}
                       </div>
                     </div>
-                    <Badge status={status(a)} title={statusTooltipOf(data, a)} />
+                    <Badge status={status(a)} title={statusTooltipOf(data, a)} inUse={sess.inUse} />
                   </div>
                   <div style={{ width: '100%' }}>
                     {(effectiveSnapshot(a)?.buckets ?? []).map((b) => <BucketBar key={b.id} bucket={b} levels={levelsOf(data, a)} />)}
@@ -225,7 +234,9 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
             })}
           </div>
         ) : (
-          <div className="card empty">No accounts match these filters.</div>
+          <div className="card empty">
+            {data.accounts.length ? 'No accounts match these filters.' : 'No accounts yet. Connect CLIProxy in the server settings or add an account.'}
+          </div>
         )
       ) : (
         <div className="table-wrap">
@@ -269,7 +280,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                           )}
                           {a.readOnly && (
                             <span className="badge b-readonly" title={READONLY_TOOLTIP}>
-                              Read-Only
+                              Local Push
                             </span>
                           )}
                         </div>
@@ -283,7 +294,7 @@ export const AccountsPage: React.FC<{ data: PanelData; route: Route; openAccount
                     <td className="muted small" title={updatedTooltipOf(a, updatedAt)}>
                       {updatedAt ? agoText(updatedAt) : '—'}
                     </td>
-                    <td><Badge status={status(a)} title={statusTooltipOf(data, a)} /></td>
+                    <td><Badge status={status(a)} title={statusTooltipOf(data, a)} inUse={sess.inUse} /></td>
                   </tr>
                 );
               })}
