@@ -427,4 +427,4 @@ Licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)), Copyrig
 - **Free to use** for individuals and organisations with less than **US$10,000,000** in total annual revenue (90-day grace period after crossing that threshold).
 - **Commercial licence required** above US$10,000,000 annual revenue, or to offer the software to third parties as a hosted, managed, or commercial quota-monitoring or AI-gateway-routing service.
 - **No AI/ML training:** using the code, documentation, or comments to train, fine-tune, distill, or evaluate any machine-learning model or AI agent, or to build a dataset for such use, is prohibited.
-- **Commercial licensing contact:** `TODO: add Caldvik LLC commercial licensing contact email`
+- **Commercial licensing contact:** fqd@caldvik.com

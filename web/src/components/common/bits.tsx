@@ -364,8 +364,9 @@ export function statusTooltipOf(data: PanelData, a: Account): string {
       detail = 'Not in rotation: logged out on host (no local credentials)';
       break;
   }
+  const reason = st !== 'healthy' ? ` ${reasonOf(data, a)}` : '';
   const activePart = sess.inUse && sess.tooltip ? `${sess.tooltip}. ` : '';
-  return `${activePart}${detail}. ${colorGuide}`;
+  return `${activePart}${detail}.${reason} ${colorGuide}`;
 }
 
 export const Badge: React.FC<{ status: AccountStatus | 'tight'; title?: string; inUse?: boolean }> = ({ status, title, inUse }) => (
